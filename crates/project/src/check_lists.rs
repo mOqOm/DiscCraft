@@ -117,7 +117,10 @@ fn check_slideshow(project: &Project, id: u64, slideshow: &Slideshow, problems: 
     check_slideshow_audio(project, id, slideshow, problems);
     check_end_action(project, &slideshow.end_action, "slideshow", id, problems);
 
-    if slideshow.slides.is_empty() {
+    // M6.1670: a slideshow of audio alone is a title that plays it over black (M6.1656, as Encore CS6's DVD), and
+    // Encore's Check Project says nothing of it (nor of an empty one: docs/encore-behavior.md 9.154). An empty one is
+    // still told of here: its title is a moment of black.
+    if slideshow.slides.is_empty() && slideshow.audio_list().is_empty() {
         problems.push(warning(
             "emptySlideshow",
             format!("slideshow {id} has no slides"),
@@ -835,6 +838,28 @@ mod tests {
 
         let problems = problems_for(&project);
         assert!(has_warning_code(&problems, "emptySlideshow"));
+
+        Ok(())
+    }
+
+    /// M6.1670: a slideshow of audio alone plays it over black (M6.1656), and Encore CS6's Check Project says nothing
+    /// of it (docs/encore-behavior.md 9.154): no slides is no warning there, by its audio or by its audio clips.
+    #[test]
+    fn a_slideshow_of_audio_alone_is_not_empty() -> Result<(), Box<dyn Error>> {
+        let mut project = Project::default();
+        let sound = project.add_asset(Path::new("sound.wav"))?;
+        let alone = project.add_slideshow(None)?;
+        project.slideshow_mut(alone).ok_or("slideshow")?.audio = Some(sound);
+        let clips = project.add_slideshow(None)?;
+        project.slideshow_mut(clips).ok_or("slideshow")?.audio_clips = vec![sound, sound];
+        let empty = project.add_slideshow(None)?;
+
+        let warned: Vec<String> = problems_for(&project)
+            .into_iter()
+            .filter(|problem| problem.code == "emptySlideshow")
+            .map(|problem| problem.message)
+            .collect();
+        assert_eq!(warned, [format!("slideshow {empty} has no slides")]);
 
         Ok(())
     }

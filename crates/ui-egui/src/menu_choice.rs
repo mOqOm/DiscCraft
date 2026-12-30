@@ -2636,7 +2636,9 @@ mod tests {
     }
 
     /// M6.1506: a menu copied in the Menus panel after the things chosen together were copied is what Paste makes: a copy
-    /// of the menu. (Paste made copies of the things copied before.)
+    /// of the menu. (Paste made copies of the things copied before.) M6.1687: pasted in the Menus panel in use; with the
+    /// Menu Viewer in use, Paste puts a button that shows the menu on it, as Encore CS6's (docs/encore-behavior.md 9.157,
+    /// `menu_bar_tests::a_row_copied_is_pasted_on_the_menu_in_the_menu_viewer`).
     #[test]
     fn a_menu_copied_after_the_things_chosen_is_what_paste_makes() {
         #![allow(clippy::unwrap_used)]
@@ -2646,6 +2648,8 @@ mod tests {
         assert!(window.app.choice_clipboard.is_some());
         let ctx = window.ctx.clone();
         window.app.copy_item(&ctx, Selection::Menu(menu));
+        window.app.show_panel(crate::workspace::Panel::Menus);
+        window.app.active_panel = Some(crate::workspace::Panel::Menus);
         let menus = window.app.session.project.menus.len();
         let _ = window.pass(vec![egui::Event::Paste("Plain".to_owned())]);
         let _ = window.settle();

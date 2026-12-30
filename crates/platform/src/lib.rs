@@ -20,6 +20,7 @@ pub mod crash;
 mod cuda;
 pub mod default_app;
 pub mod disk_room;
+pub use disk_room::bound_transcodes_by_room;
 pub mod displays;
 pub mod file_panel;
 pub mod foreground;

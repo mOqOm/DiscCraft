@@ -1,9 +1,11 @@
 //! Where the GOPs of an MPEG-2 video start, for placing chapters as Encore CS6 does.
 //!
-//! Encore puts a chapter on the first displayed frame of a GOP (docs/encore-behavior.md 7.1 and 9.9): the last
-//! GOP start at or before the playhead, or the next one when a chapter is already there. Where those are is read out of
-//! the file once, with what else its GOPs tell ([`disccraft_transcode::groups`]). Only streams that are used as they are
-//! have GOPs to respect; an asset that is transcoded gets its GOPs from the transcode (which starts one at every chapter).
+//! Encore puts a chapter on the first displayed frame of a GOP (docs/encore-behavior.md 7.1 and 9.9): the last GOP
+//! start at or before the playhead, or the next one when a chapter is already there. Where those are is read out of the
+//! file once, with what else its GOPs tell ([`disccraft_transcode::groups`]). Only streams that are used as they are
+//! have GOPs to respect; an asset that is transcoded gets its GOPs from the transcode (which starts one at every
+//! chapter). M6.1652: a chapter added or moved in an MPEG-1 or MPEG-2 file that is converted goes to the file's GOPs
+//! all the same, as Encore's does (docs/encore-behavior.md 9.150).
 
 use std::path::Path;
 use std::sync::Arc;
@@ -64,9 +66,21 @@ pub(crate) fn nearest_chapter_frame(
         .min_by_key(|start| (start.abs_diff(frame), *start))
 }
 
+/// M6.1652: the frame a chapter moved to `frame` goes to, as Encore CS6 puts one dragged by its marker or given a time
+/// in the In of its Properties (docs/encore-behavior.md 9.150): the nearest GOP start, the earlier one when both are as
+/// near. `None` when a chapter is already there (`taken`): Encore leaves the chapter where it was.
+pub(crate) fn moved_chapter_frame(
+    starts: &[i64],
+    frame: i64,
+    taken: impl Fn(i64) -> bool,
+) -> Option<i64> {
+    nearest_chapter_frame(starts, frame, (i64::MIN, i64::MAX), |_| false)
+        .filter(|start| !taken(*start))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{chapter_frame, nearest_chapter_frame};
+    use super::{chapter_frame, moved_chapter_frame, nearest_chapter_frame};
 
     /// M6.1323: as Encore CS6's build moved chapters left between two GOPs of a clip used as it is (GOPs every 13 frames):
     /// frame 9 to 13, frame 54 to 52.
@@ -97,6 +111,27 @@ mod tests {
         // Neither: nowhere.
         assert_eq!(nearest_chapter_frame(&starts, 9, (0, 12), free), None);
         assert_eq!(nearest_chapter_frame(&[], 9, open, free), None);
+    }
+
+    /// M6.1652: as Encore CS6 put chapters moved by their markers and by the In of their Properties (GOPs every 13
+    /// frames, 9.150): frame 245 to 247, 240 to 234, 192 to 195; none when another chapter is on the nearest one.
+    #[test]
+    fn a_moved_chapter_goes_to_the_nearest_gop_if_it_is_free() {
+        let starts: Vec<i64> = (0..30).map(|gop| gop * 13).collect();
+        let free = |_: i64| false;
+        assert_eq!(moved_chapter_frame(&starts, 245, free), Some(247));
+        assert_eq!(moved_chapter_frame(&starts, 240, free), Some(234));
+        assert_eq!(moved_chapter_frame(&starts, 192, free), Some(195));
+        assert_eq!(moved_chapter_frame(&starts, 153, free), Some(156));
+        assert_eq!(moved_chapter_frame(&starts, 234, free), Some(234));
+        // As near to both: the earlier one.
+        assert_eq!(moved_chapter_frame(&[0, 12, 24], 6, free), Some(0));
+        // The nearest is taken: it stays (not the other one beside it).
+        assert_eq!(
+            moved_chapter_frame(&starts, 245, |frame| frame == 247),
+            None
+        );
+        assert_eq!(moved_chapter_frame(&[], 9, free), None);
     }
 
     #[test]

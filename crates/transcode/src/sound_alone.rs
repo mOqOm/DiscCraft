@@ -8,20 +8,31 @@ use std::sync::Arc;
 
 use craft_media::isobmff;
 use craft_media::matroska::{Demuxer, OpenOptions, TrackKind};
-use filmcraft_media::reader::{FileReader, SharedReader};
+use filmcraft_media::reader::SharedReader;
 
 /// Whether the file at `path` is in a container made for video (Matroska, WebM, MP4, QuickTime, 3GP, AVI, FLV, an
 /// MPEG transport stream, M6.1397 an MPEG program stream) and has sound and no video: no disc title can be made of it, and its sound is as good as any sound
 /// file's. `false` for every other file (a sound file's own formats too), and for one that cannot be read. Only its
 /// headers are read. (A cover picture is not a video: these containers hold it beside their tracks.)
+///
+/// M6.1660: kept while the file stays as it is ([`crate::Answers::of_read`]): an import and each timeline made of the file
+/// asked it of its headers again, on the window's thread (some 20 readings of a transport stream).
 #[must_use]
 pub fn holds_sound_alone(path: &Path) -> bool {
+    static KNOWN: crate::Answers<(), bool> = crate::Answers::new();
+    KNOWN
+        .of_read(path, (), || sound_alone_now(path))
+        .unwrap_or(false)
+}
+
+/// [`holds_sound_alone`] from the file; `None` when its first bytes cannot be read.
+fn sound_alone_now(path: &Path) -> Option<bool> {
     let mut head = [0u8; 12];
-    let is_read = std::fs::File::open(path)
+    let is_read = crate::read_trouble::open_file(path)
         .and_then(|mut file| std::io::Read::read_exact(&mut file, &mut head))
         .is_ok();
     if !is_read {
-        return false;
+        return None;
     }
     let found = if head.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]) {
         matroska(path)
@@ -39,7 +50,7 @@ pub fn holds_sound_alone(path: &Path) -> bool {
     } else {
         transport(path)
     };
-    found.is_some_and(|tracks| tracks.sound && !tracks.video)
+    Some(found.is_some_and(|tracks| tracks.sound && !tracks.video))
 }
 
 /// What a file has.
@@ -72,7 +83,7 @@ const PS_FIRST: u64 = 64 * 1024;
 /// said that it could not be read.)
 fn program_stream(path: &Path) -> Option<Tracks> {
     let read = |length: u64| {
-        let file = std::fs::File::open(path).ok()?;
+        let file = crate::read_trouble::open_file(path).ok()?;
         let mut head = Vec::new();
         let _ =
             std::io::Read::read_to_end(&mut std::io::Read::take(file, length), &mut head).ok()?;
@@ -162,7 +173,7 @@ fn says_sound(mut descriptors: &[u8]) -> bool {
 }
 
 fn matroska(path: &Path) -> Option<Tracks> {
-    let source = std::fs::File::open(path).ok()?;
+    let source = crate::read_trouble::open_file(path).ok()?;
     let options = OpenOptions {
         index: false,
         verify_crc: false,
@@ -179,7 +190,7 @@ fn matroska(path: &Path) -> Option<Tracks> {
 }
 
 fn mp4(path: &Path) -> Option<Tracks> {
-    let source = std::fs::File::open(path).ok()?;
+    let source = crate::read_trouble::open_file(path).ok()?;
     let file = isobmff::open(&source).ok()?;
     Some(Tracks::of(file.tracks.iter().map(
         |track| match track.kind {
@@ -191,7 +202,7 @@ fn mp4(path: &Path) -> Option<Tracks> {
 }
 
 fn avi(path: &Path) -> Option<Tracks> {
-    let reader: SharedReader = Arc::new(FileReader::open(path).ok()?);
+    let reader: SharedReader = Arc::new(crate::read_trouble::file_reader(path).ok()?);
     let avi = crate::avi::read_avi(&reader)?;
     // (`iavs`: DV, its sound and its picture in one stream.)
     Some(Tracks::of(avi.streams.iter().map(

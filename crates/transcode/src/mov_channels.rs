@@ -7,7 +7,6 @@
 //! its order.
 
 use std::collections::BTreeMap;
-use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::ops::Range;
 use std::path::Path;
@@ -64,7 +63,7 @@ const LAYOUTS: [(u32, &[u32]); 21] = [
 
 /// The atoms of a file.
 struct Atoms {
-    file: File,
+    file: crate::read_trouble::ReadFile,
     /// How many more are looked at.
     left: usize,
 }
@@ -127,7 +126,7 @@ fn number(bytes: &[u8], at: usize) -> Option<u32> {
 /// have in it.
 pub(crate) fn labels(path: &Path) -> BTreeMap<u32, Vec<u32>> {
     let mut found = BTreeMap::new();
-    let Ok(file) = File::open(path) else {
+    let Ok(file) = crate::read_trouble::open_file(path) else {
         return found;
     };
     let length = file.metadata().map_or(0, |about| about.len());
@@ -234,7 +233,7 @@ fn of_streams(path: &Path) -> Vec<Vec<u32>> {
         return told.split('|').map(labels).collect();
     }
     let look = || {
-        let source = File::open(path).ok()?;
+        let source = crate::read_trouble::open_file(path).ok()?;
         let file = isobmff::open(&source).ok()?;
         let tracks = file.tracks.iter();
         let sounds: Vec<(u32, u32)> = tracks

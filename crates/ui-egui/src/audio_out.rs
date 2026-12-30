@@ -63,13 +63,29 @@ impl AudioOut {
         self.outlet.alone();
     }
 
+    /// M6.1628: whether the end of the sound given last is still to be heard ([`AudioOutlet::sound_left`]): let go of now, the
+    /// output cuts it off. Not on a device that is gone.
+    pub(crate) fn sound_left(&self) -> bool {
+        !self.is_lost() && self.outlet.sound_left()
+    }
+
+    /// M6.1654: how long before the picture of what it plays shows, it takes the sound for it, in seconds, where that is longer
+    /// than with the device's own buffer ([`AudioOutlet::takes_ahead`]; 0 on a device that is gone).
+    pub(crate) fn takes_ahead(&self) -> f64 {
+        if self.is_lost() {
+            0.0
+        } else {
+            self.outlet.takes_ahead()
+        }
+    }
+
     /// Whether the device is gone, or has to be opened again: nothing is heard.
     pub(crate) fn is_lost(&self) -> bool {
         self.lost.load(Ordering::Relaxed)
     }
 
     /// Whether `device`, opened now, is the one that plays, as it was opened.
-    fn is_on(&self, device: &AudioDevice) -> bool {
+    pub(crate) fn is_on(&self, device: &AudioDevice) -> bool {
         self.opened.0.is_some() && self.opened == device.opened() && !self.is_lost()
     }
 }
@@ -181,12 +197,36 @@ impl AudioDevice {
     /// opened again, and the sound was gone for that time). Another device, one that was lost, or another setting is opened, as
     /// before.
     pub(crate) fn play_on(
-        mut self,
+        self,
         feed: AudioFeed,
         out: Option<AudioOut>,
     ) -> Result<AudioOut, String> {
+        self.play_on_as(feed, out, false)
+    }
+
+    /// M6.1632: [`Self::play_on`] once what is left of the sound that `out` plays is heard ([`AudioOutlet::play_after`]): for a
+    /// playback after one that ended, which was not made ready.
+    pub(crate) fn play_after(
+        self,
+        feed: AudioFeed,
+        out: Option<AudioOut>,
+    ) -> Result<AudioOut, String> {
+        self.play_on_as(feed, out, true)
+    }
+
+    /// M6.1635: [`Self::play_after`] when `after`, else [`Self::play_on`].
+    pub(crate) fn play_on_as(
+        mut self,
+        feed: AudioFeed,
+        out: Option<AudioOut>,
+        after: bool,
+    ) -> Result<AudioOut, String> {
         if let Some(out) = out.filter(|out| out.is_on(&self)) {
-            out.outlet.play(feed);
+            if after {
+                out.outlet.play_after(feed);
+            } else {
+                out.outlet.play(feed);
+            }
             return Ok(out);
         }
         // (The other one is closed by now: one sound at a time.)
@@ -340,7 +380,7 @@ pub(crate) mod written {
     use cpal::{BufferSize, SampleFormat, StreamConfig};
     use disccraft_engine::{AudioOutlet, OutputTime};
     use std::cell::RefCell;
-    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
@@ -367,6 +407,70 @@ pub(crate) mod written {
         pub(crate) shut: AtomicBool,
         /// The outputs open now say that they are lost, and take no more.
         pub(crate) lost: AtomicU32,
+        /// M6.1628: once they played so many frames (`Played::samples`), the outputs take nothing more until it is 0 again: a
+        /// device whose next buffers come late (0: none). Once only for each `Played` ([`Played::held`]).
+        pub(crate) held_from: AtomicUsize,
+        /// M6.1645: and no longer than so many milliseconds on the output's own clock (0: until `held_from` is 0). A device is
+        /// late by its own time: the test's thread that lets it go may be held up itself on a busy computer, and an output held
+        /// for longer than the sound may lag its clock has its late frames skipped (as the test did, for good: 75 to 275 ms).
+        pub(crate) held_most: AtomicU64,
+    }
+
+    /// M6.1645: the time the outputs held back what they took ([`State::held_from`]), on their own thread.
+    #[derive(Clone, Copy, Debug, Default)]
+    pub(crate) struct Held {
+        /// What they had played when they began, and when.
+        pub(crate) at: usize,
+        pub(crate) since: Option<Instant>,
+        /// When they took again (let go by the test, or by [`State::held_most`]), or were closed ([`Self::closed`]).
+        pub(crate) until: Option<Instant>,
+        /// The output was closed while it held back what it was to play.
+        pub(crate) closed: bool,
+    }
+
+    impl Held {
+        /// How long they held back, up to now while they still do.
+        pub(crate) fn time(&self) -> Option<Duration> {
+            let since = self.since?;
+            Some(
+                self.until
+                    .unwrap_or_else(Instant::now)
+                    .saturating_duration_since(since),
+            )
+        }
+
+        /// Whether they hold back now.
+        pub(crate) fn holds(&self) -> bool {
+            self.since.is_some() && self.until.is_none()
+        }
+
+        /// Whether they took again after they held back (were not closed before).
+        pub(crate) fn went_on(&self) -> bool {
+            self.until.is_some() && !self.closed
+        }
+
+        /// Whether to take nothing more now, with `samples` played, held from `from` (0: not) for `most` ms (0: for as long).
+        fn back(&mut self, samples: usize, from: usize, most: u64) -> bool {
+            let now = Instant::now();
+            let Some(since) = self.since else {
+                if from > 0 && samples >= from {
+                    self.at = samples;
+                    self.since = Some(now);
+                    return true;
+                }
+                return false;
+            };
+            if self.until.is_some() {
+                return false;
+            }
+            let over =
+                most > 0 && now.saturating_duration_since(since) >= Duration::from_millis(most);
+            if from == 0 || over {
+                self.until = Some(now);
+                return false;
+            }
+            true
+        }
     }
 
     impl State {
@@ -391,22 +495,34 @@ pub(crate) mod written {
         pub(crate) starts: Vec<usize>,
         /// It was not all in time ([`AudioOutlet::fell_behind`]): what is silent may be so because the computer is busy.
         pub(crate) behind: bool,
+        /// M6.1645: what the outputs held back ([`State::held_from`]).
+        pub(crate) held: Held,
         until: Option<Instant>,
     }
 
     impl Played {
         /// The silences between the first sound and the last, in frames.
         pub(crate) fn silences(&self) -> Vec<usize> {
-            let mut all: Vec<usize> = Vec::new();
-            let mut silent = 0;
+            self.silences_after_sound()
+                .into_iter()
+                .map(|(_, silent)| silent)
+                .collect()
+        }
+
+        /// M6.1681: [`Self::silences`], each with how much sound came before it, in frames: where it is in the sound.
+        pub(crate) fn silences_after_sound(&self) -> Vec<(usize, usize)> {
+            let (mut all, mut silent, mut sound) = (Vec::new(), 0, 0);
             for sample in &self.samples {
                 if sample.abs() < 1e-5 {
                     silent += 1;
                 } else {
                     // (A wave goes through zero.)
                     if silent > 4 {
-                        all.push(silent);
+                        all.push((sound, silent));
+                    } else {
+                        sound += silent;
                     }
+                    sound += 1;
                     silent = 0;
                 }
             }
@@ -506,6 +622,17 @@ pub(crate) mod written {
                         lost.store(true, Ordering::Relaxed);
                         break;
                     }
+                    let held = state.held_from.load(Ordering::SeqCst);
+                    let most = state.held_most.load(Ordering::SeqCst);
+                    let back = {
+                        let mut played = played.lock().unwrap();
+                        let samples = played.samples.len();
+                        played.held.back(samples, held, most)
+                    };
+                    if back {
+                        std::thread::sleep(Duration::from_millis(1));
+                        continue;
+                    }
                     // (It plays what it takes when the buffer before is played, and the one it is given is full.)
                     let heard = OutputTime {
                         latency: (started + at + long + long)
@@ -529,6 +656,10 @@ pub(crate) mod written {
                 let mut played = played.lock().unwrap();
                 played.until = Some(Instant::now());
                 played.open -= 1;
+                if played.held.holds() {
+                    played.held.closed = true;
+                    played.held.until = Some(Instant::now());
+                }
             });
             Ok(Playing {
                 stop,

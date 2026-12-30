@@ -71,6 +71,42 @@ pub(super) fn black_file_like(
     Ok(path)
 }
 
+/// M6.1647: about the bytes of the black [`black_file_like`] makes of `frames` pictures with a GOP at each of `gop_starts`
+/// for a clip of pictures `size` wide and high, of MPEG-1 or not (`mpeg1`): as it writes them, but with the shortest
+/// headers a clip has (a sequence header without matrices, and of MPEG-2 its sequence extension alone, at each GOP) and
+/// the fewest macroblock rows its size has, so no more than it takes. (Its headers are the clip's own, in its stream, which
+/// is taken out for the build.)
+pub(super) fn black_like_bytes(
+    (width, height): (u16, u16),
+    mpeg1: bool,
+    (frames, gop_starts): (u32, &[u32]),
+    standard: VideoStandard,
+    counted: super::BlackAs,
+) -> u64 {
+    let shape = Shape {
+        headers: vec![0; if mpeg1 { 12 } else { 12 + 10 }],
+        mpeg1,
+        progressive: true,
+        across: width.div_ceil(16).max(1),
+        down: height.div_ceil(16).max(1),
+    };
+    let gop_size = match standard {
+        VideoStandard::Ntsc => 15,
+        VideoStandard::Pal => 12,
+    };
+    let length = |bytes: Vec<u8>| u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+    let first = length(shape.headers.clone())
+        .saturating_add(length(gop_header(0, 30)))
+        .saturating_add(length(picture_header(&shape, 0, false)))
+        .saturating_add(length(intra_picture(&shape)));
+    let copy = length(picture_header(&shape, 1, true)).saturating_add(length(copy_picture(&shape)));
+    let mut sizes = vec![copy; gop_size];
+    if let Some(start) = sizes.first_mut() {
+        *start = first;
+    }
+    super::gop_bytes(&sizes, (frames, gop_starts), counted)
+}
+
 /// The first sequence header of the elementary stream `es` and its extensions, at `standard`'s frame rate.
 fn shape_of(es: &Path, standard: VideoStandard) -> Result<Shape, DvdError> {
     let mut head = Vec::new();
@@ -439,7 +475,8 @@ impl Bits {
 
 #[cfg(test)]
 mod tests {
-    use super::{black_like, shape_in};
+    use super::super::BlackAs::File;
+    use super::{black_like, black_like_bytes, shape_in};
     use disccraft_project::VideoStandard;
 
     /// A sequence header of `width` x `height` (MPEG-1 without an extension), 4:3, 29.97 or 25, with its extension.
@@ -513,6 +550,51 @@ mod tests {
                 shape.headers.len()
             );
             assert_eq!((shape.across, shape.down), (22, 30));
+        }
+    }
+
+    /// M6.1647: the black the estimate counts in a clip's shape is what is written of a clip with the shortest headers,
+    /// and less than that of an interlaced clip of 240 lines (its rows of macroblocks are in pairs: one more).
+    #[test]
+    fn the_black_counted_is_no_more_than_it_takes() {
+        let made = |width: u16, height: u16, mpeg2: bool, standard, length: (u32, &[u32])| {
+            let mut header = headers(width, height, mpeg2);
+            if height == 240
+                && let Some(byte) = header.get_mut(17)
+            {
+                *byte &= !0x08;
+            }
+            let shape = shape_in(&header, standard).unwrap();
+            let mut stream = Vec::new();
+            black_like(
+                &shape,
+                length,
+                standard,
+                (std::path::Path::new("black"), &mut stream),
+            )
+            .unwrap();
+            u64::try_from(stream.len()).unwrap()
+        };
+        let (ntsc, pal) = (VideoStandard::Ntsc, VideoStandard::Pal);
+        for length in [
+            (1, &[][..]),
+            (40, &[20][..]),
+            (1799, &[15, 16, 900, 0, 5000][..]),
+        ] {
+            for (width, height, mpeg2, standard) in [
+                (704, 480, true, ntsc),
+                (720, 576, true, pal),
+                (352, 576, true, pal),
+                (352, 240, false, ntsc),
+                (352, 288, false, pal),
+            ] {
+                let counted = black_like_bytes((width, height), !mpeg2, length, standard, File);
+                let made = made(width, height, mpeg2, standard, length);
+                assert_eq!(counted, made, "{width}x{height} {mpeg2} {length:?}");
+            }
+            let counted = black_like_bytes((352, 240), false, length, ntsc, File);
+            let made = made(352, 240, true, ntsc, length);
+            assert!(counted < made, "{counted} of {made}");
         }
     }
 

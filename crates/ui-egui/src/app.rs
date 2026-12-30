@@ -223,6 +223,9 @@ pub struct DiscCraftApp {
     pub(crate) build_failure: Option<String>,
     /// The same in the window's language, when it is one of the errors it knows (M6.1146).
     pub(crate) build_reason: Option<crate::build_failure::Reason>,
+    /// M6.1633: lower rates that make the disc fit, of a build that stopped as its DVD image is larger than two layers:
+    /// Build Again to Fit in the dialog.
+    pub(crate) build_fit: Option<disccraft_build::DiscFit>,
     /// The dialog of a project that could not be opened or saved (M6.966).
     pub(crate) project_failure: Option<crate::failures::ProjectFailure>,
     /// タイムライン ▸ FilmCraft のマーカーを読み込み… のダイアログ（開いている間だけ）。
@@ -510,6 +513,18 @@ pub struct DiscCraftApp {
     pub(crate) playback: Option<crate::playback::Playback>,
     /// M6.1437: a playback that goes on from the playhead when the mouse button is let go.
     pub(crate) play_on: Option<crate::playback::PlayOn>,
+    /// M6.1635: the output of a playback of the Monitor that ended at the end of its timeline or slideshow, until the end of its
+    /// sound is heard.
+    pub(crate) monitor_heard: Option<crate::playback::HeardOut>,
+    /// M6.1654: the longest that a clip made ready to come next on the Monitor took to have its first picture, in seconds, since
+    /// the Monitor was last started.
+    pub(crate) monitor_ready_took: f64,
+    /// M6.1674: when the Monitor last looked at what to make ready next while it played ([`Self::make_next_ready`]), and the
+    /// longest it went without looking since it was last started, in seconds: a window held up on a busy computer.
+    pub(crate) monitor_looked: Option<std::time::Instant>,
+    pub(crate) monitor_look_gap: f64,
+    /// M6.1682: when the Monitor looked after going [`Self::monitor_look_gap`] without looking.
+    pub(crate) monitor_look_gap_at: Option<std::time::Instant>,
     /// M6.1437: the slide to choose and show once the slides before it were removed while their show played.
     pub(crate) slide_to_show: Option<(u64, usize)>,
     /// How fast the Monitor plays a timeline (M6.427): 1 real time, 2 twice as fast. From the speed menu under
@@ -528,6 +543,8 @@ pub struct DiscCraftApp {
     /// What the title or menu that the preview starts next comes after (M6.1521: its sound output, M6.1528: and what was made
     /// ready).
     pub(crate) preview_before: Option<crate::preview_playback::Before>,
+    /// M6.1684: how the window looks at what the preview plays, for what is made ready ahead.
+    pub(crate) preview_looks: crate::project_preview::PreviewLooks,
     /// The preview goes on over a join now (M6.1528).
     pub(crate) preview_joining: bool,
     /// When a lost sound output was last looked for, and when it last came back (M6.1528).
@@ -720,6 +737,15 @@ pub struct DiscCraftApp {
     pub(crate) put_off: std::collections::VecDeque<crate::put_off::PutOffEdit>,
     /// M6.1413: what waits for those edits to be made (a close, an open, a build), with its dialog meanwhile.
     pub(crate) after_put_off: Option<crate::put_off::AfterPutOff>,
+    /// M6.1663: since when the edits put off whose files are read wait for a pass without the user's input
+    /// ([`Self::poll_put_off`]).
+    pub(crate) put_off_held: Option<std::time::Instant>,
+    /// M6.1675: the steps of the edits put off since Stop Reading left out imports or timelines, while one asked for before
+    /// it is still to be made ([`crate::put_off::LeftOut`]).
+    pub(crate) put_off_left: Option<crate::put_off::LeftOut>,
+    /// M6.1693: the subtitle clips the Subtitle Clip sheet moved while edits were put off, which a time typed behind them
+    /// follows ([`Self::type_cue_time`]); emptied when one is typed with none put off.
+    pub(crate) cue_moves: Vec<crate::clip_sheets::CueMove>,
     /// アセットごとのトランスコードステータス（`asset.transcodeStatus`）。
     pub(crate) transcode: BTreeMap<u64, crate::project_panel::TranscodeState>,
     /// The assets the running build or Transcode Now has to transcode, as they were when it started: the Progress
@@ -788,6 +814,7 @@ impl DiscCraftApp {
             usize::try_from(crate::workspace::load_parallel_transcodes()).unwrap_or(0),
         );
         disccraft_platform::bound_transcodes_by_memory();
+        disccraft_platform::bound_transcodes_by_room();
         disccraft_platform::decode_what_is_shown_first();
         disccraft_platform::use_for_transcodes(crate::workspace::load_hardware_encoder());
         // M6.1618: without Media Foundation, NVIDIA's own encoder is looked for (Preferences ▸ Memory asks) on a thread
@@ -887,6 +914,7 @@ impl DiscCraftApp {
             still_prompt: None,
             build_failure: None,
             build_reason: None,
+            build_fit: None,
             project_failure: None,
             film_marker_dialog: None,
             film_export: None,
@@ -917,6 +945,11 @@ impl DiscCraftApp {
             kept_show: None,
             photocraft_icon: None,
             playback: None,
+            monitor_heard: None,
+            monitor_ready_took: 0.0,
+            monitor_looked: None,
+            monitor_look_gap: 0.0,
+            monitor_look_gap_at: None,
             play_on: None,
             slide_to_show: None,
             playback_speed: 1.0,
@@ -924,6 +957,7 @@ impl DiscCraftApp {
             bd_mismatch_cache: std::collections::HashMap::new(),
             preview_playback: None,
             preview_before: None,
+            preview_looks: crate::project_preview::PreviewLooks::default(),
             preview_joining: false,
             sound_returns: (None, None),
             project_preview: None,
@@ -1149,6 +1183,9 @@ impl DiscCraftApp {
             pending_reads: Vec::new(),
             put_off: std::collections::VecDeque::new(),
             after_put_off: None,
+            put_off_held: None,
+            put_off_left: None,
+            cue_moves: Vec::new(),
         }
     }
 
@@ -1469,7 +1506,12 @@ impl DiscCraftApp {
     /// プロジェクト設定ダイアログの結果を反映する（変わったものだけコマンドを送る）。
     fn apply_project_settings(&mut self, form: &crate::new_project::NewProjectForm) {
         let settings = self.session.project.settings.clone();
-        if form.kind != settings.kind {
+        if form.kind == DiscKind::BluRay && settings.kind != DiscKind::BluRay {
+            // M6.1644: in the dialog's format, so that the menus move once (an SD Blu-ray's 4:3 menus came back 16:9
+            // from Encore's HD format).
+            let video = form.bd_video.id();
+            let _ = self.run_command("disc.setKind", json!({ "kind": "bluRay", "video": video }));
+        } else if form.kind != settings.kind {
             self.set_disc_kind(form.kind);
         }
         // M6.1247: a DVD made a Blu-ray has Encore's format from `disc.setKind`; the one the dialog shows goes on
@@ -1710,11 +1752,7 @@ impl DiscCraftApp {
             );
             return;
         }
-        // M6.1413: with the edits put off, once they are made.
-        if !self.put_off.is_empty() {
-            self.save_after_put_off(Self::save_project_now);
-            return;
-        }
+        // (M6.1663: now, without the edits put off: `saved_without_put_off`.)
         self.save_project_now();
     }
 
@@ -1728,29 +1766,19 @@ impl DiscCraftApp {
         self.saved(&target, result);
     }
 
-    /// Saves the project to `path` (the Save dialog's answer), then runs `after` when it was saved.
+    /// Saves the project to `path` (the Save dialog's answer), then runs `after` when it was saved. M6.1504: over the
+    /// project's own file, once asked when another program saved it after it was opened here (Save As to another file is
+    /// asked by the system's Save dialog).
+    ///
+    /// M6.1663: now, also while edits are put off until their files are read ([`Self::put_off`]): the project as it is, without
+    /// them (the status bar says so, [`Self::saved_without_put_off`]); they are made once their files are read, and the
+    /// project has unsaved changes again then. The save waited in line behind them (M6.1413), and while a drive did not answer
+    /// the project could not be saved, and its work was lost when DiscCraft was closed.
     pub(crate) fn save_project_to(
         &mut self,
         ctx: &Context,
         path: &Path,
         _save_as: bool,
-        after: Option<crate::confirm::PendingAction>,
-    ) {
-        // M6.1413: with the edits put off, once they are made.
-        if !self.put_off.is_empty() {
-            let (ctx, path) = (ctx.clone(), path.to_path_buf());
-            self.save_after_put_off(move |app| app.save_project_to_now(&ctx, &path, after));
-            return;
-        }
-        self.save_project_to_now(ctx, path, after);
-    }
-
-    /// [`Self::save_project_to`] now. M6.1504: over the project's own file, once asked when another program saved it after
-    /// it was opened here (Save As to another file is asked by the system's Save dialog).
-    fn save_project_to_now(
-        &mut self,
-        ctx: &Context,
-        path: &Path,
         mut after: Option<crate::confirm::PendingAction>,
     ) {
         if self.asks_before_saving_over(path, &mut after) {
@@ -1769,10 +1797,14 @@ impl DiscCraftApp {
     fn saved(&mut self, path: &Path, result: Result<PathBuf, String>) {
         match result {
             Ok(saved) => {
-                self.status = tlf!("Saved: {path}", path = saved.display());
+                let said = tlf!("Saved: {path}", path = saved.display());
+                self.status.clone_from(&said);
                 self.remember(&saved);
                 self.remember_build_place();
                 self.tell_left_behind(&saved);
+                if self.status == said {
+                    self.saved_without_put_off(&saved);
+                }
             }
             Err(error) => self.tell_not_saved(path, &error),
         }
@@ -1961,7 +1993,10 @@ impl DiscCraftApp {
         // A frame it is still decoding is not taken for the new project's.
         self.monitor_loader = disccraft_engine::FrameLoader::new();
         self.asset_files.clear();
+        // (M6.1667: told of the files opened again as before: those of the project before are not told again.)
+        let told = self.file_watch.opened_again;
         self.file_watch = crate::file_watch::FileWatch::default();
+        self.file_watch.opened_again = told;
         self.clip_cache.clear();
         // M6.1335: as Encore opens a project, no subtitle track is shown in the monitor nor chosen on its header (the
         // eye is not kept in the project file); a track added later is both.
@@ -2047,6 +2082,7 @@ impl DiscCraftApp {
         self.external_edits.clear();
         self.pending_reads.clear();
         self.put_off.clear();
+        self.put_off_left = None;
         self.after_put_off = None;
         self.project_kept = None;
         self.opened_unchosen = None;
@@ -2139,7 +2175,7 @@ impl DiscCraftApp {
         crate::title_formats::titles_changed();
     }
 
-    fn validate_selection(&mut self) {
+    pub(crate) fn validate_selection(&mut self) {
         // M6.1269: of the rows chosen together, those still there.
         let project = &self.session.project;
         self.project_picks
@@ -2279,6 +2315,16 @@ impl DiscCraftApp {
     /// timeline's.) A menu, an asset and a folder leave the Project panel in use, as before (not measured in Encore).
     pub(crate) fn open_from_project(&mut self, selection: Selection) {
         self.open_item(selection);
+        self.use_viewer_of(selection);
+    }
+
+    /// M6.1598: the viewer of the timeline or the slideshow `selection` just opened is the panel in use, with the
+    /// keyboard, and a timeline's chapter point chosen in the Timeline Viewer has its sheet in Properties
+    /// ([`Self::open_from_project`]). M6.1652: also after one opened in the flowchart (the double-click of its box or
+    /// of its item in the tray, and Open in their right-click menus), as Encore's (docs/encore-behavior.md 9.150; the
+    /// Flowchart stayed in use). Not after one opened in the results of Check Project, which Encore leaves in use.
+    /// Nothing for anything else.
+    pub(crate) fn use_viewer_of(&mut self, selection: Selection) {
         let viewer = match selection {
             Selection::Timeline(id) => {
                 self.chapter_sheet_soon = Some(id);
@@ -2368,26 +2414,78 @@ impl DiscCraftApp {
         self.run_command_for(id, params).ok()
     }
 
+    /// M6.1652: `timeline.moveChapter` with `params`, from the drag of a chapter's marker and the In of its sheet, as
+    /// [`Self::run_command`]. Where another chapter is on the GOP it would go to, it stays where it was and the status
+    /// bar says nothing, as in Encore CS6 (docs/encore-behavior.md 9.150; it said the engine's English, "there is
+    /// already a chapter at this GOP").
+    pub(crate) fn move_chapter(&mut self, params: Value) -> Option<Value> {
+        let status = self.status.clone();
+        match self.run_command_for("timeline.moveChapter", params) {
+            Ok(value) => Some(value),
+            Err(error) => {
+                if error.ends_with(disccraft_engine::CHAPTER_GOP_TAKEN) {
+                    self.status = status;
+                }
+                None
+            }
+        }
+    }
+
     /// [`Self::run_command`], with the error's text (M9.74: the control channel passes it on). M6.1270: in a combined
     /// sheet a command that sets something of the shown item is made for every other chosen item too, in the same
     /// pass (one undo step); an error of those is the status.
     pub(crate) fn run_command_for(&mut self, id: &str, params: Value) -> Result<Value, String> {
+        self.run_command_answering(id, params, None)
+    }
+
+    /// M6.1689: [`Self::run_command`], with `then` given its answer once it is made: now, or, put off, when the edits before
+    /// it are ([`Self::put_off_command`]). An edit put off answered nothing to the window's code that asked for it: the
+    /// Subtitle Clip sheet chose its clips again by the numbers the answer gives, and they stayed chosen by the places they
+    /// had had, other subtitles once they went past them.
+    pub(crate) fn run_command_then(
+        &mut self,
+        id: &str,
+        params: Value,
+        then: impl FnOnce(&mut Self, &Value) + 'static,
+    ) -> Option<Value> {
+        self.run_command_answering(id, params, Some(Box::new(then)))
+            .ok()
+    }
+
+    /// [`Self::run_command_for`], `then` given the answer ([`Self::run_command_then`]).
+    fn run_command_answering(
+        &mut self,
+        id: &str,
+        params: Value,
+        then: Option<crate::put_off::Answered>,
+    ) -> Result<Value, String> {
         // M6.1399: an edit asked for while one is put off is made after it, in the order they were asked. (One the control
         // channel sends waits: those put off are made first, waiting for what they need.)
         if !self.put_off.is_empty() && crate::put_off::waits_in_line(id) {
             if disccraft_build::waits_for_answers() {
                 self.make_put_off(true);
             } else {
-                self.put_off_command(id, params, Vec::new());
+                let copies = self.spread_of(id, &params);
+                // M6.1695: not when it names by their numbers items an edit put off may number again.
+                if self.command_numbers_wait(id, &params, &copies) {
+                    return Err(self.refused_behind_put_off());
+                }
+                self.put_off_command(id, params, copies, Vec::new(), then);
                 return Err(disccraft_engine::STILL_READING.to_owned());
             }
         }
-        let result = self.run_command_now(id, params.clone());
-        if result
-            .as_ref()
-            .is_err_and(|error| error == disccraft_engine::STILL_READING)
-        {
-            self.put_off_command(id, params, disccraft_build::unread());
+        let copies = self.spread_of(id, &params);
+        let result = self.run_command_spread(id, params.clone(), copies.clone());
+        match &result {
+            Ok(value) => {
+                if let Some(then) = then {
+                    then(self, value);
+                }
+            }
+            Err(error) if error == disccraft_engine::STILL_READING => {
+                self.put_off_command(id, params, copies, disccraft_build::unread(), then);
+            }
+            Err(_) => {}
         }
         result
     }
@@ -2397,13 +2495,29 @@ impl DiscCraftApp {
     /// imported): it says [`disccraft_engine::STILL_READING`], and nothing is changed. (What only asks something waits, as
     /// before, and so do Undo and Redo, which the engine does not take back.)
     pub(crate) fn run_command_now(&mut self, id: &str, params: Value) -> Result<Value, String> {
+        let copies = self.spread_of(id, &params);
+        self.run_command_spread(id, params, copies)
+    }
+
+    /// M6.1270: the commands that make `id` with `params` for the other items chosen with the one it names, while their
+    /// combined sheet is drawn ([`crate::combined::Combined::spread`]); none else.
+    fn spread_of(&self, id: &str, params: &Value) -> Vec<Value> {
+        self.combined
+            .as_ref()
+            .map(|combined| combined.spread(id, params))
+            .unwrap_or_default()
+    }
+
+    /// [`Self::run_command_now`], made for the other chosen items with `copies` (M6.1663: those chosen when it was asked for,
+    /// for an edit put off: [`Self::put_off_command`]).
+    pub(crate) fn run_command_spread(
+        &mut self,
+        id: &str,
+        params: Value,
+        copies: Vec<Value>,
+    ) -> Result<Value, String> {
         let _put_off =
             disccraft_build::PutOff::begin(!self.wait_reads && crate::put_off::is_put_off(id));
-        let copies = self
-            .combined
-            .as_ref()
-            .map(|combined| combined.spread(id, &params))
-            .unwrap_or_default();
         let value = self.run_one_command(id, params)?;
         let status = self.status.clone();
         let mut failed = false;
@@ -2744,8 +2858,11 @@ impl DiscCraftApp {
         match result {
             Ok(report) => {
                 self.status = tlf!("Build finished: {path}", path = report.output.display());
-                // M6.1569: and that it is larger than the disc the project is for.
-                if let Some(words) = crate::build_done::too_large_words(&report) {
+                // M6.1569: and that it is larger than the disc the project is for. M6.1679: and that video was kept over
+                // its bit rate for want of room.
+                let too_large = crate::build_done::too_large_words(&report);
+                let kept_over = crate::build_done::kept_over_words(&report);
+                for words in too_large.into_iter().chain(kept_over) {
                     self.status = format!("{} / {words}", self.status);
                     crate::help::log(&format!("build: {words}"));
                 }
@@ -2827,24 +2944,21 @@ impl DiscCraftApp {
         paths: &[PathBuf],
         still_seconds: Option<u32>,
     ) {
-        let opening: Vec<PathBuf> = paths
-            .iter()
-            .filter_map(|path| {
-                let kind = disccraft_project::AssetKind::guess_from_path(path);
-                self.still_opened(kind, path.clone())
-            })
-            .collect();
+        let kinds = paths.iter().map(|path| {
+            (
+                disccraft_project::AssetKind::guess_from_path(path),
+                path.clone(),
+            )
+        });
+        let opening = self.still_asked(kinds, disccraft_build::Ahead::Timeline);
         if opening.is_empty() && self.put_off.is_empty() {
             self.import_timelines_now(paths, still_seconds);
             return;
         }
         let paths = paths.to_vec();
-        self.put_off(opening, move |app| {
-            // (Made now, not behind the edits asked for after them; what they put off goes before those.)
-            let after = std::mem::take(&mut app.put_off);
+        let renumbers = crate::put_off_numbers::Renumbers::nothing();
+        self.put_off_reading(opening, renumbers, move |app| {
             app.import_timelines_now(&paths, still_seconds);
-            app.put_off.extend(after);
-            Ok(())
         });
     }
 
@@ -3026,15 +3140,18 @@ impl DiscCraftApp {
     /// the window for as long as the opening took, and as long again to read the streams (2 to 5 seconds for a 30-minute
     /// MPEG-2 transport stream). So is one asked for while an edit is put off, after it.
     pub(crate) fn create_timeline_of(&mut self, asset_id: AssetId, still_seconds: Option<u32>) {
-        self.once_opened(asset_id, move |app| {
+        let renumbers = crate::put_off_numbers::Renumbers::nothing();
+        self.once_opened(asset_id, renumbers, move |app| {
             app.make_timeline_of(asset_id, still_seconds);
         });
     }
 
-    /// Does `then` once the file of `asset_id` is open (M6.1416): now, or put off until it is.
+    /// Does `then` once the file of `asset_id` is open (M6.1416): now, or put off until it is (M6.1695: it may number
+    /// `renumbers` again).
     pub(crate) fn once_opened(
         &mut self,
         asset_id: AssetId,
+        renumbers: crate::put_off_numbers::Renumbers,
         mut then: impl FnMut(&mut Self) + 'static,
     ) {
         let opening = self.file_still_opened(asset_id);
@@ -3042,13 +3159,7 @@ impl DiscCraftApp {
             then(self);
             return;
         }
-        self.put_off(opening.into_iter().collect(), move |app| {
-            // (Made now, not behind the edits asked for after it; what it puts off goes before them.)
-            let after = std::mem::take(&mut app.put_off);
-            then(app);
-            app.put_off.extend(after);
-            Ok(())
-        });
+        self.put_off_reading(opening.into_iter().collect(), renumbers, then);
     }
 
     /// M6.1416: the file of video or sound asset `asset` while it is being opened on a thread of its own (begun here when it
@@ -3062,18 +3173,13 @@ impl DiscCraftApp {
     /// M6.1416 (M6.1422: also for File ▸ Import ▸ Timeline…, before its assets are made): the media file `path` of an asset
     /// of `kind` while it is being opened on a thread of its own (begun here when it is still to be opened): a video's or a
     /// sound's; `None` once it is open, for another kind, and in the headless test window ([`Self::wait_reads`]).
+    ///
+    /// M6.1660: and while what the timeline asks of the file is asked ahead of it ([`Self::still_asked`]): it read the file's
+    /// headers on the window's thread, 70 to 470 readings (the file was opened first here only when its facts were not known,
+    /// and the window opened a Matroska file whose header tells them, half a minute for a long one).
     fn still_opened(&self, kind: disccraft_project::AssetKind, path: PathBuf) -> Option<PathBuf> {
-        let media = matches!(
-            kind,
-            disccraft_project::AssetKind::Video | disccraft_project::AssetKind::Audio
-        );
-        if self.wait_reads || !media {
-            return None;
-        }
-        if !disccraft_build::probe_ready(&path) {
-            disccraft_build::warm(&path);
-        }
-        disccraft_build::warming(&path).then_some(path)
+        self.still_asked([(kind, path)], disccraft_build::Ahead::Timeline)
+            .pop()
     }
 
     /// [`Self::create_timeline_of`] now.
@@ -4653,6 +4759,55 @@ mod blu_ray_format_tests {
                 (DiscKind::BluRay, BdVideo::Hd1080p23, BdCodec::Auto)
             );
         }
+    }
+
+    /// M6.1644: a DVD made an SD Blu-ray in Project Settings keeps its 4:3 menu as it was, its button where it was
+    /// (the menus went onto Encore's HD format first and came back 16:9, the button in the middle three quarters), and
+    /// one Edit ▸ Undo gives the DVD back.
+    #[test]
+    fn project_settings_make_a_dvd_an_sd_blu_ray_with_its_menus_as_they_were() {
+        let mut window = crate::ui_test::Window::new();
+        window.app.apply_new_project(&NewProjectForm::default());
+        let made = window.run("menu.create", serde_json::json!({ "name": "Main" }));
+        let menu = made.get("menu").and_then(serde_json::Value::as_u64);
+        let rect = serde_json::json!({ "x": 100, "y": 100, "w": 200, "h": 60 });
+        let _ = window.run(
+            "menu.addButton",
+            serde_json::json!({ "menu": menu, "label": "Play", "target": "stop", "rect": rect }),
+        );
+        let shape = |window: &crate::ui_test::Window| {
+            let found = menu.and_then(|id| {
+                window
+                    .app
+                    .session
+                    .project
+                    .menu(disccraft_project::MenuId(id))
+            });
+            found.map(|found| {
+                let button = found.buttons.first().map(|button| button.rect);
+                (
+                    found.widescreen,
+                    button.and_then(|rect| serde_json::to_value(rect).ok()),
+                )
+            })
+        };
+        assert_eq!(shape(&window), Some((false, Some(rect.clone()))));
+        let dvd = window.app.session.project.settings.clone();
+        let mut form = NewProjectForm::for_project(None, &dvd);
+        form.kind = DiscKind::BluRay;
+        form.bd_video = BdVideo::Sd;
+        form.fit_capacity();
+        window.app.session.begin_undo_group();
+        window.app.apply_project_settings(&form);
+        window.app.session.end_undo_group();
+        assert_eq!(
+            format(&window),
+            (DiscKind::BluRay, BdVideo::Sd, BdCodec::Auto)
+        );
+        assert_eq!(shape(&window), Some((false, Some(rect.clone()))));
+        window.app.undo();
+        assert_eq!(window.app.session.project.settings, dvd);
+        assert_eq!(shape(&window), Some((false, Some(rect))));
     }
 }
 

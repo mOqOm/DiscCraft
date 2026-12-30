@@ -81,6 +81,13 @@ impl NavCommand {
         Self::new(op, object, 0)
     }
 
+    /// Branch_CallObject (M6.1680): group 0, sub-group 1, branch option 2, immediate destination. Suspends the movie
+    /// object that runs it (Branch_Resume goes back there) and runs movie object `object`.
+    pub fn call_object(object: u32) -> Self {
+        let op = opcode(1, 0, 1, true, false, 2, OptionKind::Branch);
+        Self::new(op, object, 0)
+    }
+
     /// Branch_CallTitle: group 0, sub-group 1, branch option 3, immediate destination.
     pub fn call_title(title: u32) -> Self {
         let op = opcode(1, 0, 1, true, false, 3, OptionKind::Branch);
@@ -438,6 +445,10 @@ mod tests {
             NavCommand::call_title(2).opcode() & 0x000F_0000,
             0x0003_0000
         );
+        // M6.1680: CallObject, option 2 beside JumpObject (0) and JumpTitle (1).
+        assert_eq!(NavCommand::call_object(7).opcode(), 0x2182_0000);
+        assert_eq!(NavCommand::jump_object(7).opcode(), 0x2180_0000);
+        assert_eq!(NavCommand::call_object(7).dst(), 7);
     }
 
     use super::{MovieObject, NavCommand, PSR_OPERAND, read_movie_objects, write_movie_objects};

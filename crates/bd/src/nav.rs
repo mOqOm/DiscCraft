@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use disccraft_bdmv::index::IndexTitle;
 use disccraft_bdmv::mobj::{MovieObject, NavCommand};
@@ -23,6 +23,13 @@ pub(crate) struct TitleMap {
     /// M6.543: the age a player's parental setting (PSR13) must reach for the disc to start (the disc's parental
     /// level as [`disccraft_project::bd_parental_age`] gives it); `None` (or 0) when it asks none.
     pub(crate) disc_age: Option<u8>,
+    /// M6.1680: the titles (their numbers) whose end, or a chapter's, calls the menu it goes to when that menu never ends
+    /// by itself, so that Resume there plays the title again from its start: the timelines' and the slideshows' (not the
+    /// project playlists' nor the chapter playlists').
+    pub(crate) starting_again: BTreeSet<u16>,
+    /// M6.1680: the menus (their ids) whose movie objects can end by themselves
+    /// ([`disccraft_project::Project::bd_menu_ends`]): a title's end jumps to them, as before.
+    pub(crate) ending_menus: BTreeSet<u64>,
 }
 
 /// Navigation information for one generated title.
@@ -50,8 +57,10 @@ pub(crate) struct TitleNav {
     /// M6.1310: a timeline whose chapters have end actions (Encore's chapter End Action, docs/encore-behavior.md 9.77)
     /// plays in parts, each to the end of a chapter with one, and each part's end goes where that chapter's end action
     /// does; the first part first. Empty for a title whose chapters have none: it plays `playlist`, then `end_action`.
-    /// `playlist` (the whole title) is then what a project playlist's item plays, without the chapters' end actions,
-    /// as a chapter playlist plays its entries. M6.1378: with parental versions, these are the top one's.
+    /// M6.1648: a project playlist's item plays the part its start is in, and the playlist goes on with its next item
+    /// as that part ends, without the part's end action, as Encore's (docs/encore-behavior.md 9.149); `playlist` (the
+    /// whole title) is then not played (before, the item played it, without the chapters' end actions). M6.1378: with
+    /// parental versions, these are the top one's.
     pub(crate) segments: Vec<Segment>,
     /// M6.1378: the parts of each parental version below the top one (of `versions` from the second on), as `segments`
     /// are the top one's: each version plays in parts too, and each part's end goes where its last chapter's end
@@ -569,6 +578,7 @@ impl<'a> NavBuilder<'a> {
                 &segment.end_action,
                 segment.end_override.as_ref(),
                 &segment.end_streams,
+                self.starts_again(title_index),
             )?);
             return Ok(commands);
         }
@@ -580,8 +590,33 @@ impl<'a> NavBuilder<'a> {
             &end_action,
             end_override.as_ref(),
             &end_streams,
+            self.starts_again(title_index),
         )?);
         Ok(commands)
+    }
+
+    /// M6.1680: the number of title `title_index` when its end, or a chapter's, calls a menu ([`TitleMap::starting_again`]).
+    fn starts_again(&self, title_index: usize) -> Option<u16> {
+        let title = u16::try_from(title_index.checked_add(1)?).ok()?;
+        self.map.starting_again.contains(&title).then_some(title)
+    }
+
+    /// M6.1680: whether a title's end that goes to `link` calls the menu: a menu (or, when no menu can end by itself, the
+    /// last menu) whose movie object never ends by itself ([`TitleMap::ending_menus`]).
+    fn calls(&self, link: &Link) -> bool {
+        match link {
+            Link::Menu { id, .. } => {
+                self.menu_index(id.0).is_some() && !self.map.ending_menus.contains(&id.0)
+            }
+            Link::LastMenu => {
+                self.dispatcher.is_some()
+                    && self
+                        .menu_ids
+                        .iter()
+                        .all(|id| !self.map.ending_menus.contains(id))
+            }
+            _ => false,
+        }
     }
 
     /// M6.548: the movie object that plays version `version` of title `title_index` (from `chapter`), made once.
@@ -619,7 +654,8 @@ impl<'a> NavBuilder<'a> {
     /// parental guard, then its version for the player's age, [`version_choice`]) but without its end action. The
     /// movie object waits on each playlist it plays and goes on with the next command when it ends. M6.1274: an item
     /// that plays a timeline from a chapter or a chapter playlist from an entry plays from that mark (PlayPLatMK), as a
-    /// link to it does ([`item_mark`]).
+    /// link to it does ([`item_mark`]). M6.1648: a timeline in parts (its chapters' end actions) plays the part the
+    /// item starts in, to that part's end ([`item_part`]).
     fn sequence_commands(
         &mut self,
         items: &[(disccraft_project::PlaylistItem, Vec<NavCommand>)],
@@ -642,14 +678,12 @@ impl<'a> NavBuilder<'a> {
             };
             let (parental, playlist, versions) =
                 (nav.parental.clone(), nav.playlist, nav.versions.clone());
+            let (playlist, versions, mark) =
+                item_part(nav, playlist, versions, item_mark(*item, self.map));
             commands.extend(self.parental_guard(parental.as_ref())?);
             // M6.1262: the audio and subtitle the item selects, before it plays.
             commands.extend_from_slice(streams);
-            commands.extend(version_choice(
-                playlist,
-                &versions,
-                item_mark(*item, self.map),
-            ));
+            commands.extend(version_choice(playlist, &versions, mark));
         }
         Ok(commands)
     }
@@ -790,12 +824,16 @@ impl<'a> NavBuilder<'a> {
     }
 
     /// What a title does when it ends: a pending override wins (Encore's 上書き); otherwise its own override is set
-    /// for the next title and its end action follows, after the commands that select its audio and subtitle.
+    /// for the next title and its end action follows, after the commands that select its audio and subtitle. M6.1680:
+    /// for title `again` (a timeline or a slideshow, [`Self::starts_again`]), an end action to a menu that never ends by
+    /// itself ([`Self::calls`]) calls it, and the title starts again from there: Resume in the menu plays it from its
+    /// start, as a DVD's does (M6.1668) and Encore CS6's project preview (the user's choice of 2026-12-30).
     fn title_end_commands(
         &mut self,
         end_action: &Link,
         end_override: Option<&Link>,
         end_streams: &EndStreams,
+        again: Option<u16>,
     ) -> Result<Vec<NavCommand>, BdError> {
         let mut commands = Vec::new();
         for index in 0..self.overrides.len() {
@@ -808,8 +846,26 @@ impl<'a> NavBuilder<'a> {
             commands.push(NavCommand::jump_object(u32::from(object)));
         }
         commands.extend(self.set_override(end_override, &end_streams.end_override));
-        let jump = after_a_title(end_action, self)?;
+        let mut jump = after_a_title(end_action, self)?;
+        let called = match (again, jump.last_mut()) {
+            (Some(title), Some(last))
+                if self.calls(end_action)
+                    && last.opcode() == NavCommand::jump_object(0).opcode() =>
+            {
+                *last = NavCommand::call_object(last.dst());
+                Some(title)
+            }
+            _ => None,
+        };
         commands.extend(streams_then(&end_streams.end_action, jump));
+        if let Some(title) = called {
+            // Branch_Resume goes on after the call: the title's start. Twice, as libbluray (VLC 3.0.24) says it resumes at
+            // the command after the call and runs the one after that (with one, it would stop there, as Encore CS6's
+            // disc does, whose title calls its menu with a CallTitle at its end). A menu that can end by itself is jumped
+            // to as before: a player could go back to the title as its object ends.
+            let start = NavCommand::jump_title(u32::from(title));
+            commands.extend([start, start]);
+        }
         Ok(commands)
     }
 }
@@ -1009,6 +1065,40 @@ fn item_mark(item: disccraft_project::PlaylistItem, map: &TitleMap) -> Option<u3
     }
 }
 
+/// M6.1648: what a project playlist's item plays of title `nav` from mark `mark` (`None`: its start) when the title is
+/// in parts ([`TitleNav::segments`]): the part that has the mark, and each parental version's part of the same chapters
+/// (each version's parts start at the same chapters), from the mark in that part (`None` at its start), as Encore's
+/// (docs/encore-behavior.md 9.149: the item ends with the part, without the part's end action). A title not in parts:
+/// `playlist`, `versions` and `mark` as they are.
+fn item_part(
+    nav: &TitleNav,
+    playlist: u32,
+    mut versions: Vec<(u8, u32)>,
+    mark: Option<u32>,
+) -> (u32, Vec<(u8, u32)>, Option<u32>) {
+    let from = mark.unwrap_or(0);
+    let part_of = |segments: &[Segment]| {
+        segments
+            .iter()
+            .rev()
+            .find(|segment| segment.first <= from)
+            .cloned()
+    };
+    let Some(top) = part_of(&nav.segments) else {
+        return (playlist, versions, mark);
+    };
+    for (version, below) in versions.iter_mut().skip(1).zip(&nav.version_segments) {
+        if let Some(part) = part_of(below) {
+            version.1 = part.playlist;
+        }
+    }
+    if let Some(first) = versions.first_mut() {
+        first.1 = top.playlist;
+    }
+    let mark = Some(from.saturating_sub(top.first)).filter(|mark| *mark > 0);
+    (top.playlist, versions, mark)
+}
+
 /// M6.555: plays the version of a title for the player's age where the commands go on after it (a project
 /// playlist's item): with versions, [`VERSION_GPR`] counts those whose age the player's (PSR13) is below (the versions
 /// go down in age, the last for all ages) and the version it names plays; without, the title's own playlist. M6.1274:
@@ -1034,7 +1124,8 @@ fn version_choice(playlist: u32, versions: &[(u8, u32)], mark: Option<u32>) -> V
     }
     for (index, (_, version)) in versions.iter().enumerate() {
         commands.push(NavCommand::if_eq(VERSION_GPR, number(index)));
-        commands.push(NavCommand::play_pl(*version));
+        // M6.1648: from the mark too (it played each version from its start).
+        commands.push(play(*version));
     }
     commands
 }
@@ -1051,6 +1142,7 @@ fn title_object(
             &title.end_action,
             title.end_override.as_ref(),
             &title.end_streams,
+            None,
         )?);
         return Ok(finish_object(commands));
     }
@@ -1538,6 +1630,7 @@ mod tests {
             chapter_playlists: BTreeMap::new(),
             chapter_playlist_entries: BTreeMap::new(),
             disc_age: None,
+            ..TitleMap::default()
         };
         let titles = vec![
             TitleNav {
@@ -1664,6 +1757,7 @@ mod tests {
             chapter_playlists: BTreeMap::new(),
             chapter_playlist_entries: BTreeMap::new(),
             disc_age: None,
+            ..TitleMap::default()
         };
         let title = |playlist, parental, versions, items| TitleNav {
             end_override: None,
@@ -1732,6 +1826,7 @@ mod tests {
             chapter_playlists: BTreeMap::new(),
             chapter_playlist_entries: BTreeMap::new(),
             disc_age: None,
+            ..TitleMap::default()
         };
         let titles = vec![TitleNav {
             end_override: None,
@@ -1779,6 +1874,7 @@ mod tests {
             chapter_playlists: BTreeMap::new(),
             chapter_playlist_entries: BTreeMap::new(),
             disc_age: None,
+            ..TitleMap::default()
         };
         let titles = vec![
             TitleNav {
@@ -2266,6 +2362,118 @@ mod tests {
         assert_eq!(
             object(6)?.get(3..5),
             Some(&[NavCommand::play_pl_mark(10, 1), NavCommand::if_eq(3, 1)][..])
+        );
+        Ok(())
+    }
+
+    /// M6.1648: a project playlist's item of a timeline in parts plays the part it starts in, from its mark there, and
+    /// the playlist goes on as that part ends (Encore's Blu-ray of docs/encore-behavior.md 9.149), each parental
+    /// version its own part of the same chapters; a timeline not in parts plays its own playlist.
+    #[test]
+    fn a_playlists_item_plays_the_part_it_starts_in() -> Result<(), BdError> {
+        use disccraft_project::PlaylistItem;
+        let mut map = TitleMap::default();
+        for (timeline, title) in [(5, 1), (6, 2), (7, 3)] {
+            let _ = map.timelines.insert(timeline, title);
+        }
+        let part = |playlist, first| Segment {
+            playlist,
+            first,
+            end_action: Link::Stop,
+            end_override: None,
+            end_streams: EndStreams::default(),
+        };
+        let title = |playlist, items, segments, versions, version_segments| TitleNav {
+            playlist,
+            end_action: Link::Stop,
+            end_override: None,
+            end_streams: EndStreams::default(),
+            parental: None,
+            versions,
+            items,
+            segments,
+            version_segments,
+        };
+        let items = [
+            PlaylistItem::Timeline(TimelineId(5)),
+            PlaylistItem::TimelineChapter {
+                id: TimelineId(5),
+                chapter: 1,
+            },
+            PlaylistItem::TimelineChapter {
+                id: TimelineId(5),
+                chapter: 2,
+            },
+            PlaylistItem::TimelineChapter {
+                id: TimelineId(5),
+                chapter: 3,
+            },
+            PlaylistItem::Timeline(TimelineId(6)),
+            PlaylistItem::TimelineChapter {
+                id: TimelineId(7),
+                chapter: 3,
+            },
+            PlaylistItem::TimelineChapter {
+                id: TimelineId(7),
+                chapter: 1,
+            },
+        ];
+        let titles = vec![
+            title(
+                1,
+                Vec::new(),
+                vec![part(10, 0), part(11, 2)],
+                Vec::new(),
+                Vec::new(),
+            ),
+            title(2, Vec::new(), Vec::new(), Vec::new(), Vec::new()),
+            // A parental version (for 6 and up) of its own parts.
+            title(
+                3,
+                Vec::new(),
+                vec![part(12, 0), part(13, 2)],
+                vec![(6, 3), (0, 20)],
+                vec![vec![part(14, 0), part(15, 2)]],
+            ),
+            title(
+                0,
+                items.iter().map(|item| (*item, Vec::new())).collect(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+            ),
+        ];
+        let navigation = build_navigation(&Link::Stop, &titles, &[], &map)?;
+        let plays = |commands: &[NavCommand]| -> Vec<NavCommand> {
+            let (pl, mark) = (NavCommand::play_pl(0).0, NavCommand::play_pl_mark(0, 0).0);
+            commands
+                .iter()
+                .filter(|command| {
+                    command.0.get(..4) == pl.get(..4) || command.0.get(..4) == mark.get(..4)
+                })
+                .copied()
+                .collect()
+        };
+        // Objects: first play, top menu, the titles; the playlist's is the sixth.
+        let playlist = navigation
+            .objects
+            .get(5)
+            .map(|object| plays(&object.commands))
+            .ok_or_else(|| invalid("missing object"))?;
+        assert_eq!(
+            playlist,
+            [
+                NavCommand::play_pl(10),
+                NavCommand::play_pl_mark(10, 1),
+                NavCommand::play_pl(11),
+                NavCommand::play_pl_mark(11, 1),
+                NavCommand::play_pl(2),
+                // The parental version's: the top one's part, then the version's.
+                NavCommand::play_pl_mark(13, 1),
+                NavCommand::play_pl_mark(15, 1),
+                NavCommand::play_pl_mark(12, 1),
+                NavCommand::play_pl_mark(14, 1),
+            ]
         );
         Ok(())
     }
@@ -2864,6 +3072,7 @@ mod tests {
             chapter_playlists: BTreeMap::new(),
             chapter_playlist_entries: BTreeMap::new(),
             disc_age: None,
+            ..TitleMap::default()
         };
         let titles = vec![TitleNav {
             end_override: None,
@@ -2925,6 +3134,76 @@ mod tests {
         Ok(())
     }
 
+    /// M6.1680: a title whose end goes to a menu that never ends by itself calls it (Branch_CallObject) and then jumps to
+    /// its own start, twice (libbluray runs the command after the one it says it resumes at); a menu that can end by
+    /// itself, and a title that is not to start again, are jumped to as before.
+    #[test]
+    fn a_titles_end_calls_a_menu_that_never_ends_and_starts_again() -> Result<(), BdError> {
+        let title = |playlist, menu| TitleNav {
+            end_override: None,
+            end_streams: EndStreams::default(),
+            parental: None,
+            versions: Vec::new(),
+            items: Vec::new(),
+            segments: Vec::new(),
+            version_segments: Vec::new(),
+            playlist,
+            end_action: Link::Menu {
+                id: MenuId(menu),
+                button: None,
+            },
+        };
+        let titles = vec![title(10, 7), title(11, 8)];
+        let menu = |id, playlist, end_action| MenuNav {
+            end_override: None,
+            end_streams: EndStreams::default(),
+            button_overrides: Vec::new(),
+            id,
+            playlist,
+            end_action,
+            buttons: vec![Link::Resume],
+            motion: None,
+            button_prefix: Vec::new(),
+            select: 0,
+            pages: None,
+        };
+        let menus = vec![menu(7, 20, Link::NotSet), menu(8, 21, Link::Stop)];
+        let timelines: BTreeMap<u64, u16> = [(1, 1), (2, 2)].into_iter().collect();
+        let before = TitleMap {
+            timelines: timelines.clone(),
+            ..TitleMap::default()
+        };
+        let after = TitleMap {
+            timelines,
+            starting_again: [1, 2].into_iter().collect(),
+            ending_menus: [8].into_iter().collect(),
+            ..TitleMap::default()
+        };
+        let commands = |map: &TitleMap, object: usize| -> Result<Vec<NavCommand>, BdError> {
+            let navigation = build_navigation(&Link::Stop, &titles, &menus, map)?;
+            let found = navigation
+                .objects
+                .get(object)
+                .ok_or_else(|| invalid("missing title object"))?;
+            Ok(found.commands.clone())
+        };
+        // Titles 1 and 2's movie objects (after the first playback and the top menu).
+        let first = commands(&before, 2)?;
+        let [play, jump] = first.as_slice() else {
+            return Err(invalid("not a playlist and a jump"));
+        };
+        assert_eq!(play, &NavCommand::play_pl(10));
+        assert_eq!(jump.opcode(), NavCommand::jump_object(0).opcode());
+        let again = NavCommand::jump_title(1);
+        assert_eq!(
+            commands(&after, 2)?,
+            [*play, NavCommand::call_object(jump.dst()), again, again]
+        );
+        // The menu that stops as its time is up.
+        assert_eq!(commands(&after, 3)?, commands(&before, 3)?);
+        Ok(())
+    }
+
     #[test]
     fn button_commands_for_links() -> Result<(), BdError> {
         let map = TitleMap {
@@ -2934,6 +3213,7 @@ mod tests {
             chapter_playlists: BTreeMap::new(),
             chapter_playlist_entries: BTreeMap::new(),
             disc_age: None,
+            ..TitleMap::default()
         };
         let titles = vec![TitleNav {
             end_override: None,

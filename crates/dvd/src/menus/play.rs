@@ -15,6 +15,7 @@ use disccraft_transcode::{
 use rayon::prelude::*;
 
 use super::MotionSource;
+use super::made::{MadeOf, picture_420, picture_rgb};
 use crate::thumbnails::{InFields, MovingThumbnails, ThumbnailFrame, pictures, still_thumbnails};
 
 /// The video of a moving menu on a DVD or a Blu-ray disc with standard-definition menus: bits a second, the average
@@ -103,24 +104,93 @@ impl<'a> Play<'a> {
         first.ok_or_else(|| TranscodeError::Encode("motion menu produced no frames".to_string()))
     }
 
-    /// Gives `write` the pictures of `pieces`, one piece after the other, as a DVD's MPEG-2 video of the average and the peak
-    /// rate `rates`, a GOP starting on the frames `gop_starts` of it (where the later plays start) as well as regularly.
-    pub(super) fn dvd_video(
+    /// The settings of the DVD encoder of a play of the average and the peak rate `rates`, a GOP starting on the frames
+    /// `gop_starts` of it (where the later plays start) as well as regularly.
+    fn dvd_options(
         &self,
         (standard, rates): (Standard, (u32, u32)),
-        pieces: &[Range<u64>],
         gop_starts: &[u64],
-        write: &mut dyn FnMut(&[u8]) -> Result<(), TranscodeError>,
-    ) -> Result<(), TranscodeError> {
+    ) -> TranscodeOptions {
         let (video_bitrate, max_bitrate) = rates;
-        let options = TranscodeOptions {
+        TranscodeOptions {
             standard,
             video_bitrate,
             max_bitrate,
             wide: self.project.menu_wide_on_disc(self.menu),
             gop_starts: gop_starts.to_vec(),
             ..TranscodeOptions::default()
+        }
+    }
+
+    /// M6.1672: how [`Play::dvd_video`] codes the pictures (the encoder's settings and the order of the fields, as it is
+    /// given them), in words.
+    pub(super) fn dvd_coding(
+        &self,
+        coding: (Standard, (u32, u32)),
+        gop_starts: &[u64],
+        version: u32,
+    ) -> Result<String, TranscodeError> {
+        let options = self.dvd_options(coding, gop_starts);
+        let top_first = self.top_first()?;
+        Ok(format!("dvd {version} {options:?} top first {top_first:?}"))
+    }
+
+    /// M6.1672: how [`Play::hd_video`] codes the pictures, in words (as [`Play::dvd_coding`]).
+    pub(super) fn hd_coding(
+        &self,
+        options: &HdOptions,
+        loop_frame: Option<u64>,
+        version: u32,
+    ) -> Result<String, TranscodeError> {
+        let top_first = self.top_first()?;
+        Ok(format!(
+            "hd {version} {options:?} top first {top_first:?} gop starts {loop_frame:?}"
+        ))
+    }
+
+    /// M6.1672: what the encoder of the pictures of `pieces` is given ([`Play::dvd_video`]'s when `hd` is false, else
+    /// [`Play::hd_video`]'s), coded as `coding` says: the pictures drawn and not encoded.
+    pub(super) fn made_of(
+        &self,
+        coding: &str,
+        pieces: &[Range<u64>],
+        hd: bool,
+    ) -> Result<MadeOf, TranscodeError> {
+        let convert = if self.top_first()?.is_some() {
+            rgb_to_frame420_fields
+        } else {
+            rgb_to_frame420
         };
+        let hash = |drawn: RenderedMenu| {
+            if hd {
+                return Ok(picture_rgb(&drawn.rgb));
+            }
+            convert(drawn.width, drawn.height, &drawn.rgb)
+                .map(|frame| picture_420(&frame))
+                .map_err(|error| TranscodeError::Encode(error.to_string()))
+        };
+        let mut made = MadeOf::new(coding);
+        for piece in pieces {
+            self.each(piece.clone(), &hash, &mut |_, picture: &u64| {
+                made.add(*picture);
+                Ok(())
+            })?;
+        }
+        Ok(made)
+    }
+
+    /// Gives `write` the pictures of `pieces`, one piece after the other, as a DVD's MPEG-2 video of the average and the peak
+    /// rate `rates`, a GOP starting on the frames `gop_starts` of it (where the later plays start) as well as regularly.
+    /// M6.1672: `made` is given the pictures the encoder is given, the first time it goes over them.
+    pub(super) fn dvd_video(
+        &self,
+        coding: (Standard, (u32, u32)),
+        pieces: &[Range<u64>],
+        gop_starts: &[u64],
+        made: &mut MadeOf,
+        write: &mut dyn FnMut(&[u8]) -> Result<(), TranscodeError>,
+    ) -> Result<(), TranscodeError> {
+        let options = self.dvd_options(coding, gop_starts);
         let top_first = self.top_first()?;
         let convert = if top_first.is_some() {
             rgb_to_frame420_fields
@@ -144,7 +214,14 @@ impl<'a> Play<'a> {
             frames,
             &mut |take| {
                 let mut at = 0..frames;
-                let mut next = |frame: &Frame420| at.next().map_or(Ok(()), |at| take(at, frame));
+                let mut next = |frame: &Frame420| {
+                    at.next().map_or(Ok(()), |at| {
+                        if made.pictures() < frames {
+                            made.add(picture_420(frame));
+                        }
+                        take(at, frame)
+                    })
+                };
                 for piece in pieces {
                     let start = usize::try_from(piece.start).unwrap_or(usize::MAX);
                     let end = usize::try_from(piece.end).unwrap_or(usize::MAX);
@@ -172,39 +249,44 @@ impl<'a> Play<'a> {
     }
 
     /// Writes the pictures of `pieces`, one piece after the other, to the file `es` as the video of a Blu-ray disc with HD
-    /// menus, a GOP starting on the frame `loop_frame` of it: its access units.
+    /// menus, a GOP starting on the frame `loop_frame` of it: its access units. M6.1672: `made` is given the pictures the
+    /// encoder is given, the first time it goes over them.
     pub(super) fn hd_video(
         &self,
         options: &HdOptions,
         pieces: &[Range<u64>],
         loop_frame: Option<u64>,
-        es: &Path,
+        (es, made): (&Path, &mut MadeOf),
     ) -> Result<Vec<AccessUnit>, TranscodeError> {
         let mut encoder = H264Frames::of_fields(options, self.top_first()?)?.into_file(es)?;
         if let Some(frame) = loop_frame {
             encoder.set_gop_starts(&[frame])?;
         }
-        let encode = |frames: Range<u64>, encoder: &mut H264Frames| {
-            let mut before = 0_u64;
-            for piece in pieces {
-                // The piece's frames that are among `frames`, by their number in the piece.
-                let from = frames.start.saturating_sub(before);
-                let to = frames.end.saturating_sub(before);
-                before = before.saturating_add(piece.end.saturating_sub(piece.start));
-                let there = piece.start.saturating_add(from).min(piece.end)
-                    ..piece.start.saturating_add(to).min(piece.end);
-                if there.is_empty() {
-                    continue;
+        let frames: u64 = pieces.iter().map(|piece| piece.end - piece.start).sum();
+        let encode =
+            |frames: Range<u64>, encoder: &mut H264Frames, mut made: Option<&mut MadeOf>| {
+                let mut before = 0_u64;
+                for piece in pieces {
+                    // The piece's frames that are among `frames`, by their number in the piece.
+                    let from = frames.start.saturating_sub(before);
+                    let to = frames.end.saturating_sub(before);
+                    before = before.saturating_add(piece.end.saturating_sub(piece.start));
+                    let there = piece.start.saturating_add(from).min(piece.end)
+                        ..piece.start.saturating_add(to).min(piece.end);
+                    if there.is_empty() {
+                        continue;
+                    }
+                    self.each(there, &|drawn| Ok(drawn.rgb), &mut |_, rgb: &Vec<u8>| {
+                        if let Some(made) = made.as_deref_mut() {
+                            made.add(picture_rgb(rgb));
+                        }
+                        encoder.push_rgb(rgb)
+                    })?;
                 }
-                self.each(there, &|drawn| Ok(drawn.rgb), &mut |_, rgb: &Vec<u8>| {
-                    encoder.push_rgb(rgb)
-                })?;
-            }
-            Ok(())
-        };
-        let frames = pieces.iter().map(|piece| piece.end - piece.start).sum();
-        encode(0..frames, &mut encoder)?;
-        encoder.finish_in_file(&mut |frames, encoder| encode(frames, encoder))
+                Ok(())
+            };
+        encode(0..frames, &mut encoder, Some(made))?;
+        encoder.finish_in_file(&mut |frames, encoder| encode(frames, encoder, None))
     }
 
     /// Draws the pictures `frames` and gives them to `take` one after another as `make` makes them, each with its
@@ -236,16 +318,24 @@ impl<'a> Play<'a> {
             let next = frames.start.saturating_add(DRAWN_AT_ONCE).min(end);
             let indexes = frames.start..next;
             frames.start = next;
-            // The background is decoded while the buttons' videos are.
+            // The background is decoded while the buttons' videos are. (M6.1656: after its end, black.)
             let (backgrounds, buttons) = rayon::join(
                 || {
                     indexes
                         .clone()
                         .map(|index| {
                             let video = background.as_mut();
-                            video.map(|video| video.frame(index)).transpose()
+                            video
+                                .map(|video| {
+                                    if video.is_past_its_end(index)? {
+                                        Ok(None)
+                                    } else {
+                                        video.frame(index).map(Some)
+                                    }
+                                })
+                                .transpose()
                         })
-                        .collect::<Result<Vec<Option<MenuVideoFrame>>, TranscodeError>>()
+                        .collect::<Result<Vec<Option<Option<MenuVideoFrame>>>, TranscodeError>>()
                 },
                 || match &self.moving {
                     Some(moving) => moving.frames_at(indexes.clone(), end),
@@ -256,7 +346,9 @@ impl<'a> Play<'a> {
                 .into_par_iter()
                 .zip(buttons?)
                 .map(|(background, (moving, later))| {
-                    let background = background.map(|frame| frame.rgb()).transpose()?;
+                    let background = background
+                        .map(|frame| frame.map_or_else(|| Ok(black(project)), |frame| frame.rgb()))
+                        .transpose()?;
                     let buttons = self.moving.as_ref().map_or(&self.still, |_| &moving);
                     let mut drawn = draw(project, menu, background.as_deref(), buttons)?;
                     // M6.958: the buttons' videos half a frame later, in the second field's lines.
@@ -309,6 +401,12 @@ impl<'a> Play<'a> {
             .and_then(MenuVideo::top_first)
             .or_else(|| buttons.then_some(true))
     }
+}
+
+/// M6.1656: the disc's frame of black, behind a menu after the end of its video.
+fn black(project: &Project) -> Vec<u8> {
+    let (width, height) = disccraft_project::frame_size(&project.settings);
+    vec![0; usize::from(width) * usize::from(height) * 3]
 }
 
 /// Puts the second field's lines of `second` in `drawn`: the bottom field's when the top one is shown first

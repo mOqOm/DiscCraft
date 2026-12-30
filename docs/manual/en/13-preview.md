@@ -32,7 +32,7 @@ The control bar at the bottom contains the following items, from left to right.
 | Magnification | Below the screen icons. **100%** (to start with) or **50%**. Choosing one resizes the window |
 | Audio / Subtitles | Next to the speaker and subtitle icons, select the track to play (only while playing a title) |
 | Current Item | Three lines. For a menu: Menu Name / Selected Button / Still or Motion (**Motion (not rendered)** while it stands still, **Rendering ‹n›%** while it is rendered). For a title: Title Name / Chapter / Playback Time |
-| Title / Menu | The T button is the remote control's Title Button. The list button is the Menu button (on Blu-ray, the Pop-up Menu appears below it; [16.1](16-bluray.md#161-pop-up-menus)) |
+| Title / Menu | The T button is the remote control's Title Button. The list button is the Menu button (on Blu-ray, the Pop-up Menu appears below it; [16.1](16-bluray.md#161-pop-up-menus)). Pressed in a menu, Menu goes back to the title that led there (to where Menu was pressed in it, or to its start when it ended), as in Encore's preview; in a menu that no title led to, it does nothing |
 | Directional Keys | Use the up, down, left, and right of the round directional pad to move between buttons. The center circle is Enter |
 | Playback | Previous Chapter / Stop / Pause / Play / Next Chapter. Below these are **Run the End Action** and a field for the chapter number (**Go to Chapter**) |
 | Exit | **Exit Here** (opens the item you are viewing and exits) and **Exit and Return** (returns to before opening). Below them **Render** renders the motion menu that is shown |
@@ -64,15 +64,17 @@ The control bar at the bottom contains the following items, from left to right.
   >   item each time (up to 99 times here), playing them like a standard player.
 - Rendered Motion Menus (**File ▸ Render ▸ Motion Menu**) play the background video and Motion Buttons, looping from
   the loop point, just like on disc. Before rendering, or after changing the project, it displays the unrendered menu
-  (the first frame of the background) and says **Motion (not rendered)**; **Render** in the control bar renders it, and then it moves. HD Blu-ray Motion Menus also play here after rendering (or after building a disc
-  using the same cache).
+  (the first frame of the background) and says **Motion (not rendered)**; **Render** in the control bar renders it, and then it moves. They also play after building a disc with the same cache (HD Blu-ray Motion Menus
+  too, and those an earlier version rendered there, which the build takes as they are). After a change the menu does not show, rendering only draws its pictures and takes the one
+  made of them before ([Pre-converting](05-assets.md#pre-converting)).
 - A menu's **Duration**, **Loop Count**, **Loop Point**, **End Action** and **Override** run as they do on the disc: once
-  its time is up, or it has played as often as it should, the menu goes where its End Action leads.
+  its time is up, or it has played as often as it should (once, and then as many times more as its **Loop Count** says,
+  as in Encore), the menu goes where its End Action leads.
 
   > **Details**
   >
   > - A still menu without an End Action stays until a button is pressed. A motion menu without one stops on its last
-  >   picture when its **Loop Count** is 1, and otherwise plays again from its loop point.
+  >   picture when its **Loop Count** is **None**, and otherwise plays again from its loop point.
   > - Moving to another button does not start the time again. Pressing a button without a link does what it does on the
   >   disc: on a DVD the menu starts over (its time and its count), on a Blu-ray it goes on.
   > - The time of a motion menu that is not rendered goes by just the same, while its picture stands still. It does not
@@ -103,4 +105,6 @@ chapter playlist). The remote's chapter keys go through a timeline's chapters an
 next item. If you have not built the project, it displays the video and audio of the selected timeline directly
 (press Space to play with sound. The subtitles of a subtitle track whose eye is on also appear, in their Color Set
 colors; as in Encore, none is on when a project is opened). DTS tracks do not play; the status bar
-says so.
+says so. The remote's Menu button pressed in a menu does what the disc does in a player, where the Project Preview goes
+back to the title as Encore's preview does: on a DVD it brings up the root menu of the title set of the title played
+last (on a DVD made by DiscCraft, that title's Remote Menu, from its start; before a title has played, title 1's).

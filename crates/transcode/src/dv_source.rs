@@ -135,7 +135,7 @@ pub(crate) fn dv_handler(code: &[u8]) -> bool {
 pub(crate) fn quicktime_pixel_aspect(path: &Path) -> Option<(u32, u32)> {
     use craft_media::isobmff::{self, TrackKind};
     use std::io::{Read, Seek, SeekFrom};
-    let source = std::fs::File::open(path).ok()?;
+    let source = crate::read_trouble::open_file(path).ok()?;
     let file = isobmff::open(&source).ok()?;
     let track = file.tracks.get(file.track_of_kind(TrackKind::Video)?)?;
     let entry = track.entries.first()?;
@@ -150,7 +150,7 @@ pub(crate) fn quicktime_pixel_aspect(path: &Path) -> Option<(u32, u32)> {
     }
     let sample = track.samples.first()?;
     let mut frame = Vec::new();
-    let mut file = std::fs::File::open(path).ok()?;
+    let mut file = crate::read_trouble::open_file(path).ok()?;
     let _ = file.seek(SeekFrom::Start(sample.offset)).ok()?;
     let _ = file
         .take(u64::from(sample.size).min(disccraft_dv::SEQUENCE as u64))
@@ -231,7 +231,7 @@ fn is_mxf_dv(head: &[u8]) -> bool {
 /// it is, in craft-media's MXF demuxer's table. `None` without such a track or with no frames listed.
 fn mxf_frames(path: &Path) -> Option<Vec<(u64, u32)>> {
     use craft_media::mxf::{Codec, TrackKind};
-    let source = std::fs::File::open(path).ok()?;
+    let source = crate::read_trouble::open_file(path).ok()?;
     let file = craft_media::mxf::open(&source).ok()?;
     let track = file
         .tracks
@@ -254,7 +254,7 @@ pub(crate) fn first_mxf_frame(path: &Path, head: &[u8]) -> Option<Vec<u8>> {
         return None;
     }
     let &(at, size) = mxf_frames(path)?.first()?;
-    let mut file = std::fs::File::open(path).ok()?;
+    let mut file = crate::read_trouble::open_file(path).ok()?;
     let _ = file.seek(SeekFrom::Start(at)).ok()?;
     let mut frame = Vec::new();
     let _ = file
@@ -275,7 +275,7 @@ fn is_matroska_dv(head: &[u8]) -> bool {
 /// its frames are compressed or encrypted.
 fn matroska_frames(path: &Path) -> Option<Vec<(u64, u32)>> {
     use craft_media::matroska::{Codec, Demuxer, OpenOptions};
-    let source = std::fs::File::open(path).ok()?;
+    let source = crate::read_trouble::open_file(path).ok()?;
     let options = OpenOptions {
         index: true,
         verify_crc: false,

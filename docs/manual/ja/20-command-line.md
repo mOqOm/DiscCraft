@@ -59,6 +59,8 @@ disccraft-cli --version
   ビットレートを決めたビデオがあれば、どこまで下げれば入るかをノートが言う（`note: building again with --fit lowers the bit
   rate DiscCraft chose for the video from 6740 to 6340 kbit/s, so that the disc fits`）。`--fit` を付けると、画面の
   **収まるようにビルドし直す** と同じく、そのビットレートでビルドし直す（2 回まで。[14.6](14-build.md#146-出力について)）。
+  2 層の DVD より大きい DVD のイメージと DDP イメージは作らず、ビルドはその大きさを言うエラーで終わる（終了コード 1）が、
+  あとに同じノートが続き、`--fit` はこれもビルドし直す。
   プロジェクトに下げたビットレートを使っているあいだは、ビルドのたびにそう言い（`note: the bit rate DiscCraft chose for the
   video is lowered to take 1 MiB off the disc, as a build came out larger than the disc (built again once); …`）、
   `exec <project.dcproj> disc.forgetFit` で戻す
@@ -85,7 +87,9 @@ disccraft-cli --version
   >   ファイルの中にあり、VOBU の頭で、その VOB とセルの NAV パックがあるか）、VOBU とタイムのマップ、コマンドとメニューの
   >   ボタンのジャンプとリンク（タイトル、メニュー、PGC、プログラム、行、ボタン）、イメージなら各タイトルセットと VOB の位置
   > - Blu-ray: `index.bdmv`、`MovieObject.bdmv`、各プレイリストとクリップ情報のファイル（あるか、中のすべてのブロックがファイルに
-  >   収まるか、`BACKUP` の写しと同じか）、ファーストプレイ・トップメニュー・各タイトルからムービーオブジェクトへ、コマンドの
+  >   収まるか、`BACKUP` の写しと同じか）、ファーストプレイとトップメニューからムービーオブジェクトへ（どちらもなしの
+  >   0xFFFF でもよい。Encore はファーストプレイが止まるディスク、タイトルボタンを決めないディスクにそう書く）、
+  >   各タイトルからムービーオブジェクトへ、コマンドの
   >   ムービーオブジェクト・タイトル・プレイリスト・マーク、各プレイアイテムのクリップ情報とストリームのファイルと、IN と OUT が
   >   クリップの中にあるか、各チャプターマークがそのプレイアイテムの中にあるか、ストリームのファイルがクリップの言う長さあるか、
   >   メニューのボタン（既定のボタン、隣、絵、コマンド）、途中のマークからくり返すメニューのボタンが、そのマークから読み始める

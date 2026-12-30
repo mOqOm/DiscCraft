@@ -559,7 +559,14 @@ pub(crate) const STATES: &[State] = &[
         name: "a slideshow playing",
         kind: SLIDESHOW,
         set_up: |window| {
-            // (A slideshow: the sweep's video cannot be read, and its timeline does not play.)
+            // (A slideshow: the sweep's video cannot be read, and its timeline does not play.) M6.1664: of an hour,
+            // longer than a test waits for anything: its 6 s were over when the test's thread was held up that long,
+            // and the rows were then of a show that had ended ([`a_slideshow_playing_plays_on`]).
+            let shows = &window.app.session.project.slideshows;
+            if let Some(&show) = shows.keys().next() {
+                let hour = json!({ "slideshow": show, "slide": 0, "seconds": 3_600 });
+                let _ = window.run("slideshow.setSlideDuration", hour);
+            }
             in_use(window, Panel::SlideshowViewer);
             act(window, Action::Play);
         },
@@ -1048,6 +1055,29 @@ fn the_rows_of_view_window_and_help_are_chosen_with_the_mouse_and_the_keys() {
     );
 }
 
+/// M6.1664: the state of a slideshow playing is so still after its test's thread was held up for longer than its show
+/// lasted (6 s): Timeline ▸ Stop had gone grey under the keys going down to it, once on a busy computer (M6.1658: "↓ to
+/// \"Stop\": the keyboard went over […]", which a test held up for 6.2 s before the keys said each time).
+#[test]
+fn a_slideshow_playing_plays_on() {
+    let dir = disccraft_test_support::TempDir::new("menu-bar-playing").unwrap();
+    let state = STATES
+        .iter()
+        .find(|state| state.name == "a slideshow playing")
+        .unwrap();
+    let (mut window, _) = window_in(dir.path(), state);
+    assert!(window.app.is_playing());
+    std::thread::sleep(std::time::Duration::from_secs(7));
+    for _ in 0..2 {
+        let _ = window.pass(Vec::new());
+    }
+    assert!(window.app.is_playing());
+    let stop = rows(&window.app)
+        .into_iter()
+        .find(|row| row.name() == "Timeline ▸ Stop");
+    assert!(stop.is_some_and(|row| row.enabled));
+}
+
 /// M6.1482: File ▸ Set as First Play from the menu bar, with the mouse and with the keys, makes what is chosen the
 /// First Play (a test window that does not give the UI runtime its input never gets the bar's choice back).
 #[test]
@@ -1235,6 +1265,167 @@ fn clear_takes_a_menus_text_or_picture_chosen_alone() {
             "{kind}: nothing chosen"
         );
     }
+}
+
+/// M6.1687, as Encore CS6 pastes a row of the Project panel (docs/encore-behavior.md 9.157): Copy keeps an asset too (it
+/// was grey); Paste with the Menu Viewer in use puts the row copied last on the menu there: a sound is the menu's audio,
+/// a picture is placed on it, a video makes a new timeline and a button that plays it, a timeline or a menu (the menu
+/// itself too) a button that plays it (Paste made a copy of the timeline or menu, and did nothing of an asset). Paste is
+/// grey for an asset in the Project panel in use, and for a timeline in the Timeline Viewer in use (it made a copy).
+#[test]
+fn a_row_copied_is_pasted_on_the_menu_in_the_menu_viewer() {
+    use disccraft_project::{GraphicKind, Link};
+    let dir = disccraft_test_support::TempDir::new("paste-on-menu").unwrap();
+    let state = State {
+        name: "",
+        kind: MENU,
+        set_up: |window| in_use(window, Panel::MenuViewer),
+    };
+    let (mut window, _) = window_in(dir.path(), &state);
+    let Selection::Menu(menu) = window.app.selection else {
+        panic!("no menu chosen");
+    };
+    let asset = |window: &Window, file: &str| {
+        let assets = window.app.session.project.assets.iter();
+        let mut found = assets.filter(|(_, asset)| asset.path.ends_with(file));
+        *found.next().map(|(id, _)| id).unwrap()
+    };
+    let (sound, picture, video) = (
+        asset(&window, "sound.wav"),
+        asset(&window, "picture.png"),
+        asset(&window, "bars.m2v"),
+    );
+    let timeline = *window.app.session.project.timelines.keys().next().unwrap();
+    let shown = |window: &Window| window.app.session.project.menu(menu).unwrap().clone();
+    let timelines = |window: &Window| window.app.session.project.timelines.len();
+    let mut wrong = Vec::new();
+    let copy = |window: &mut Window, wrong: &mut Vec<String>, row: Selection| {
+        window.app.select(row);
+        in_use(window, Panel::Project);
+        if !row_of(window, Action::Copy).enabled {
+            wrong.push(format!("Copy of {row:?}: grey"));
+        }
+        act(window, Action::Copy);
+        if window.app.project_clipboard != row {
+            wrong.push(format!(
+                "Copy of {row:?}: {:?} kept",
+                window.app.project_clipboard
+            ));
+        }
+    };
+    let paste = |window: &mut Window, wrong: &mut Vec<String>, row: Selection| {
+        window.app.select(Selection::Menu(menu));
+        in_use(window, Panel::MenuViewer);
+        if !row_of(window, Action::Paste).enabled {
+            wrong.push(format!("Paste of {row:?} in the Menu Viewer: grey"));
+        }
+        act(window, Action::Paste);
+        let _ = window.settle_media();
+        let _ = window.settle();
+    };
+    // A sound: the menu's audio.
+    copy(&mut window, &mut wrong, Selection::Asset(sound));
+    if row_of(&window, Action::Paste).enabled {
+        wrong.push("Paste of an asset in the Project panel: not grey".to_owned());
+    }
+    let before = (shown(&window), timelines(&window));
+    paste(&mut window, &mut wrong, Selection::Asset(sound));
+    if shown(&window).audio != Some(sound) {
+        wrong.push(format!(
+            "the sound pasted: the audio is {:?}",
+            shown(&window).audio
+        ));
+    }
+    // A picture: placed on the menu.
+    copy(&mut window, &mut wrong, Selection::Asset(picture));
+    paste(&mut window, &mut wrong, Selection::Asset(picture));
+    let graphics = shown(&window).graphics;
+    let placed = graphics.last().map(|graphic| &graphic.kind);
+    if graphics.len() != before.0.graphics.len() + 1
+        || !matches!(placed, Some(GraphicKind::Image { asset }) if *asset == picture)
+    {
+        wrong.push(format!("the picture pasted: {} graphics", graphics.len()));
+    }
+    // A video: a new timeline of it, and a button that plays it.
+    copy(&mut window, &mut wrong, Selection::Asset(video));
+    let known: Vec<_> = window
+        .app
+        .session
+        .project
+        .timelines
+        .keys()
+        .copied()
+        .collect();
+    paste(&mut window, &mut wrong, Selection::Asset(video));
+    let made: Vec<_> = (window.app.session.project.timelines.iter())
+        .filter(|(id, _)| !known.contains(id))
+        .map(|(id, made)| (*id, made.video))
+        .collect();
+    let last = |window: &Window| {
+        shown(window)
+            .buttons
+            .last()
+            .map(|button| button.link.clone())
+    };
+    match made.as_slice() {
+        [(id, of)] if *of == video => {
+            let plays = Some(Link::Timeline {
+                id: *id,
+                chapter: 0,
+            });
+            if last(&window) != plays {
+                wrong.push(format!(
+                    "the video pasted: the last button plays {:?}",
+                    last(&window)
+                ));
+            }
+        }
+        made => wrong.push(format!("the video pasted: timelines made {made:?}")),
+    }
+    // A timeline: a button that plays it (not a copy of it).
+    copy(&mut window, &mut wrong, Selection::Timeline(timeline));
+    let (buttons, count) = (shown(&window).buttons.len(), timelines(&window));
+    paste(&mut window, &mut wrong, Selection::Timeline(timeline));
+    let plays = Link::Timeline {
+        id: timeline,
+        chapter: 0,
+    };
+    if shown(&window).buttons.len() != buttons + 1 || last(&window) != Some(plays) {
+        wrong.push(format!(
+            "the timeline pasted: the last button plays {:?}",
+            last(&window)
+        ));
+    }
+    if timelines(&window) != count {
+        wrong.push("the timeline pasted: copied".to_owned());
+    }
+    // The menu itself: a button that shows it.
+    copy(&mut window, &mut wrong, Selection::Menu(menu));
+    let menus = window.app.session.project.menus.len();
+    paste(&mut window, &mut wrong, Selection::Menu(menu));
+    let shows = Link::Menu {
+        id: menu,
+        button: None,
+    };
+    if last(&window) != Some(shows) || window.app.session.project.menus.len() != menus {
+        wrong.push(format!(
+            "the menu pasted: the last button plays {:?}",
+            last(&window)
+        ));
+    }
+    // A timeline in the Timeline Viewer in use: grey, and its key makes nothing.
+    copy(&mut window, &mut wrong, Selection::Timeline(timeline));
+    window.app.select(Selection::Timeline(timeline));
+    in_use(&mut window, Panel::TimelineViewer);
+    let count = timelines(&window);
+    if row_of(&window, Action::Paste).enabled {
+        wrong.push("Paste of a timeline in the Timeline Viewer: not grey".to_owned());
+    }
+    act(&mut window, Action::Paste);
+    if timelines(&window) != count {
+        wrong.push("Paste of a timeline in the Timeline Viewer: copied".to_owned());
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
 /// M6.1516: in the Timeline Viewer in use, the Edit menu is of what is chosen in the timeline, as in Encore CS6

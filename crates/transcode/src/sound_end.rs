@@ -20,7 +20,6 @@
 //! ([`look_at_sound_end`]).
 
 use std::collections::HashSet;
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -128,7 +127,7 @@ pub fn held_seconds(path: &Path) -> Option<f64> {
         Some(known) => known == "1",
         None => {
             let mut head = [0_u8; 12];
-            let read = fs::File::open(path)
+            let read = crate::read_trouble::open_file(path)
                 .ok()
                 .and_then(|mut file| crate::mkv_probe::read_at(&mut file, 0, &mut head));
             let movie = read == Some(head.len()) && is_quicktime(&head);
@@ -146,12 +145,18 @@ fn remembered(path: &Path) -> Option<Option<f64>> {
 }
 
 /// Whether the file `path` starts as a program stream or a QuickTime movie, whose sound may play on after its pictures.
-fn may_play_on(path: &Path) -> bool {
-    let mut head = [0_u8; 12];
-    let read = fs::File::open(path)
-        .ok()
-        .and_then(|mut file| crate::mkv_probe::read_at(&mut file, 0, &mut head));
-    read == Some(head.len()) && (is_quicktime(&head) || head.starts_with(&[0, 0, 1, 0xBA]))
+/// M6.1660: kept while the file stays as it is: the window asked it of a video whose sound was being read in each pass.
+pub(crate) fn may_play_on(path: &Path) -> bool {
+    static KNOWN: crate::Answers<(), bool> = crate::Answers::new();
+    let ask = || {
+        let mut head = [0_u8; 12];
+        let mut file = crate::read_trouble::open_file(path).ok()?;
+        let read = crate::mkv_probe::read_at(&mut file, 0, &mut head);
+        Some(
+            read == Some(head.len()) && (is_quicktime(&head) || head.starts_with(&[0, 0, 1, 0xBA])),
+        )
+    };
+    KNOWN.of_read(path, (), ask).unwrap_or(false)
 }
 
 /// [`sound_past_pictures`] read from the file, and remembered.
@@ -173,7 +178,7 @@ fn worked_out(path: &Path) -> Option<f64> {
 /// How long the longest sound of the program stream or QuickTime movie `path` plays from its first picture (seconds).
 fn read(path: &Path) -> Option<f64> {
     let mut head = [0_u8; 12];
-    let mut file = fs::File::open(path).ok()?;
+    let mut file = crate::read_trouble::open_file(path).ok()?;
     if crate::mkv_probe::read_at(&mut file, 0, &mut head) != Some(head.len()) {
         return None;
     }
@@ -199,7 +204,7 @@ fn is_quicktime(head: &[u8; 12]) -> bool {
 /// [`read`] of a program stream: each sound stream's units are its frames (LPCM: its packets), with the times of those that
 /// start a packet.
 fn of_program_stream(path: &Path) -> Option<f64> {
-    let (_, file) = crate::ts_index::open(path)?;
+    let (_, file) = crate::ts_index::opened(path)?;
     let start = crate::leading::video_start_90k(&file)?;
     let sounds = file
         .streams

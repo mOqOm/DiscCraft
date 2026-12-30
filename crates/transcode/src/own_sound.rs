@@ -659,7 +659,7 @@ fn in_frames(ticks: i64, timescale: u32, rate: u32) -> Option<i64> {
 pub fn sound_was_misread(path: &Path) -> bool {
     const FACT: &str = "sound rate";
     let mut head = [0u8; 8];
-    let is_mp4 = std::fs::File::open(path)
+    let is_mp4 = crate::read_trouble::open_file(path)
         .and_then(|mut file| io::Read::read_exact(&mut file, &mut head))
         .is_ok_and(|()| head.get(4..) == Some(b"ftyp"));
     if !is_mp4 {
@@ -668,7 +668,7 @@ pub fn sound_was_misread(path: &Path) -> bool {
     if let Some(known) = crate::media_cache::fact(FACT, path) {
         return known == "1";
     }
-    let answer = std::fs::File::open(path)
+    let answer = crate::read_trouble::open_file(path)
         .and_then(craft_audio::ReadSeekSource::new)
         .ok()
         .and_then(|source| isobmff::open(&source).ok())

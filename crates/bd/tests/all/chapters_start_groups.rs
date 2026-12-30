@@ -1,11 +1,12 @@
-//! M6.877: every chapter of an HD Blu-ray's title starts a group of pictures, so a player that goes to it shows its first
-//! picture and not up to a second of what is before it. The encoders start a group each second; only the groups a chapter
-//! is in are encoded again, so a chapter that moves does not have the whole clip encoded again. Each picture of the clip has
-//! a square of a brightness of its own: none is missing, twice or out of its place where the pieces meet. ffmpeg makes the clip and
-//! reads the disc (skipped without it). M6.1193: the squares are 4 levels apart (1 before): a group encoded again is fitted
-//! into the bits it had, and the quantiser of its last pictures can be too coarse to pass a step of one level. M6.1200:
-//! the squares of the two encodes still agree within 0.5 of 255 (8 bits), and a picture out of its place is 4.7 off.
-//! M6.1260: MPEG-2 in two passes too (its groups are coded with the long encode's reference pictures).
+//! M6.877: every chapter of an HD Blu-ray's title starts a group of pictures, so a player that goes to it shows its
+//! first picture and not up to a second of what is before it. The encoders start a group each second; only the groups a
+//! chapter is in are encoded again, so a chapter that moves does not have the whole clip encoded again. Each picture of
+//! the clip has a square of a brightness of its own: none is missing, twice or out of its place where the pieces meet.
+//! ffmpeg makes the clip and reads the disc (skipped without it). M6.1193: the squares are 4 levels apart (1 before): a
+//! group encoded again is fitted into the bits it had, and the quantiser of its last pictures can be too coarse to pass
+//! a step of one level. M6.1200: the squares of the two encodes still agree within 0.5 of 255 (8 bits), and a picture
+//! out of its place is 4.7 off. M6.1260: MPEG-2 in two passes too (its groups are coded with the long encode's
+//! reference pictures). M6.1651: and an SD Blu-ray's chapters, NTSC and PAL, in H.264 and in MPEG-2.
 
 #![allow(
     clippy::unwrap_used,
@@ -17,6 +18,7 @@
 use disccraft_bd::build_bdmv_with;
 use disccraft_project::{
     BdCodec, BdVideo, BlurayTranscode, DiscKind, Link, Project, Tick, TimelineId, TranscodeMode,
+    VideoStandard,
 };
 use disccraft_test_support::{TempDir, ffmpeg, ffprobe};
 use std::path::{Path, PathBuf};
@@ -94,6 +96,11 @@ fn shown(ffmpeg: &Path, stream: &Path) -> Vec<f64> {
 
 /// The pictures (counted from the first one shown) that start a group.
 fn groups(ffprobe: &Path, stream: &Path) -> Vec<i64> {
+    groups_at(ffprobe, stream, (24_000, 1001))
+}
+
+/// The pictures (counted from the first one shown, `rate` a second) that start a group.
+fn groups_at(ffprobe: &Path, stream: &Path, (num, den): (i64, i64)) -> Vec<i64> {
     let found = Command::new(ffprobe)
         .args(["-v", "error", "-select_streams", "v:0"])
         .args(["-show_entries", "packet=pts,flags", "-of", "csv=p=0"])
@@ -111,7 +118,7 @@ fn groups(ffprobe: &Path, stream: &Path) -> Vec<i64> {
     packets
         .iter()
         .filter(|(_, key)| *key)
-        .map(|(pts, _)| ((pts - first) as f64 * 24_000.0 / 1001.0 / 90_000.0).round() as i64)
+        .map(|(pts, _)| ((pts - first) as f64 * num as f64 / den as f64 / 90_000.0).round() as i64)
         .collect()
 }
 
@@ -208,6 +215,76 @@ fn every_chapter_starts_a_group_of_pictures() {
                 .all(|(_, length)| *length < longest / 2),
             "{name}: {after:?}"
         );
+    }
+}
+
+/// M6.1651: an SD Blu-ray's chapters start groups of pictures too, NTSC and PAL, in H.264 (M10.41: the encode of an HD
+/// title, with its groups on the chapters of M6.877) and in MPEG-2 (the DVD's encode, which starts a group on each
+/// chapter), and its play list's marks are on them. A chapter a few pictures from the start of the encoders' groups (a
+/// second apart in H.264, 18 or 15 pictures in MPEG-2) is where it was put. (M6.1648 took an SD title's marks for late
+/// ones: its project's chapters were not those of Encore's.) A clip of H.264, encoded for each disc.
+#[test]
+fn an_sd_blu_rays_chapters_start_groups_too() {
+    let (Some(ffmpeg), Some(ffprobe)) = (ffmpeg(), ffprobe()) else {
+        eprintln!("ffmpeg not found; skipping");
+        return;
+    };
+    let dir = TempDir::new("sd-chapters-start-groups").unwrap();
+    for (standard, rate, chapters) in [
+        (VideoStandard::Ntsc, (30_000, 1001), [117, 235]),
+        (VideoStandard::Pal, (25, 1), [92, 178]),
+    ] {
+        let video = dir.path().join(format!("{standard:?}.mp4"));
+        let made = Command::new(&ffmpeg)
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+            .arg(format!("testsrc2=size=320x180:rate={}/{}", rate.0, rate.1))
+            .args(["-frames:v", "300", "-c:v", "libx264", "-pix_fmt", "yuv420p"])
+            .arg(&video)
+            .status();
+        assert!(made.is_ok_and(|status| status.success()));
+        let tick = |frame: i64| Tick(frame * TICKS * rate.1 / rate.0);
+        for codec in [BdCodec::H264, BdCodec::Mpeg2] {
+            let name = format!("{standard:?} {codec:?}");
+            let out = dir.path().join(format!("bd-{standard:?}-{codec:?}"));
+            let cache = dir.path().join(format!("cache-{standard:?}-{codec:?}"));
+            let build = |chapters: &[i64]| {
+                let mut project = Project::default();
+                project.settings.kind = DiscKind::BluRay;
+                project.settings.standard = standard;
+                project.settings.bd_video = BdVideo::Sd;
+                project.settings.bd_codec = codec;
+                let asset = project.add_asset(&video).unwrap();
+                let timeline = project.add_timeline(asset, None).unwrap();
+                for chapter in chapters {
+                    project.add_chapter(timeline, tick(*chapter), None).unwrap();
+                }
+                project.settings.first_play = Link::Timeline {
+                    id: timeline,
+                    chapter: 0,
+                };
+                build_bdmv_with(&project, &out, &cache, &mut |_, _| {}).unwrap();
+                let stream = out.join("BDMV/STREAM/00001.m2ts");
+                let list = std::fs::read(out.join("BDMV/PLAYLIST/00001.mpls")).unwrap();
+                let list = disccraft_bdmv::mpls::read_mpls(&list).unwrap();
+                let start = list.items[0].in_time;
+                let marks: Vec<i64> = list
+                    .marks
+                    .iter()
+                    .map(|mark| {
+                        let ticks = f64::from(mark.time - start);
+                        (ticks * rate.0 as f64 / rate.1 as f64 / 45_000.0).round() as i64
+                    })
+                    .collect();
+                (groups_at(&ffprobe, &stream, rate), marks)
+            };
+            let (regular, _) = build(&[]);
+            let (starts, marks) = build(&chapters);
+            for chapter in chapters {
+                assert!(!regular.contains(&chapter), "{name}: {regular:?}");
+                assert!(starts.contains(&chapter), "{name}: {chapter} {starts:?}");
+            }
+            assert_eq!(marks, [0, chapters[0], chapters[1]], "{name}");
+        }
     }
 }
 

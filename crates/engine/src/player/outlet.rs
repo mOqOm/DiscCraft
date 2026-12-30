@@ -29,11 +29,17 @@ pub struct AudioOutlet {
 struct Sound {
     feed: AudioFeed,
     length: Option<f64>,
+    /// M6.1635: it was given as that of a playback made ready ([`AudioOutlet::then`]).
+    ready: bool,
 }
 
 impl Sound {
     fn new(feed: AudioFeed) -> Self {
-        Self { feed, length: None }
+        Self {
+            feed,
+            length: None,
+            ready: false,
+        }
     }
 
     fn is(&self, feed: &AudioFeed) -> bool {
@@ -59,15 +65,25 @@ struct Feeds {
     now: Sound,
     /// M6.1521: since when the sound of `now` is over.
     over: Option<Instant>,
+    /// M6.1628: when the output plays the end of the sound of `now`, from the callback that took it.
+    heard_by: Option<Instant>,
     /// M6.1521: since when `now`, which comes after another, waits for its first picture.
     waits: Option<Instant>,
-    /// M6.1528: [`AudioOutlet::fell_behind`], up to `now`.
-    behind: bool,
+    /// M6.1528: [`AudioOutlet::fell_behind`], up to `now` (M6.1635: the computer did not keep up).
+    late: bool,
+    /// M6.1635: [`AudioOutlet::not_made_ready`], up to `now`.
+    unready: bool,
+    /// M6.1635: `now` is the sound the output began with, or was played in the place of another ([`AudioOutlet::play`]):
+    /// nothing of it there yet for the output's first buffers is no break in the sound ([`AudioFeed::fill_on`]). M6.1638: also
+    /// one that follows another without having been made ready ([`AudioOutlet::play_after`]).
+    first: bool,
     /// The sounds that come after it, one after the other: more than one when the window is ahead of the output (M6.1521).
     next: VecDeque<Sound>,
     /// Those before `now`, the last one last: let go of outside the output's callback, which is not to wait for memory given
     /// back.
     before: Vec<Sound>,
+    /// M6.1654: how long the output's last callback was, in seconds (0 before the first).
+    callback: f64,
 }
 
 impl AudioOutlet {
@@ -81,10 +97,14 @@ impl AudioOutlet {
             feeds: Arc::new(Mutex::new(Feeds {
                 now: Sound::new(feed),
                 over: None,
+                heard_by: None,
                 waits: None,
-                behind: false,
+                late: false,
+                unready: false,
+                first: true,
                 next: VecDeque::new(),
                 before: Vec::with_capacity(4),
+                callback: 0.0,
             })),
         }
     }
@@ -108,17 +128,8 @@ impl AudioOutlet {
     pub fn then(&self, next: AudioFeed, length: f64) {
         self.ends(length);
         let mut feeds = self.feeds();
-        feeds.behind |= feeds.over.is_some();
-        feeds.next.push_back(Sound::new(next));
-        let before = std::mem::take(&mut feeds.before);
-        // (The last one is asked for its clock while the one after it waits.)
-        let mut before = before.into_iter();
-        feeds.before = Vec::with_capacity(4);
-        if feeds.waits.is_some()
-            && let Some(last) = before.next_back()
-        {
-            feeds.before.push(last);
-        }
+        feeds.late |= feeds.over.is_some();
+        let before = feeds.push_next(next, true);
         drop(feeds);
         drop(before);
     }
@@ -143,13 +154,39 @@ impl AudioOutlet {
             return;
         }
         feed.output_as(&feeds.now.feed, false);
-        feeds.behind = true;
+        // (M6.1635: what was skipped of the sound that played is said, as at a join.)
+        feeds.late |= feeds.now.is_short();
+        (feeds.unready, feeds.first) = (true, true);
         let next = std::mem::take(&mut feeds.next);
         let before = std::mem::replace(&mut feeds.before, Vec::with_capacity(4));
         let now = std::mem::replace(&mut feeds.now, Sound::new(feed));
-        (feeds.over, feeds.waits) = (None, Some(Instant::now()));
+        (feeds.over, feeds.heard_by, feeds.waits) = (None, None, Some(Instant::now()));
         drop(feeds);
         drop((next, before, now));
+    }
+
+    /// M6.1632: [`Self::play`] once what is left of the sound that plays now is heard: when that has an end ([`Self::ends`]) that
+    /// the output has not taken yet, and nothing is to follow it, the sound of `feed` follows it there as that of a playback
+    /// made ready does ([`Self::then`]: from where its playback starts on, silent up to there); else from now on. For a
+    /// playback after one that ended, which was not made ready: the sound of that one was cut off where the output was, and
+    /// what the output had not taken of its end was not heard (on a busy computer, the last 2 ms of a clip whose length was not
+    /// known when it started, when its sound went on past its pictures).
+    pub fn play_after(&self, feed: AudioFeed) {
+        let mut feeds = self.feeds();
+        let left = feeds.next.is_empty()
+            && feeds.now.length.is_some()
+            && feeds.over.is_none()
+            && !feeds.now.is(&feed);
+        if !left {
+            drop(feeds);
+            self.play(feed);
+            return;
+        }
+        // (Not known before, as with `play`.)
+        feeds.unready = true;
+        let before = feeds.push_next(feed, false);
+        drop(feeds);
+        drop(before);
     }
 
     /// M6.1528: nothing comes after the sound that plays now: what was given with [`Self::then`] is let go of (it goes on
@@ -177,22 +214,76 @@ impl AudioOutlet {
         });
     }
 
-    /// Whether the sound was not without a break so far (M6.1528): what came next was not there in time ([`Self::then`]) or was not
-    /// known before ([`Self::play`]), or the sound of a playback was decoded, or asked for, too late. On a computer that keeps
-    /// up it is `false` as long as each playback was made ready. M6.1540: also whether the pictures of a playback are late now
-    /// while its sound goes on: its decoder is held up ([`PICTURES_LATE`]; asked for at every buffer, none is missed).
+    /// Whether the sound was not without a break so far because the computer did not keep up (M6.1528): what was made ready
+    /// to come next was not there in time ([`Self::then`]), or the sound of a playback was decoded, or asked for, too late (and
+    /// what was late was skipped). On a computer that keeps up it is `false`. M6.1540: also whether the pictures of a playback
+    /// are late now while its sound goes on: its decoder is held up ([`PICTURES_LATE`]; asked for at every buffer, none is
+    /// missed). M6.1635: not a sound that was not made ready ([`Self::not_made_ready`]), which said so on any computer: a test
+    /// played again, as on a busy computer, whatever was heard after it.
     #[must_use]
     pub fn fell_behind(&self) -> bool {
         let feeds = self.feeds();
-        feeds.behind
+        feeds.late
             || feeds.now.is_short()
             || feeds.now.is_unseen()
             || feeds.before.iter().any(Sound::is_unseen)
     }
 
-    /// M6.1484: [`AudioFeed::picture_waits`], for what plays now and what comes after it.
+    /// M6.1635: whether a sound was given that was not made ready ([`Self::play`], [`Self::play_after`]), so far: it does not
+    /// follow the one before without a break, also on a computer that keeps up.
+    #[must_use]
+    pub fn not_made_ready(&self) -> bool {
+        self.feeds().unready
+    }
+
+    /// M6.1628: whether the sound given last has an end ([`Self::ends`]) that is not heard yet: the output still has to take it,
+    /// or plays what it took last after this (as long after the callback that took the end as the output said it takes to
+    /// play, or else a buffer's time). Let go of now, the output cuts that off. `false` for a sound without an end, and while
+    /// another is to follow it ([`Self::then`]).
+    #[must_use]
+    pub fn sound_left(&self) -> bool {
+        let feeds = self.feeds();
+        feeds.next.is_empty()
+            && feeds.now.length.is_some()
+            && feeds.heard_by.is_none_or(|by| Instant::now() < by)
+    }
+
+    /// M6.1654: how long before the picture of what plays now shows, the output takes its sound, in seconds, where that is longer
+    /// than with the device's own buffer: as long as the picture waits for the sound (the output's buffer was chosen,
+    /// [`Self::picture_waits`], and it says it plays what it takes later than the picture comes up, [`super::PICTURE_LAG`]),
+    /// and its last callback. 0 while the picture does not wait: the output takes the sound up to a callback ahead of it, as
+    /// with the device's own buffer (and before it has said when it plays). For the window to have what comes after a playback
+    /// ready by then: 0.46 s with 8,192 frames at 48 kHz (as the tests' output says), 0.21 s with 4,096.
+    #[must_use]
+    pub fn takes_ahead(&self) -> f64 {
+        let feeds = self.feeds();
+        // (Of the one before while what plays now waits for its playback to start: its clock follows that one's.)
+        let waiting = feeds.now.clock().get().is_none();
+        let sound = feeds
+            .before
+            .last()
+            .filter(|_| waiting)
+            .unwrap_or(&feeds.now);
+        let shared = &sound.feed.shared;
+        let delay = f64::from_bits(
+            shared
+                .clock
+                .delay
+                .load(std::sync::atomic::Ordering::Relaxed),
+        );
+        if shared.waits.load(std::sync::atomic::Ordering::Relaxed) && delay > 0.0 {
+            delay + feeds.callback
+        } else {
+            0.0
+        }
+    }
+
+    /// M6.1484: [`AudioFeed::picture_waits`], for what plays now and what comes after it. M6.1643: as the output starts: the
+    /// picture of what plays now stands at its first until the output's first callback when it waits ([`AudioFeed::hold_picture`]).
     pub fn picture_waits(&self, waits: bool) {
-        self.feeds().now.feed.picture_waits(waits);
+        let feeds = self.feeds();
+        feeds.now.feed.picture_waits(waits);
+        feeds.now.feed.hold_picture(waits);
     }
 
     /// [`AudioFeed::fill_heard`] with what plays now and, from its end on, what comes next.
@@ -202,6 +293,22 @@ impl AudioOutlet {
 }
 
 impl Feeds {
+    /// Has the sound of `next` follow the one given last: what came before `now`, to be let go of outside the output's callback
+    /// (but the last one, which is asked for its clock while `now` waits).
+    fn push_next(&mut self, next: AudioFeed, ready: bool) -> Vec<Sound> {
+        self.next.push_back(Sound {
+            ready,
+            ..Sound::new(next)
+        });
+        let mut before = std::mem::replace(&mut self.before, Vec::with_capacity(4));
+        if self.waits.is_some()
+            && let Some(last) = before.pop()
+        {
+            self.before.push(last);
+        }
+        before
+    }
+
     /// The sound given last.
     fn last(&mut self) -> &mut Sound {
         self.next.back_mut().unwrap_or(&mut self.now)
@@ -220,6 +327,8 @@ impl Feeds {
         if channels == 0 {
             return;
         }
+        // `as`: frames of one callback.
+        self.callback = (out.len() / channels) as f64 / f64::from(self.now.feed.shared.rate.max(1));
         // M6.1521: the sound goes on without the picture when that takes long.
         if self.waits.is_some_and(|since| self.starts(since)) {
             self.waits = None;
@@ -230,13 +339,27 @@ impl Feeds {
                 return;
             };
             let end = self.end();
-            let Some(filled) = self.now.feed.fill_at(out, channels, heard, now, end) else {
+            let Some(filled) = self
+                .now
+                .feed
+                .fill_on(out, channels, heard, (now, self.first), end)
+            else {
                 return;
             };
             at = filled;
         }
         loop {
-            let since = *self.over.get_or_insert_with(Instant::now);
+            let since = match self.over {
+                Some(since) => since,
+                None => {
+                    let since = Instant::now();
+                    let rate = self.now.feed.shared.rate;
+                    self.over = Some(since);
+                    self.heard_by =
+                        since.checked_add(heard_in(heard, at, out.len() / channels, rate));
+                    since
+                }
+            };
             if !self.follow_on(since) {
                 return;
             }
@@ -254,7 +377,9 @@ impl Feeds {
             let left = left.filter(|left| *left <= frames);
             let wanted = left.unwrap_or(frames);
             let mut taken = queue.take(rest, channels, wanted);
-            queue.short |= taken < wanted && !queue.done;
+            // (M6.1638: nothing yet of one that was not made ready, as of the first sound: it starts later.)
+            let begins = self.first && queue.taken == 0 && taken == 0;
+            queue.short |= taken < wanted && !queue.done && !begins;
             if left.is_some() && queue.done {
                 taken = wanted;
             }
@@ -288,14 +413,23 @@ impl Feeds {
         let Some(next) = self.next.pop_front() else {
             return false;
         };
+        let ready = next.ready;
         let before = std::mem::replace(&mut self.now, next);
         let (clock, length) = (self.now.clock(), before.length.unwrap_or(0.0));
         let follows = clock.follow(before.clock(), length);
         let on = clock.goes_on(before.clock(), length);
         self.now.feed.output_as(&before.feed, on);
-        self.over = None;
+        // (M6.1638: nothing yet of one that was not made ready, for the output's first buffer after its playback started, is no
+        // break either, as of one played at once: it was said to be behind on any computer.)
+        (self.over, self.heard_by, self.first) = (None, None, !ready);
         self.waits = (!follows).then_some(since);
-        self.behind |= !follows || !on || before.is_short();
+        // (M6.1635: one that was not made ready does not follow on time, also on a computer that keeps up.)
+        if ready {
+            self.late |= !follows || !on;
+        } else {
+            self.unready |= !follows || !on;
+        }
+        self.late |= before.is_short();
         self.before.push(before);
         follows
     }
@@ -326,6 +460,21 @@ impl Feeds {
         }
         clock.get().is_some()
     }
+}
+
+/// M6.1628: how long after a callback that is handed `frames` frames the output plays the frame `at` of them: as long as it
+/// says it takes to play what it takes (`heard`), or else a buffer of them, and the frames before that one.
+fn heard_in(heard: Option<OutputTime>, at: usize, frames: usize, rate: u32) -> Duration {
+    let latency = heard.map(|heard| heard.latency).filter(|latency| {
+        *latency > Duration::ZERO && latency.as_secs_f64() <= super::AUDIO_MOST_LATENCY
+    });
+    let rate = f64::from(rate.max(1));
+    // `as`: frames of one buffer.
+    let seconds =
+        |frames: usize| Duration::try_from_secs_f64(frames as f64 / rate).unwrap_or_default();
+    latency
+        .unwrap_or_else(|| seconds(frames))
+        .saturating_add(seconds(at))
 }
 
 /// The frame of `now` at which its playback of `length` seconds ends and `next` starts. Of one sound that goes on (a track, or
@@ -456,6 +605,68 @@ mod tests {
         }
     }
 
+    /// M6.1654: an output whose buffer was chosen takes the sound ahead of the picture by as long as the picture waits for it and
+    /// a callback: of 8,192 frames, said to be heard 341 ms on (two callbacks, as the tests' output says), 291 and 171 ms; of
+    /// 4,096 said 171 ms on, 121 and 85 ms. Of 480 frames said 20 ms on, nothing: the picture does not wait (as with the
+    /// device's own buffer, also when that says 341 ms). Nothing before the first callback; and while the next sound waits for
+    /// its playback to start, the time of the one before it.
+    #[test]
+    fn the_sound_is_taken_ahead_by_the_pictures_wait_and_a_callback() {
+        let rate = f64::from(RATE);
+        let cases = [
+            (
+                8_192,
+                0.341,
+                true,
+                0.341 - super::super::PICTURE_LAG + 8_192.0 / rate,
+            ),
+            (
+                4_096,
+                0.171,
+                true,
+                0.171 - super::super::PICTURE_LAG + 4_096.0 / rate,
+            ),
+            (480, 0.02, true, 0.0),
+            (8_192, 0.341, false, 0.0),
+        ];
+        for (frames, latency, waits, on_time) in cases {
+            let first = feed(started(0.0), 0.0, 1_000, 0.5);
+            let outlet = AudioOutlet::new(first.clone());
+            outlet.picture_waits(waits);
+            assert_eq!(outlet.takes_ahead(), 0.0);
+            let next = feed(Clock::kept_back(), 1_000.0 / rate, 48_000, 0.25);
+            outlet.then(next.clone(), 1_000.0 / rate);
+            let heard = OutputTime {
+                latency: Duration::from_secs_f64(latency),
+                at: Duration::ZERO,
+            };
+            let mut out = vec![9.0; frames * 2];
+            outlet.fill_heard(&mut out, 2, Some(heard));
+            // (The next one waits for its first picture.)
+            assert!(next.shared.clock.get().is_none());
+            let found = outlet.takes_ahead();
+            // M6.1682: the picture waits for as late as the sound starts after the clock's zero too (M6.1484: the frames the
+            // output may play behind the clock), which is the time this test takes from the clock's zero to the callback: it was
+            // taken to be nothing, and a run held up 3.2 ms between the two on a busy computer failed.
+            let ahead = |late: f64| {
+                let waited = latency - super::super::PICTURE_LAG + late;
+                if waits && waited > 0.0 {
+                    waited + frames as f64 / rate
+                } else {
+                    0.0
+                }
+            };
+            assert!((ahead(0.0) - on_time).abs() < 1e-9);
+            let allowed = first.shared.queue.lock().unwrap().allowed.unwrap();
+            let late = allowed as f64 / rate;
+            assert!(
+                (found - ahead(late)).abs() < 1e-9,
+                "{frames} {latency} {waits}, {late} s late: {found}, not {}",
+                ahead(late)
+            );
+        }
+    }
+
     /// A next clip that is not ready where the first ends is waited for in silence, and is heard once it starts; so is one that
     /// is played instead.
     #[test]
@@ -478,7 +689,66 @@ mod tests {
         assert_eq!(played(&outlet, 480, 0.05), vec![0.75; 480]);
     }
 
-    /// M6.1528: what is not decoded in time, or is given after the sound before it is over, is said to be behind.
+    /// M6.1632: a sound played after one whose end the output has not taken yet follows that end, as one made ready, and waits
+    /// in silence for its playback to start; it is said not to have been made ready (M6.1635: and not to be behind, on a
+    /// computer that keeps up; it said so). After an end that was taken, after
+    /// a sound without an end, and in the place of one that is to follow, it is heard from now on, as with `play`; the sound that
+    /// plays stays so. (`play` cuts off what is left of the end: the last 240 frames here.)
+    #[test]
+    fn a_sound_played_after_another_follows_its_end() {
+        let first = || feed(started(0.0), 0.0, 48_000, 0.5);
+        let other = || feed(Clock::default(), 0.015, 48_000, 0.75);
+        let outlet = AudioOutlet::new(first());
+        outlet.ends(0.015);
+        assert_eq!(played(&outlet, 480, 0.0), vec![0.5; 480]);
+        assert!(!outlet.fell_behind());
+        let next = other();
+        outlet.play_after(next.clone());
+        assert!(outlet.not_made_ready() && !outlet.fell_behind());
+        let wanted = [vec![0.5; 240], vec![0.0; 240]].concat();
+        assert_eq!(played(&outlet, 480, 0.01), wanted);
+        assert_eq!(played(&outlet, 480, 0.02), vec![0.0; 480]);
+        let _ = next.shared.clock.start();
+        assert_eq!(played(&outlet, 480, 0.03), vec![0.75; 480]);
+        assert!(!outlet.fell_behind());
+        // (The sound that plays.)
+        outlet.play_after(next);
+        assert_eq!(played(&outlet, 480, 0.04), vec![0.75; 480]);
+
+        let outlet = AudioOutlet::new(first());
+        outlet.ends(0.015);
+        let _ = played(&outlet, 480, 0.0);
+        outlet.play(other());
+        assert_eq!(played(&outlet, 480, 0.01), vec![0.0; 480], "play");
+
+        for ends in [Some(0.005), None] {
+            let outlet = AudioOutlet::new(first());
+            if let Some(length) = ends {
+                outlet.ends(length);
+            }
+            let _ = played(&outlet, 480, 0.0);
+            let next = other();
+            outlet.play_after(next.clone());
+            assert_eq!(played(&outlet, 480, 0.01), vec![0.0; 480], "{ends:?}");
+            let _ = next.shared.clock.start();
+            assert_eq!(played(&outlet, 480, 0.02), vec![0.75; 480], "{ends:?}");
+        }
+
+        let outlet = AudioOutlet::new(first());
+        outlet.then(feed(ready(), 0.015, 48_000, 0.25), 0.015);
+        let next = other();
+        outlet.play_after(next.clone());
+        let _ = next.shared.clock.start();
+        assert_eq!(
+            played(&outlet, 480, 0.0),
+            vec![0.75; 480],
+            "in the place of one to follow"
+        );
+    }
+
+    /// M6.1528: what is not decoded in time, or is given after the sound before it is over, is said to be behind. M6.1635: a
+    /// sound that was not made ready is not, on a computer that keeps up; it is said not to have been made ready. One that was
+    /// not decoded in time is said to be behind also when another is played after it.
     #[test]
     fn it_says_when_it_fell_behind() {
         let slow = feed(started(0.0), 0.0, 100, 0.5);
@@ -494,6 +764,31 @@ mod tests {
         assert!(!outlet.fell_behind());
         outlet.then(feed(ready(), 0.01, 48_000, 0.25), 0.01);
         assert!(outlet.fell_behind());
+        assert!(!outlet.not_made_ready());
+
+        // M6.1635: played without having been made ready, at once or after the end of the one that plays.
+        for after in [false, true] {
+            let outlet = AudioOutlet::new(feed(started(0.0), 0.0, 48_000, 0.5));
+            outlet.ends(0.01);
+            let _ = played(&outlet, 240, 0.0);
+            let next = feed(Clock::default(), 0.0, 48_000, 0.25);
+            if after {
+                outlet.play_after(next.clone());
+            } else {
+                outlet.play(next.clone());
+            }
+            let _ = played(&outlet, 480, 0.005);
+            let _ = next.shared.clock.start();
+            let _ = played(&outlet, 480, 0.015);
+            assert!(outlet.not_made_ready(), "{after}");
+            assert!(!outlet.fell_behind(), "{after}");
+        }
+        let slow = feed(started(0.0), 0.0, 100, 0.5);
+        slow.shared.queue.lock().unwrap().done = false;
+        let outlet = AudioOutlet::new(slow);
+        let _ = played(&outlet, 480, 0.0);
+        outlet.play(feed(Clock::default(), 0.0, 48_000, 0.25));
+        assert!(outlet.fell_behind(), "short, then another");
 
         // M6.1540: the pictures, up to so many seconds, of a playback of 0.8 seconds that is over.
         for (pictures, behind) in [
@@ -510,6 +805,117 @@ mod tests {
             outlet.ends(0.8);
             assert_eq!(outlet.fell_behind(), behind, "{pictures:?}");
         }
+    }
+
+    /// M6.1635: nothing yet of the sound the output begins with, for its first buffer (a playback that was not made ready, whose
+    /// sound is decoded as it starts), is not said to be behind: the sound starts that much later. Nor of one played in the place
+    /// of another. Of one made ready, at its join, it is. (The first said so on any computer: a test played again, as on a busy
+    /// one, whatever was heard after it.)
+    #[test]
+    fn a_sound_not_there_yet_as_it_starts_is_not_behind() {
+        let empty = |clock| {
+            let sound = feed(clock, 0.0, 0, 0.5);
+            sound.shared.queue.lock().unwrap().done = false;
+            sound
+        };
+        let decoded = |sound: &AudioFeed| {
+            let samples = &mut sound.shared.queue.lock().unwrap().samples;
+            samples.extend(vec![0.5; 9_600]);
+        };
+        let sound = empty(started(0.0));
+        let outlet = AudioOutlet::new(sound.clone());
+        assert_eq!(played(&outlet, 480, 0.0), vec![0.0; 480]);
+        assert!(!outlet.fell_behind());
+        decoded(&sound);
+        assert_eq!(played(&outlet, 480, 0.01), vec![0.5; 480]);
+        assert!(!outlet.fell_behind());
+
+        let outlet = AudioOutlet::new(feed(started(0.0), 0.0, 48_000, 0.25));
+        let _ = played(&outlet, 480, 0.0);
+        let next = empty(Clock::default());
+        outlet.play(next.clone());
+        let _ = next.shared.clock.start();
+        assert_eq!(played(&outlet, 480, 0.01), vec![0.0; 480]);
+        decoded(&next);
+        assert_eq!(played(&outlet, 480, 0.02), vec![0.5; 480]);
+        assert!(!outlet.fell_behind() && outlet.not_made_ready());
+
+        // (The first sound ended 10 ms ago: the next one's clock goes on from there.)
+        let outlet = AudioOutlet::new(feed(started(0.02), 0.0, 48_000, 0.25));
+        outlet.ends(0.01);
+        let next = empty(ready());
+        outlet.then(next.clone(), 0.01);
+        assert_eq!(played(&outlet, 480, 0.0), vec![0.25; 480]);
+        assert!(!outlet.fell_behind());
+        let _ = played(&outlet, 480, 0.01);
+        assert!(outlet.fell_behind() && !outlet.not_made_ready());
+    }
+
+    /// M6.1638: nor of one played after the end of another ([`AudioOutlet::play_after`]), which was not made ready either: its
+    /// playback started before the output took that end (it follows in the same buffer), or after (it waits in silence). It was
+    /// said to be behind, on any computer: a test played again, as on a busy one, whatever was heard after it.
+    #[test]
+    fn a_sound_played_after_another_and_not_there_yet_is_not_behind() {
+        for started_before in [false, true] {
+            // (Its pictures over 5 ms ago, and the output behind: the next one starts after that.)
+            let outlet = AudioOutlet::new(feed(started(0.02), 0.0, 48_000, 0.5));
+            outlet.ends(0.015);
+            assert_eq!(played(&outlet, 480, 0.0), vec![0.5; 480]);
+            let next = feed(Clock::default(), 0.0, 0, 0.25);
+            next.shared.queue.lock().unwrap().done = false;
+            outlet.play_after(next.clone());
+            if started_before {
+                let _ = next.shared.clock.start();
+            }
+            let end = played(&outlet, 480, 0.01);
+            assert_eq!(end, [vec![0.5; 240], vec![0.0; 240]].concat());
+            let _ = next.shared.clock.start();
+            assert_eq!(played(&outlet, 480, 0.02), vec![0.0; 480]);
+            let found = (outlet.fell_behind(), outlet.not_made_ready());
+            assert_eq!(found, (false, true), "{started_before}");
+            next.shared
+                .queue
+                .lock()
+                .unwrap()
+                .samples
+                .extend(vec![0.25; 9_600]);
+            assert!(played(&outlet, 480, 0.03).contains(&0.25));
+        }
+    }
+
+    /// M6.1628: a sound with an end is left (its output is not to be let go of) until the output took its end and played it: as
+    /// long after that callback as the output said it takes to play, or else a buffer's time. Not one without an end, nor one
+    /// that another is to follow.
+    #[test]
+    fn a_sound_is_left_until_its_end_is_heard() {
+        let take = |outlet: &AudioOutlet, latency: Option<u64>| {
+            let heard = latency.map(|ms| OutputTime {
+                latency: Duration::from_millis(ms),
+                at: Duration::ZERO,
+            });
+            let mut out = vec![0.0; 480 * 2];
+            outlet.fill_heard(&mut out, 2, heard);
+        };
+        let sound = || feed(started(0.0), 0.0, 48_000, 0.5);
+        let outlet = AudioOutlet::new(sound());
+        take(&outlet, Some(500));
+        assert!(!outlet.sound_left(), "without an end");
+        outlet.ends(0.02);
+        assert!(outlet.sound_left(), "its end still to be taken");
+        // (Half a second to play: long past the look after it, also on a busy computer.)
+        take(&outlet, Some(500));
+        assert!(outlet.sound_left(), "its end taken, and still to be played");
+        // (A millisecond to play, or a buffer's 10 ms: its end is heard before the look 50 ms later.)
+        for latency in [Some(1), None] {
+            let outlet = AudioOutlet::new(sound());
+            outlet.ends(0.005);
+            take(&outlet, latency);
+            std::thread::sleep(Duration::from_millis(50));
+            assert!(!outlet.sound_left(), "{latency:?}");
+        }
+        let outlet = AudioOutlet::new(sound());
+        outlet.then(feed(ready(), 0.02, 48_000, 0.25), 0.02);
+        assert!(!outlet.sound_left(), "another to follow it");
     }
 
     /// M6.1521: at a join the sound waits [`SOUND_WAIT`] at most for the next clip's first picture, and then goes on from the

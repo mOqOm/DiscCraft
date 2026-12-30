@@ -3288,11 +3288,13 @@ struct ChapterFiles(
 
 /// Where a chapter asked for at `time` goes, as in Encore CS6: in a clip that is MPEG-2 used as it is, so that its GOPs
 /// stay, the first frame of the last GOP at or before `time`, or of the next GOP when another chapter (not `moving`) is
-/// already there. Other clips are transcoded with a GOP starting at every chapter, so chapters in them stay where they
-/// are put (M6.935: also when another clip of the timeline is used as it is, and the other way round: one such clip left
-/// the chapters of all clips where they were put, and the disc had those of the others up to a quarter of a second
-/// away), and so do the ones in the empty stretch in front of a clip, whose black is made with a GOP at each of them too
-/// (M6.837). `files`: what is known of the timeline's videos (M6.1610: [`ChapterFiles`]).
+/// already there (M6.1652: a moved one, the nearest GOP, [`GopPick::Moved`]). M6.1652: so also in an MPEG-1 or MPEG-2
+/// file (an elementary or a program stream) that is converted, on the file's GOPs, as Encore's
+/// ([`converted_mpeg_gops`]). Other clips are transcoded with a GOP starting at every chapter, so chapters in them stay
+/// where they are put (M6.935: also when another clip of the timeline is used as it is, and the other way round: one
+/// such clip left the chapters of all clips where they were put, and the disc had those of the others up to a quarter
+/// of a second away), and so do the ones in the empty stretch in front of a clip, whose black is made with a GOP at
+/// each of them too (M6.837). `files`: what is known of the timeline's videos (M6.1610: [`ChapterFiles`]).
 fn gop_chapter_time(
     session: &mut Session,
     (timeline, files): (TimelineId, &mut ChapterFiles),
@@ -3319,9 +3321,11 @@ fn gop_chapter_time(
         else {
             return Ok(time);
         };
-        let known = (files.0)
-            .entry(video)
-            .or_insert_with(|| (gops_of(cache, project, video, &path), None));
+        let known = (files.0).entry(video).or_insert_with(|| {
+            let gops = gops_of(cache, project, video, &path)
+                .or_else(|| converted_mpeg_gops(cache, project, video, &path));
+            (gops, None)
+        });
         let gops = known.0.clone();
         let empty = offset;
         offset = offset.saturating_add(i64::from(found.video_gap(clip)));
@@ -3380,6 +3384,7 @@ fn gop_chapter_time(
     };
     let to = match pick {
         GopPick::AtOrBefore => crate::gop::chapter_frame(&starts, frame, taken),
+        GopPick::Moved => crate::gop::moved_chapter_frame(&starts, frame, taken),
         GopPick::Nearest => {
             // Between the chapters beside it: they keep their order.
             let beside = |index: Option<usize>| {
@@ -3394,16 +3399,56 @@ fn gop_chapter_time(
         }
     };
     to.map(|frame| rate.tick_of(frame))
-        .ok_or_else(|| "there is already a chapter at this GOP".to_string())
+        .ok_or_else(|| CHAPTER_GOP_TAKEN.to_string())
 }
+
+/// The error of a chapter added or moved where the GOP it would go to has a chapter already ([`gop_chapter_time`]):
+/// nothing was changed. M6.1652: the window says nothing of it when a chapter is moved, as Encore CS6, which leaves the
+/// chapter where it was (docs/encore-behavior.md 9.150).
+pub const CHAPTER_GOP_TAKEN: &str = "there is already a chapter at this GOP";
 
 /// Which GOP [`gop_chapter_time`] takes for a chapter.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum GopPick {
-    /// The one at or before it, or the next when that one is taken: a chapter added or moved there (Encore CS6's).
+    /// The one at or before it, or the next when that one is taken: a chapter added there (Encore CS6's; until
+    /// M6.1652, also one moved).
     AtOrBefore,
     /// M6.1323: the nearest one: a chapter a clip came under, as Encore CS6's build moves it.
     Nearest,
+    /// M6.1652: the nearest one, or none when a chapter is already there: a chapter moved, as Encore CS6 puts one
+    /// dragged by its marker or given a time in its Properties (docs/encore-behavior.md 9.150; it went where one is
+    /// added before).
+    Moved,
+}
+
+/// M6.1652: where the GOPs of the MPEG-1 or MPEG-2 video of `asset` at `path` start when the disc converts it, for
+/// [`gop_chapter_time`] only: Encore CS6 puts a chapter on the GOPs of such a file (an elementary stream or a program
+/// stream, which it calls MPEG video) in a DVD and in a Blu-ray project alike, also one set to be transcoded and one it
+/// is to transcode for the disc (an SD file in an HD Blu-ray project, an HD file in a DVD project), but not those of a
+/// transport stream, H.264 or DV (docs/encore-behavior.md 9.150). Only for a file at the disc's rate, counted in the
+/// timeline's frames as they are (frames of another length are not measured), and not one whose pictures are put on by
+/// their times (M6.1082). Its length is the clip's ([`frames_of`]); the GOPs [`gops_of`] has for video that goes on the
+/// disc as it is come first.
+fn converted_mpeg_gops(
+    cache: &mut crate::gop::GopCache,
+    project: &disccraft_project::Project,
+    asset: AssetId,
+    path: &std::path::Path,
+) -> Option<std::sync::Arc<crate::gop::Gops>> {
+    let frame = match project.settings.standard {
+        VideoStandard::Ntsc => 900_900,
+        VideoStandard::Pal => 1_080_000,
+    };
+    let gops = cache.starts(path)?;
+    if gops.frame != frame || disccraft_dvd::is_put_on_time(path) {
+        return None;
+    }
+    let frames = frames_of(cache, project, asset, path).ok()?;
+    Some(std::sync::Arc::new(crate::gop::Gops {
+        starts: gops.starts.clone(),
+        frames,
+        frame,
+    }))
 }
 
 /// M6.992: where the GOPs of the video of `asset` at `path` start, when that is HD MPEG-2 of a transport stream that goes on
@@ -3545,7 +3590,7 @@ pub(super) fn run_move_chapter(session: &mut Session, params: &Value) -> Command
         (timeline, &mut ChapterFiles::default()),
         time,
         Some(chapter),
-        GopPick::AtOrBefore,
+        GopPick::Moved,
     )?;
 
     let index = session
@@ -5995,8 +6040,9 @@ pub(super) mod tests {
         Ok(())
     }
 
-    /// M6.935: in a timeline with a clip that is encoded, chapters in the others, whose video goes on the disc as it is,
-    /// still go to their GOPs, where the disc has them; one in the encoded clip stays where it is put.
+    /// M6.935: in a timeline with a clip that is encoded, chapters in the others, whose video goes on the disc as it
+    /// is, still go to their GOPs, where the disc has them. M6.1652: and so does one in the encoded clip, an MPEG-2
+    /// program stream, as in Encore CS6 (docs/encore-behavior.md 9.150; it stayed where it was put).
     #[test]
     fn chapters_snap_in_the_clips_used_as_they_are() -> Result<(), Box<dyn Error>> {
         let dir = disccraft_test_support::TempDir::new("mixed-chapters")?;
@@ -6037,7 +6083,7 @@ pub(super) mod tests {
         // next clip's start, where a chapter is.
         for (frame, at) in [
             (20, Some(12)),
-            (80, Some(80)),
+            (80, Some(72)),
             (140, Some(132)),
             (59, Some(48)),
         ] {
@@ -6060,6 +6106,125 @@ pub(super) mod tests {
                 )
                 .is_err()
         );
+        Ok(())
+    }
+
+    /// The frames of the chapters of `timeline` in `session`.
+    fn chapter_frames(session: &Session, timeline: disccraft_project::TimelineId) -> Vec<i64> {
+        let rate = session.project.settings.frame_rate();
+        let found = session.project.timeline(timeline);
+        found
+            .iter()
+            .flat_map(|found| &found.chapters)
+            .map(|chapter| rate.frame_at(chapter.time))
+            .collect()
+    }
+
+    /// M6.1652: as Encore CS6 (docs/encore-behavior.md 9.150), a chapter in an MPEG-2 elementary stream that the disc
+    /// converts goes to its GOPs too: one set to be transcoded on a DVD, and one an HD Blu-ray converts (Encore's
+    /// MPEG-2 set to transcode, and its SD MPEG-2 in a Blu-ray project of 1920 x 1080). It is added at the GOP at or
+    /// before it, as before, and moved to the nearest one, or not at all when another chapter is there (Encore's marker
+    /// drag and the In of a chapter's Properties), also in a clip used as it is. Not one of a file at another rate (an
+    /// NTSC file on a PAL disc). (A chapter in a converted clip stayed where it was put, and a moved one went to the
+    /// GOP at or before.)
+    #[test]
+    fn chapters_go_to_the_gops_of_mpeg_that_is_converted() -> Result<(), Box<dyn Error>> {
+        let dir = disccraft_test_support::TempDir::new("converted-mpeg-chapters")?;
+        let video = dir.path().join("clip.m2v");
+        fs::write(&video, ten_gops())?;
+        // (A GOP every 13 frames: 52, 65, 91 and 104 among them.)
+        for kind in ["kept", "transcoded", "hd", "pal"] {
+            let mut session = Session::new();
+            match kind {
+                "hd" => {
+                    session.project.settings.kind = disccraft_project::DiscKind::BluRay;
+                    session.project.settings.bd_video = disccraft_project::BdVideo::Hd1080i59;
+                }
+                "pal" => session.project.settings.standard = disccraft_project::VideoStandard::Pal,
+                _ => {}
+            }
+            let asset = session.project.add_asset(&video)?;
+            if kind == "transcoded" {
+                session.execute(
+                    "asset.setTranscode",
+                    &serde_json::json!({"asset": asset.0, "kbps": 4000}),
+                )?;
+            }
+            let timeline = session.project.add_timeline(asset, None)?;
+            let rate = session.project.settings.frame_rate();
+            let add = |session: &mut Session, frame: i64| {
+                session.execute(
+                    "timeline.addChapter",
+                    &serde_json::json!({"timeline": timeline.0, "time": rate.tick_of(frame).0}),
+                )
+            };
+            let move_to = |session: &mut Session, chapter: usize, frame: i64| {
+                session.execute(
+                    "timeline.moveChapter",
+                    &serde_json::json!({"timeline": timeline.0, "chapter": chapter, "time": rate.tick_of(frame).0}),
+                )
+            };
+            let gops = kind != "pal";
+            add(&mut session, 60)?;
+            assert_eq!(
+                chapter_frames(&session, timeline),
+                [0, if gops { 52 } else { 60 }],
+                "{kind}"
+            );
+            move_to(&mut session, 1, 62)?;
+            assert_eq!(
+                chapter_frames(&session, timeline),
+                [0, if gops { 65 } else { 62 }],
+                "{kind}"
+            );
+            add(&mut session, 100)?;
+            // The nearest GOP of frame 64 has a chapter: it stays.
+            let moved = move_to(&mut session, 2, 64);
+            assert_eq!(moved.is_ok(), !gops, "{kind}");
+            assert_eq!(
+                chapter_frames(&session, timeline),
+                if gops {
+                    vec![0, 65, 91]
+                } else {
+                    vec![0, 62, 64]
+                },
+                "{kind}"
+            );
+        }
+        Ok(())
+    }
+
+    /// M6.1652: chapters an older DiscCraft put between the GOPs of a converted MPEG-2 clip stay there when the project
+    /// is opened again and when the clip is trimmed: only a chapter added or moved goes to a GOP
+    /// (docs/encore-behavior.md 9.150).
+    #[test]
+    fn chapters_put_before_in_converted_mpeg_stay_where_they_are() -> Result<(), Box<dyn Error>> {
+        let dir = disccraft_test_support::TempDir::new("converted-mpeg-chapters-kept")?;
+        let video = dir.path().join("clip.m2v");
+        fs::write(&video, ten_gops())?;
+        let mut session = Session::new();
+        let asset = session.project.add_asset(&video)?;
+        session.execute(
+            "asset.setTranscode",
+            &serde_json::json!({"asset": asset.0, "kbps": 4000}),
+        )?;
+        let timeline = session.project.add_timeline(asset, None)?;
+        let rate = session.project.settings.frame_rate();
+        for frame in [60, 100] {
+            session
+                .project
+                .add_chapter(timeline, rate.tick_of(frame), None)?;
+        }
+        let saved = dir.path().join("before.dcproj");
+        session.execute("file.saveAs", &serde_json::json!({ "path": saved }))?;
+        let mut opened = Session::new();
+        opened.execute("file.open", &serde_json::json!({ "path": saved }))?;
+        assert_eq!(chapter_frames(&opened, timeline), [0, 60, 100]);
+        opened.execute(
+            "timeline.trimVideo",
+            &serde_json::json!({"timeline": timeline.0, "clip": 0, "edge": "out", "time": rate.tick_of(120).0}),
+        )?;
+        assert_eq!(chapter_frames(&opened, timeline), [0, 60, 100]);
         Ok(())
     }
 
@@ -8561,8 +8726,9 @@ pub(super) mod tests {
         Ok(())
     }
 
-    /// M6.862: poster frames stay on their pictures through the edits of the video, whichever chapter has them; a chapter
-    /// or a poster frame is on a frame of the timeline, its end being its last one and a time past that refused.
+    /// M6.862: poster frames stay on their pictures through the edits of the video, whichever chapter has them; a
+    /// chapter or a poster frame is on a frame of the timeline, its end being its last one and a time past that
+    /// refused. (M6.1652: a chapter on a GOP of the MPEG-2 file, as in Encore CS6, also where it is encoded.)
     #[test]
     fn chapters_and_posters_keep_to_the_video() -> Result<(), Box<dyn Error>> {
         use serde_json::json;
@@ -8614,12 +8780,13 @@ pub(super) mod tests {
             "timeline.appendVideo",
             json!({ "asset": video }),
         )?;
-        // Between two frames, at the very end, past it.
-        let _ = run(&mut session, add, json!({ "time": rate_tick(20) + 12 }))?;
+        // Between two frames, at the very end, past it. (M6.1652: on the GOPs of the MPEG-2 file, every 12 frames, as
+        // Encore's, also where it is encoded: the one at the end on the last GOP's first frame.)
+        let _ = run(&mut session, add, json!({ "time": rate_tick(24) + 12 }))?;
         let _ = run(&mut session, add, json!({ "time": rate_tick(120) }))?;
         assert_eq!(
             chapters(&session),
-            [(0, None), (20, None), (60, None), (119, None)]
+            [(0, None), (24, None), (60, None), (108, None)]
         );
         let refused = run(&mut session, add, json!({ "time": rate_tick(121) }));
         let message = refused.err().ok_or("a chapter past the end")?.to_string();
@@ -8651,9 +8818,9 @@ pub(super) mod tests {
         }
         let start = [
             (0, Some(70)),
-            (20, Some(110)),
+            (24, Some(110)),
             (60, Some(40)),
-            (119, Some(119)),
+            (108, Some(119)),
         ];
         assert_eq!(chapters(&session), start);
         // 10 frames later, the second clip takes its pictures along.
@@ -8666,9 +8833,9 @@ pub(super) mod tests {
             chapters(&session),
             [
                 (0, Some(80)),
-                (20, Some(120)),
+                (24, Some(120)),
                 (70, Some(40)),
-                (129, Some(129))
+                (118, Some(129))
             ]
         );
         session.undo()?;
@@ -8681,7 +8848,7 @@ pub(super) mod tests {
         )?;
         assert_eq!(
             chapters(&session),
-            [(0, Some(70)), (20, Some(110)), (60, None), (119, Some(119))]
+            [(0, Some(70)), (24, Some(110)), (60, None), (108, Some(119))]
         );
         // The trim taken back: they are where they were (but for the one that went).
         let _ = run(
@@ -8691,11 +8858,11 @@ pub(super) mod tests {
         )?;
         assert_eq!(
             chapters(&session),
-            [(0, Some(70)), (20, Some(110)), (60, None), (119, Some(119))]
+            [(0, Some(70)), (24, Some(110)), (60, None), (108, Some(119))]
         );
         // The second clip goes, and the pictures in it.
         let _ = run(&mut session, "timeline.removeVideo", json!({ "clip": 1 }))?;
-        assert_eq!(chapters(&session), [(0, None), (20, None)]);
+        assert_eq!(chapters(&session), [(0, None), (24, None)]);
         Ok(())
     }
 
@@ -9336,17 +9503,18 @@ pub(super) mod tests {
         bytes
     }
 
-    /// M6.1344: a timeline whose sound goes on past its video is, as in Encore CS6, as long as the sound's whole frames:
-    /// its clips' duration, a chapter on any frame after the video (black there, made with a GOP at each), none past the
-    /// sound. M6.1348: the end of its last clip trimmed in place, and a chapter that an edit of the sound leaves past the
-    /// end kept, the timeline going on to 12 frames after it (docs/encore-behavior.md 9.92).
+    /// M6.1344: a timeline whose sound goes on past its video is, as in Encore CS6, as long as the sound's frames
+    /// (M6.1661: as Encore counts them, 9.152): its clips' duration, a chapter on any frame after the video (black
+    /// there, made with a GOP at each), none past the sound. M6.1348: the end of its last clip trimmed in place, and a
+    /// chapter that an edit of the sound leaves past the end kept, the timeline going on to 12 frames after it
+    /// (docs/encore-behavior.md 9.92).
     #[test]
     fn a_timeline_is_as_long_as_its_sound() -> Result<(), Box<dyn Error>> {
         use serde_json::json;
         let dir = disccraft_test_support::TempDir::new("engine-sound-past-video")?;
         let video = dir.join("film.m2v");
         fs::write(&video, ntsc_second_of_mpeg2())?;
-        // Two seconds: 59.94 frames, so 59 whole ones.
+        // Two seconds: 59.94 frames, 60 as Encore counts them (M6.1661; 59 whole ones before).
         let wav = dir.join("song.wav");
         fs::write(&wav, mono_silence(96_000))?;
         let mut session = Session::new();
@@ -9362,7 +9530,7 @@ pub(super) mod tests {
             &json!({ "timeline": id, "asset": song }),
         )?;
         let clips = session.execute("timeline.clips", &json!({ "timeline": id }))?;
-        assert_eq!(clips["duration"].as_i64(), Some(rate.tick_of(59).0));
+        assert_eq!(clips["duration"].as_i64(), Some(rate.tick_of(60).0));
         assert_eq!(clips["clips"].as_array().map(Vec::len), Some(1));
         // After the video, on its frame (the clip's GOPs are not there).
         let added = session.execute(
@@ -9404,7 +9572,7 @@ pub(super) mod tests {
             &json!({ "timeline": id, "clip": 0, "edge": "out", "time": rate.tick_of(10).0 }),
         )?;
         let clips = session.execute("timeline.clips", &json!({ "timeline": id }))?;
-        assert_eq!(clips["duration"].as_i64(), Some(rate.tick_of(59).0));
+        assert_eq!(clips["duration"].as_i64(), Some(rate.tick_of(60).0));
         assert_eq!(
             clips["clips"][0]["duration"].as_i64(),
             Some(rate.tick_of(10).0)
@@ -9474,7 +9642,7 @@ pub(super) mod tests {
         let dir = disccraft_test_support::TempDir::new("engine-poster-past-end")?;
         let video = dir.join("film.m2v");
         fs::write(&video, ntsc_second_of_mpeg2())?;
-        // 59 whole frames of sound past the video's 30.
+        // 60 frames of sound (59.94, as Encore counts them: M6.1661) past the video's 30.
         let wav = dir.join("song.wav");
         fs::write(&wav, mono_silence(96_000))?;
         let mut session = Session::new();
@@ -9596,7 +9764,7 @@ pub(super) mod tests {
         let dir = disccraft_test_support::TempDir::new("engine-sound-only-end")?;
         let video = dir.join("film.m2v");
         fs::write(&video, ntsc_second_of_mpeg2())?;
-        // 89 whole frames of sound.
+        // 90 frames of sound (89.91, as Encore counts them: M6.1661; 89 whole ones before).
         let wav = dir.join("song.wav");
         fs::write(&wav, mono_silence(144_000))?;
         let mut session = Session::new();
@@ -9620,7 +9788,7 @@ pub(super) mod tests {
         )?;
         let found = session.project.timeline(disccraft_project::TimelineId(id));
         assert!(found.ok_or("timeline")?.is_sound_only());
-        assert_eq!(frames_long(&mut session, id)?, 89);
+        assert_eq!(frames_long(&mut session, id)?, 90);
         let _ = session.execute(
             "timeline.addChapter",
             &json!({ "timeline": id, "time": rate.tick_of(15).0 }),
@@ -9713,7 +9881,7 @@ pub(super) mod tests {
         let dir = disccraft_test_support::TempDir::new("engine-chapter-tail")?;
         let video = dir.join("film.m2v");
         fs::write(&video, ntsc_second_of_mpeg2())?;
-        // 59 whole frames of sound.
+        // 60 frames of sound (59.94, as Encore counts them: M6.1661).
         let wav = dir.join("song.wav");
         fs::write(&wav, mono_silence(96_000))?;
         let mut session = Session::new();
@@ -9755,8 +9923,8 @@ pub(super) mod tests {
     }
 
     /// M6.1335: File ▸ Import ▸ Timeline… of a sound makes, as in Encore, a timeline of its name with no video and the
-    /// sound on audio track 1, which the check lets be built (it plays black): as long as the sound's whole frames, its
-    /// chapters on any frame of it and none past its end.
+    /// sound on audio track 1, which the check lets be built (it plays black): as long as the sound's frames (M6.1661:
+    /// as Encore counts them), its chapters on any frame of it and none past its end.
     #[test]
     fn a_sound_makes_a_timeline_of_its_own() -> Result<(), Box<dyn Error>> {
         use serde_json::json;
@@ -9878,8 +10046,8 @@ pub(super) mod tests {
         );
         let clips = session.execute("timeline.clips", &json!({ "timeline": id.0 }))?;
         assert_eq!(clips["clips"].as_array().map(Vec::len), Some(0));
-        // (Its 59 whole frames of NTSC.)
-        assert_eq!(clips["duration"].as_i64(), Some(rate.tick_of(59).0));
+        // (Its 59.94 frames of NTSC, 60 as Encore counts them: M6.1661.)
+        assert_eq!(clips["duration"].as_i64(), Some(rate.tick_of(60).0));
 
         let picture = session.execute("asset.import", &json!({ "path": png }))?["asset"].clone();
         // M6.1444: the second timeline of the picture takes the next number, as in Encore (it was "photo" again).
@@ -10057,7 +10225,7 @@ pub(super) mod tests {
         session.undo()?;
         assert_eq!(session.project, made);
 
-        // As long: nothing changes but the file.
+        // As long: nothing changes but the file (and the name, M6.1661: as Encore's item, the new file's).
         let answer = session.execute("asset.setPath", &json!({ "asset": one, "path": same }))?;
         assert_eq!(answer, json!({}));
         assert_eq!(laid_out(&mut session, id)?, as_made);
@@ -10066,7 +10234,9 @@ pub(super) mod tests {
             moved.assets.get_mut(&disccraft_project::AssetId(a)),
             session.project.assets.get(&disccraft_project::AssetId(a)),
         ) {
+            assert_eq!((asset.name.as_str(), now.name.as_str()), ("first", "same"));
             asset.path.clone_from(&now.path);
+            asset.name.clone_from(&now.name);
         }
         assert_eq!(session.project, moved);
         session.undo()?;
@@ -10416,8 +10586,8 @@ pub(super) mod tests {
         let made = session.project.clone();
         let _ = session.execute("asset.setPath", &json!({ "asset": one, "path": shorter }))?;
         assert_eq!(track(&mut session)?, trimmed);
-        // (M6.1619: black where it played, to the 59 whole frames it ended at.)
-        assert_eq!(sound_blacks(&session, id), [vec![23, 0]]);
+        // (M6.1619: black where it played, to the 60 frames it ended at: its 59.94 as Encore counts them, M6.1661.)
+        assert_eq!(sound_blacks(&session, id), [vec![24, 0]]);
         let emptied = session.project.clone();
         // M6.1619: its in edge drawn in, it ends where it did, the black after its sound to there: it plays a frame of the
         // shorter file, from 14, as M6.1608's did (it moved its end to 37); and it goes back no further than the clip
@@ -10433,23 +10603,24 @@ pub(super) mod tests {
         };
         let inward = |number: usize| json!({ "timeline": id, "track": 0, "clip": number, "edge": "in", "time": tick(40) });
         let _ = session.execute("timeline.trimAudio", &inward(0))?;
-        assert_eq!(played(&session), Some((0, (14, Some(59)))));
+        assert_eq!(played(&session), Some((0, (14, Some(60)))));
         session.undo()?;
         let brief = session.execute("asset.import", &json!({ "path": shorter }))?["asset"].clone();
         let before = json!({ "timeline": id, "track": 0, "asset": brief, "time": 0 });
         let _ = session.execute("timeline.addAudioClip", &before)?;
         let number = played(&session).ok_or("clip")?.0;
         let _ = session.execute("timeline.trimAudio", &inward(number))?;
-        assert_eq!(played(&session), Some((number, (15, Some(59)))));
+        assert_eq!(played(&session), Some((number, (15, Some(60)))));
         for _ in 0..3 {
             session.undo()?;
         }
         assert_eq!(session.project, emptied);
         let answer = session.execute("asset.setPath", &json!({ "asset": one, "path": longer }))?;
-        // (M6.1619: to the 59 whole frames of the title it ended at; M6.1608 to 60, the 59.94 it had played to rounded.)
+        // (M6.1619: to the 60 frames of the title it ended at, its 59.94 as Encore counts them: M6.1661; 59, its whole
+        // frames, before; M6.1608 to 60, the 59.94 it had played to rounded.)
         assert_eq!(
             track(&mut session)?,
-            [(a, 36, 36, Some(59)), (b, 60, 0, None)]
+            [(a, 36, 36, Some(60)), (b, 60, 0, None)]
         );
         assert_eq!(sound_blacks(&session, id), [vec![0, 0]]);
         assert_eq!(
@@ -10673,7 +10844,7 @@ pub(super) mod tests {
         let dir = disccraft_test_support::TempDir::new("engine-replaced-sound-end")?;
         let video = dir.join("film.m2v");
         fs::write(&video, ntsc_second_of_mpeg2())?;
-        // 89 whole frames of sound, a copy, and 29.
+        // 90 frames of sound as Encore counts them (89.91: M6.1661; 89 whole ones before), a copy, and 30 (29.97).
         let sound = |name: &str, samples: u32| -> Result<PathBuf, Box<dyn Error>> {
             let path = dir.join(name);
             fs::write(&path, mono_silence(samples))?;
@@ -10696,20 +10867,20 @@ pub(super) mod tests {
         let rate = session.project.settings.frame_rate();
         // The black after the video, and the black after the sound.
         let kept = |session: &Session| (kept_black(session, id), sound_blacks(session, id));
-        assert_eq!(frames_long(&mut session, id)?, 89);
+        assert_eq!(frames_long(&mut session, id)?, 90);
         let made = session.project.clone();
 
-        // Past the video: the title keeps its 89 frames, 60 of black after the 29 of sound.
+        // Past the video: the title keeps its 90 frames, 60 of black after the 30 of sound.
         let _ = session.execute("asset.setPath", &json!({ "asset": tune, "path": short }))?;
         assert_eq!(kept(&session), (0, vec![vec![60]]));
-        assert_eq!(frames_long(&mut session, id)?, 89);
+        assert_eq!(frames_long(&mut session, id)?, 90);
         // The file it had (a copy of it) again: the sound plays to its end, with no black (Encore: its out point), and the
         // timeline is as it was.
         let answer = session.execute("asset.setPath", &json!({ "asset": tune, "path": again }))?;
         assert_eq!(answer, json!({}));
         let track = &laid_out(&mut session, id)?.1[0];
         assert_eq!((track[0].3, kept(&session)), (None, (0, vec![vec![0]])));
-        assert_eq!(frames_long(&mut session, id)?, 89);
+        assert_eq!(frames_long(&mut session, id)?, 90);
         let _ = session.execute("asset.setPath", &json!({ "asset": tune, "path": song }))?;
         assert_eq!(session.project, made);
         for _ in 0..3 {
@@ -10724,7 +10895,7 @@ pub(super) mod tests {
         )?;
         let _ = session.execute("asset.setPath", &json!({ "asset": tune, "path": short }))?;
         assert_eq!(kept(&session), (0, vec![vec![60]]));
-        assert_eq!(frames_long(&mut session, id)?, 89);
+        assert_eq!(frames_long(&mut session, id)?, 90);
         let shorter = session.project.clone();
         let out = |frame: i64| json!({ "timeline": id, "track": 0, "clip": 0, "edge": "out", "time": rate.tick_of(frame).0 });
         // In the black, and past it: nothing changes (no step to undo).
@@ -10746,7 +10917,7 @@ pub(super) mod tests {
             &json!({ "timeline": id, "asset": film }),
         )?;
         assert_eq!(kept(&session), (0, vec![vec![60]]));
-        assert_eq!(frames_long(&mut session, id)?, 89);
+        assert_eq!(frames_long(&mut session, id)?, 90);
         Ok(())
     }
 
@@ -10785,7 +10956,7 @@ pub(super) mod tests {
             (kept_black(session, id), sound.concat())
         };
         assert_eq!(kept(&session), (0, vec![60]));
-        assert_eq!(frames_long(&mut session, id)?, 89);
+        assert_eq!(frames_long(&mut session, id)?, 90);
         let tracks = session
             .project
             .timeline(timeline)
@@ -10810,7 +10981,7 @@ pub(super) mod tests {
             );
             session.undo()?;
             assert_eq!(kept(&session), (0, vec![60]), "{command}");
-            assert_eq!(frames_long(&mut session, id)?, 89, "{command}");
+            assert_eq!(frames_long(&mut session, id)?, 90, "{command}");
         }
         assert_eq!(
             session
@@ -10826,7 +10997,7 @@ pub(super) mod tests {
             &json!({ "timeline": id, "track": 0, "clip": 0, "time": ten }),
         )?;
         assert_eq!(kept(&session), (0, vec![60]));
-        assert_eq!(frames_long(&mut session, id)?, 99);
+        assert_eq!(frames_long(&mut session, id)?, 100);
         Ok(())
     }
 
@@ -10874,7 +11045,7 @@ pub(super) mod tests {
             "timeline.removeVideo",
             &json!({ "timeline": id, "clip": 0 }),
         )?;
-        assert_eq!(frames_long(&mut session, id)?, 89);
+        assert_eq!(frames_long(&mut session, id)?, 90);
         assert_eq!(sound_blacks(&session, id).last(), Some(&vec![60]));
         session.undo()?;
         assert_eq!(session.project, shorter);
@@ -10884,13 +11055,13 @@ pub(super) mod tests {
         let moved = json!({ "timeline": id, "track": 1, "clip": 0, "time": tick(10) });
         let _ = session.execute("timeline.moveAudio", &moved)?;
         assert_eq!(sound_blacks(&session, id)[1], [60]);
-        assert_eq!(frames_long(&mut session, id)?, 99);
+        assert_eq!(frames_long(&mut session, id)?, 100);
         session.undo()?;
         let into = json!({ "timeline": id, "track": 1, "asset": tune, "time": tick(50) });
         assert!(session.execute("timeline.addAudioClip", &into).is_err());
         let after = json!({ "timeline": id, "track": 1, "asset": tune });
         let added = session.execute("timeline.addAudioClip", &after)?;
-        assert_eq!(added["start"], json!(89));
+        assert_eq!(added["start"], json!(90));
         session.undo()?;
         assert_eq!(session.project, shorter);
 
@@ -10923,9 +11094,10 @@ pub(super) mod tests {
         )
     }
 
-    /// [`a_shorter_sound_keeps_black_of_its_own`]'s timeline in `dir`: 60 frames of video (`first.vob`; `short.vob`
-    /// has 30) and 3 seconds of sound (`song.wav`, 89 whole frames), the sound then put in `brief.wav`'s second, which
-    /// keeps 60 frames of black after it. `made` is the project before, `shorter` after, each a step of undo apart.
+    /// [`a_shorter_sound_keeps_black_of_its_own`]'s timeline in `dir`: 60 frames of video (`first.vob`; `short.vob` has
+    /// 30) and 3 seconds of sound (`song.wav`, 90 frames as Encore counts them, M6.1661), the sound then put in
+    /// `brief.wav`'s second, which keeps 60 frames of black after it. `made` is the project before, `shorter` after,
+    /// each a step of undo apart.
     struct ShorterSound {
         session: Session,
         id: u64,
@@ -10940,7 +11112,7 @@ pub(super) mod tests {
         let (first, short) = (dir.join("first.vob"), dir.join("short.vob"));
         fs::write(&first, video_with_sound(60, 62)?)?;
         fs::write(&short, video_with_sound(30, 32)?)?;
-        // 3 seconds of sound (89 whole frames) and 1 (29).
+        // 3 seconds of sound (90 frames as Encore counts them: M6.1661) and 1 (30).
         let (song, brief) = (dir.join("song.wav"), dir.join("brief.wav"));
         fs::write(&song, mono_silence(144_000))?;
         fs::write(&brief, mono_silence(48_000))?;
@@ -10953,7 +11125,7 @@ pub(super) mod tests {
             "timeline.addAudioTrack",
             &json!({ "timeline": id, "asset": tune }),
         )?;
-        assert_eq!(frames_long(&mut session, id)?, 89);
+        assert_eq!(frames_long(&mut session, id)?, 90);
         let made = session.project.clone();
 
         let _ = session.execute("asset.setPath", &json!({ "asset": tune, "path": brief }))?;
@@ -10961,7 +11133,7 @@ pub(super) mod tests {
             (kept_black(&session, id), sound_blacks(&session, id)),
             (0, vec![vec![0], vec![60]])
         );
-        assert_eq!(frames_long(&mut session, id)?, 89);
+        assert_eq!(frames_long(&mut session, id)?, 90);
         let shorter = session.project.clone();
         session.undo()?;
         assert_eq!(session.project, made);
@@ -10997,7 +11169,7 @@ pub(super) mod tests {
             (kept_black(&session, id), sound_blacks(&session, id)),
             (30, vec![vec![30], vec![60]])
         );
-        assert_eq!(frames_long(&mut session, id)?, 89);
+        assert_eq!(frames_long(&mut session, id)?, 90);
         let both = session.project.clone();
         let _ = session.execute(
             "timeline.removeAudioClip",
@@ -11010,7 +11182,7 @@ pub(super) mod tests {
             &json!({ "timeline": id, "clip": 0 }),
         )?;
         assert_eq!(kept_black(&session, id), 0);
-        assert_eq!(frames_long(&mut session, id)?, 89);
+        assert_eq!(frames_long(&mut session, id)?, 90);
         session.undo()?;
         assert_eq!(session.project, both);
         session.undo()?;

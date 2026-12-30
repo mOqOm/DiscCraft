@@ -8,21 +8,40 @@
 //! [`disccraft_engine::STILL_READING`]); the status bar says the file is being read, and the edit is made once it is, as
 //! one Edit ▸ Undo, as it would have been at once. Those asked for meanwhile are made after it, in order. What only asks
 //! something waits for the GOPs, as before, and so do the headless test window, the command line and the tools; a command
-//! the control channel sends makes those put off first, waiting for their files, and then itself.
+//! the control channel sends waits for those put off to be made, off the window's thread (M6.1663: its reply waits), and is
+//! made after them.
 //!
-//! M6.1413: the user takes the edit as made, so nothing goes on without it. A save made meanwhile waits in line behind it
-//! (the status bar says so) and saves the project with it. Closing the project or DiscCraft, opening or making another, the
-//! Build button, Transcode Now and Render wait for every edit put off to be made ([`AfterPutOff`]): a dialog says why, and
-//! its Cancel gives up waiting (the edits are still made once their files are read).
+//! M6.1413: the user takes the edit as made, so nothing goes on without it. Closing the project or DiscCraft, opening or
+//! making another, the Build button, Transcode Now and Render wait for every edit put off to be made ([`AfterPutOff`]): a
+//! dialog says why, and its Cancel gives up waiting (the edits are still made once their files are read).
+//!
+//! M6.1663: a save meanwhile saves the project as it is now, without the edits put off (the status bar says so): they are
+//! made once their files are read, and the project has unsaved changes again then. It waited in line behind them (M6.1413),
+//! and on a drive that does not answer the project could not be saved at all. Stop Reading ([`DiscCraftApp::stop_reading`],
+//! on the status bar and in the dialog) leaves out the imports and timelines waiting for their files (M6.1675: not those that
+//! only wait in line behind them, M6.1684: nor those whose files were read meanwhile; an Undo or a Redo of what it left out is
+//! told as the edits before it are made: [`LeftOut`]).
 
 use crate::app::DiscCraftApp;
 use crate::i18n::{tl, tlf};
+use crate::put_off_numbers::Renumbers;
 use craft_ui::sections::DialogRole;
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// How soon the window looks again while an edit is put off.
 const LOOK_AGAIN: Duration = Duration::from_millis(100);
+
+/// M6.1660: how long the window waits for what is asked ahead of the files of an edit ([`DiscCraftApp::still_asked`]): on a
+/// local disk it is asked by then, and the edit is made at once, as before (not for a file still to be opened).
+const SOON: Duration = Duration::from_millis(50);
+
+/// How often the window looks meanwhile whether it is asked.
+const SOON_STEP: Duration = Duration::from_millis(5);
+
+/// M6.1663: how long the edits put off whose files are read wait at most for a pass without the user's input
+/// ([`DiscCraftApp::poll_put_off`]): a key held down gives every pass a key.
+const HELD_AT_MOST: Duration = Duration::from_millis(250);
 
 /// The width of the dialog of [`DiscCraftApp::show_put_off_wait`].
 const WIDTH: f32 = 360.0;
@@ -40,12 +59,202 @@ pub(crate) enum AfterPutOff {
     Render(disccraft_build::Render),
 }
 
+/// A button of the dialog of [`DiscCraftApp::show_put_off_wait`] other than its Cancel.
+#[derive(Clone, Copy)]
+enum Waited {
+    Exit,
+    StopReading,
+}
+
+/// M6.1689: what is given the answer of a command once it is made ([`DiscCraftApp::run_command_then`]).
+pub(crate) type Answered = Box<dyn FnOnce(&mut DiscCraftApp, &serde_json::Value)>;
+
 /// An edit put off ([`DiscCraftApp::put_off`]).
 pub(crate) struct PutOffEdit {
+    /// What it is, for Stop Reading.
+    kind: PutOffKind,
     /// The files it waits for; none for one that waits in line behind another.
     paths: Vec<PathBuf>,
+    /// M6.1663: how many readings of files had failed when it was put off ([`disccraft_build::reading_failures`]).
+    since: u64,
+    /// M6.1675: how many imports and timelines Stop Reading left out just before it ([`LeftOut::left`]).
+    left_before: usize,
+    /// M6.1675: asked for before Stop Reading left out imports or timelines: an Undo or a Redo that would take one back, or
+    /// make one again, is not made ([`LeftOut`]).
+    stopped: bool,
     /// Makes it: `Err` with the files it needs that are still being read, to wait for them.
     then: Box<dyn FnMut(&mut DiscCraftApp) -> Result<(), Vec<PathBuf>>>,
+    /// M6.1695: what it may number again, for the edits asked for after it ([`DiscCraftApp::numbers_wait`]).
+    renumbers: Renumbers,
+    /// M6.1695: a time typed in the Subtitle Clip sheet, which the next one follows (M6.1693).
+    follows_cues: bool,
+}
+
+impl PutOffEdit {
+    /// M6.1695: what it may number again.
+    pub(crate) fn renumbers(&self) -> &Renumbers {
+        &self.renumbers
+    }
+
+    /// M6.1695: whether it is a time typed in the Subtitle Clip sheet.
+    pub(crate) fn follows_cues(&self) -> bool {
+        self.follows_cues
+    }
+
+    /// Whether its files are still being read (M6.1416: or opened, as a timeline made of the file waits for).
+    ///
+    /// M6.1663: nor for a file a reading of which failed since it was put off, once it is opened (or found not to open):
+    /// what is still asked of it fails too, and is asked again later (M6.1660); the edit is made with what the opening found.
+    /// A timeline made of a file whose every reading failed after 0.3 seconds waited 13 seconds, for the opening and then for
+    /// all else it asks of the file (7.3 to 7.6 seconds now, the opening's; made at once before M6.1660, 3).
+    fn waits(&self) -> bool {
+        self.paths.iter().any(|path| {
+            (disccraft_build::reading_groups(path) || disccraft_build::warming(path))
+                && !(disccraft_build::media_open(path)
+                    && disccraft_build::reading_failed_since(path, self.since))
+        })
+    }
+}
+
+/// M6.1663: whether the input of the pass `ctx` draws acts on what the window shows: a key pressed, a click, a pointer button
+/// let go, text typed, the clipboard's keys, files dropped, a request of a screen reader
+/// ([`DiscCraftApp::poll_put_off`]). Not the pointer's moves, nor the wheel.
+fn acts(ctx: &egui::Context) -> bool {
+    ctx.input(|input| {
+        !input.raw.dropped_files.is_empty()
+            || input.events.iter().any(|event| {
+                matches!(
+                    event,
+                    egui::Event::Key { pressed: true, .. }
+                        | egui::Event::PointerButton { .. }
+                        | egui::Event::Text(_)
+                        | egui::Event::Copy
+                        | egui::Event::Cut
+                        | egui::Event::Paste(_)
+                        | egui::Event::PasteImage(_)
+                        | egui::Event::MiddleClickPaste { .. }
+                        | egui::Event::Ime(egui::ImeEvent::Commit(_))
+                        | egui::Event::AccessKitActionRequest(_)
+                )
+            })
+    })
+}
+
+/// M6.1663: what an edit put off is, for Stop Reading ([`DiscCraftApp::stop_reading`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PutOffKind {
+    /// An import, or a timeline made of a file (and what is made with it, a menu's button that plays it), that waits for its
+    /// files to be read: what Stop Reading leaves out. (M6.1675: one that only waits in line behind another, its files read or
+    /// open, is an [`PutOffKind::Edit`]: Stop Reading left out a file of another drive dropped meanwhile, a timeline of an
+    /// asset of the project, and a video dropped on a menu, none of which needed what it left out.)
+    Read,
+    /// Another edit (one Edit ▸ Undo).
+    Edit,
+    /// Edit ▸ Undo.
+    Undo,
+    /// Edit ▸ Redo.
+    Redo,
+    /// What is no Edit ▸ Undo (the Monitor's step to a GOP).
+    Other,
+}
+
+/// M6.1675: the steps on Edit ▸ Undo and Edit ▸ Redo since Stop Reading left out imports or timelines, of the edits asked for
+/// before it, as they are made ([`DiscCraftApp::make_put_off`]): whether each is one made, or one of what was left out. An
+/// Undo asked for before it that would take back one left out is not made, and a Redo that would make one again (or that
+/// would find nothing to redo after one): made, they would take back the edit before it instead, or make one undone before
+/// it. M6.1663 told which at Stop Reading, taking each edit after it to make a step: an edit that made none (that changed
+/// nothing, or failed) left an Undo after it that went back past it, which took back an edit made before them all.
+#[derive(Debug)]
+pub(crate) struct LeftOut {
+    /// Of each step the edits put on the Undo steps (under them are the steps made before, which are made), whether it is.
+    done: Vec<bool>,
+    /// Of each they took off onto the Redo steps.
+    undone: Vec<bool>,
+    /// Whether a Redo finds what was undone before the edits put off: no step came since.
+    redo_before: bool,
+}
+
+impl Default for LeftOut {
+    fn default() -> Self {
+        Self {
+            done: Vec::new(),
+            undone: Vec::new(),
+            redo_before: true,
+        }
+    }
+}
+
+impl LeftOut {
+    /// An import or a timeline left out, which would have made a step.
+    fn left(&mut self) {
+        self.done.push(false);
+        self.undone.clear();
+        self.redo_before = false;
+    }
+
+    /// An edit made: `stepped`, whether it made a step.
+    fn made(&mut self, stepped: bool) {
+        if stepped {
+            self.done.push(true);
+            self.undone.clear();
+            self.redo_before = false;
+        }
+    }
+
+    /// Whether an Undo is made, there being a step to undo (`can`) or not.
+    fn undo(&mut self, can: bool) -> bool {
+        match self.done.pop() {
+            Some(made) => {
+                self.undone.push(made);
+                made
+            }
+            None => {
+                if can {
+                    self.undone.push(true);
+                }
+                true
+            }
+        }
+    }
+
+    /// Whether a Redo is made, there being a step to redo (`can`) or not.
+    fn redo(&mut self, can: bool) -> bool {
+        match self.undone.pop() {
+            Some(made) => {
+                self.done.push(made);
+                made
+            }
+            None => {
+                if self.redo_before && can {
+                    self.done.push(true);
+                }
+                self.redo_before
+            }
+        }
+    }
+}
+
+/// M6.1663: which of the edits put off, of `kinds` in their order, are made once those of [`PutOffKind::Read`] are left out,
+/// each edit making a step ([`LeftOut`]).
+#[cfg(test)]
+fn kept_without_reading(kinds: &[PutOffKind]) -> Vec<bool> {
+    let mut steps = LeftOut::default();
+    kinds
+        .iter()
+        .map(|kind| match kind {
+            PutOffKind::Read => {
+                steps.left();
+                false
+            }
+            PutOffKind::Edit => {
+                steps.made(true);
+                true
+            }
+            PutOffKind::Undo => steps.undo(true),
+            PutOffKind::Redo => steps.redo(true),
+            PutOffKind::Other => true,
+        })
+        .collect()
 }
 
 /// Whether the command `id` waits in line behind an edit put off: one that changes the project (and Undo, Redo), not one that
@@ -66,7 +275,7 @@ pub(crate) fn reading_words(paths: &[PathBuf]) -> String {
 }
 
 /// The name of the first of `paths`, as the status bar says it.
-fn reading_name(paths: &[PathBuf]) -> String {
+pub(crate) fn reading_name(paths: &[PathBuf]) -> String {
     paths.first().map_or_else(String::new, |path| {
         path.file_name().map_or_else(
             || path.display().to_string(),
@@ -76,40 +285,219 @@ fn reading_name(paths: &[PathBuf]) -> String {
 }
 
 impl DiscCraftApp {
+    /// M6.1660: the video and sound files among `files` (each with the kind of its asset) of which what `what` asks is still
+    /// being asked ahead, on threads of their own ([`disccraft_build::ask_ahead`], begun here; [`disccraft_build::warming`] is
+    /// true of them meanwhile), once the window waited for it a moment ([`SOON`]). None in the headless test window, which
+    /// waits for its files ([`Self::wait_reads`]). The edit that asks it of them is put off until they are asked
+    /// ([`Self::put_off`]): it read the files' headers on the window's thread, which held it a tenth of a second or more
+    /// for each reading on a network drive, a USB disk that went to sleep or a disc.
+    pub(crate) fn still_asked(
+        &self,
+        files: impl IntoIterator<Item = (disccraft_project::AssetKind, PathBuf)>,
+        what: disccraft_build::Ahead,
+    ) -> Vec<PathBuf> {
+        if self.wait_reads {
+            return Vec::new();
+        }
+        let media = |kind: &disccraft_project::AssetKind| {
+            matches!(
+                kind,
+                disccraft_project::AssetKind::Video | disccraft_project::AssetKind::Audio
+            )
+        };
+        let files: Vec<PathBuf> = files
+            .into_iter()
+            .filter(|(kind, _)| media(kind))
+            .map(|(_, path)| path)
+            .collect();
+        for path in &files {
+            disccraft_build::ask_ahead(path, what);
+        }
+        // (A timeline waits for the file to be opened too, by whatever opens it: M6.1416. An import does not.)
+        let asking = |path: &PathBuf| match what {
+            disccraft_build::Ahead::Import => disccraft_build::asking_ahead(path, what),
+            _ => disccraft_build::warming(path),
+        };
+        // (Nor for one still to be opened, which takes a while: it is put off at once, as before. Whether it is open is told
+        // without reading it: `probe_ready` read a file's head here.)
+        let soon = match what {
+            disccraft_build::Ahead::Import => SOON,
+            _ if files.iter().all(|path| disccraft_build::media_open(path)) => SOON,
+            _ => Duration::ZERO,
+        };
+        let asked_from = Instant::now();
+        loop {
+            let asking: Vec<PathBuf> = files.iter().filter(|path| asking(path)).cloned().collect();
+            if asking.is_empty() || asked_from.elapsed() >= soon {
+                return asking;
+            }
+            std::thread::sleep(SOON_STEP);
+        }
+    }
+
     /// M6.1399: `then` is made once `paths` are read (and those put off before it are made), each time it says what it still
-    /// waits for.
+    /// waits for. (M6.1695: it may number any list again, for the edits asked for after it.)
     pub(crate) fn put_off(
         &mut self,
         paths: Vec<PathBuf>,
         then: impl FnMut(&mut Self) -> Result<(), Vec<PathBuf>> + 'static,
     ) {
+        self.put_off_as(PutOffKind::Edit, paths, Renumbers::All, then);
+    }
+
+    /// [`Self::put_off`], of the `kind` of edit it is (M6.1663), which `renumbers` (M6.1695).
+    pub(crate) fn put_off_as(
+        &mut self,
+        kind: PutOffKind,
+        paths: Vec<PathBuf>,
+        renumbers: Renumbers,
+        then: impl FnMut(&mut Self) -> Result<(), Vec<PathBuf>> + 'static,
+    ) {
         self.put_off.push_back(PutOffEdit {
+            kind,
             paths,
+            since: disccraft_build::reading_failures(),
+            left_before: 0,
+            stopped: false,
             then: Box::new(then),
+            renumbers,
+            follows_cues: false,
         });
         self.status = reading_words(self.waited_paths());
     }
 
-    /// M6.1399: the command `id` with `params` made once `paths` are read ([`Self::put_off`]).
+    /// M6.1695: a time typed in the Subtitle Clip sheet, `then`, put off behind the edits before it (M6.1693): it may number
+    /// the subtitles again, but not for the next time typed, which follows the clips it moves.
+    pub(crate) fn put_off_typed_cues(
+        &mut self,
+        then: impl FnMut(&mut Self) -> Result<(), Vec<PathBuf>> + 'static,
+    ) {
+        self.put_off_as(PutOffKind::Edit, Vec::new(), Renumbers::cues(), then);
+        if let Some(edit) = self.put_off.back_mut() {
+            edit.follows_cues = true;
+        }
+    }
+
+    /// M6.1663: an import or a timeline made of a file, `then`, put off until `paths` are read ([`Self::put_off`]; Stop
+    /// Reading leaves it out). It is made before the edits asked for after it, and so is what it puts off itself, which is
+    /// left out with it. M6.1675: without `paths` (it waits in line behind another edit put off, its files read or open) it
+    /// is an edit as any other, which Stop Reading does not leave out. M6.1695: `renumbers` is what it may number again.
+    pub(crate) fn put_off_reading(
+        &mut self,
+        paths: Vec<PathBuf>,
+        renumbers: Renumbers,
+        mut then: impl FnMut(&mut Self) + 'static,
+    ) {
+        let kind = if paths.is_empty() {
+            PutOffKind::Edit
+        } else {
+            PutOffKind::Read
+        };
+        self.put_off_as(kind, paths, renumbers, move |app| {
+            let after = std::mem::take(&mut app.put_off);
+            then(app);
+            if kind == PutOffKind::Read {
+                for edit in &mut app.put_off {
+                    edit.kind = PutOffKind::Read;
+                }
+            }
+            app.put_off.extend(after);
+            Ok(())
+        });
+    }
+
+    /// M6.1663: whether an import or a timeline made of a file waits for its files to be read (Stop Reading leaves it out).
+    pub(crate) fn reading_put_off(&self) -> bool {
+        self.put_off
+            .iter()
+            .any(|edit| edit.kind == PutOffKind::Read)
+    }
+
+    /// M6.1663: Stop Reading: the imports and timelines put off until their files are read are left out (nothing of them is
+    /// made), and so is an Undo or a Redo after them that would take one back or make it again ([`LeftOut`], M6.1675: told as
+    /// the edits before it are made). The other edits put off are made in their order, as before: none of them needs what
+    /// was left out, assets and timelines that were not in the project yet, which nothing could choose or name meanwhile. The
+    /// files are still read to the end on their own threads (nothing stops a reading), and nothing waits for them then. On a
+    /// drive that does not answer an import waited for as long as DiscCraft ran, and so did every edit after it, closing the
+    /// project and opening another.
+    ///
+    /// M6.1684: not one whose files were read meanwhile ([`PutOffEdit::waits`]), which waits only in line behind another: it
+    /// is made in its order, as the user's guide says. A timeline of a file of the project, asked for while the window opened
+    /// that file again, was left out although it was open by then.
+    pub(crate) fn stop_reading(&mut self) {
+        let mut left = 0_usize;
+        for mut edit in std::mem::take(&mut self.put_off) {
+            if edit.kind == PutOffKind::Read && edit.waits() {
+                left = left.saturating_add(1);
+                continue;
+            }
+            edit.left_before = edit.left_before.saturating_add(left);
+            left = 0;
+            edit.stopped = true;
+            self.put_off.push_back(edit);
+        }
+        if !self.put_off.is_empty() && self.put_off_left.is_none() {
+            self.put_off_left = Some(LeftOut::default());
+        }
+        self.status =
+            tl!("Stopped reading: the imports and timelines that waited for it are not made.")
+                .to_owned();
+    }
+
+    /// M6.1663: what the status bar says after a save while edits are put off: the project was saved without them.
+    pub(crate) fn saved_without_put_off(&mut self, saved: &std::path::Path) {
+        if self.put_off.is_empty() {
+            return;
+        }
+        let name = reading_name(self.waited_paths());
+        self.status = tlf!(
+            "Saved: {path} (without the edits waiting for {name}: they are made once it is read)",
+            path = saved.display(),
+            name = name
+        );
+    }
+
+    /// M6.1399: the command `id` with `params` made once `paths` are read ([`Self::put_off`]). M6.1663: for the items chosen
+    /// when it was asked for, as the edits put off are made on what the window showed then ([`Self::poll_put_off`]):
+    /// `copies` makes it for the others chosen with the one `params` names in the combined sheet. It was made for those
+    /// chosen together when it came, none outside the sheet's drawing, where it comes: an edit made in the combined sheet
+    /// of three rows while an import waited went to the first of them alone.
+    ///
+    /// M6.1689: `then` is given its answer once it is made ([`Self::run_command_then`]).
     pub(crate) fn put_off_command(
         &mut self,
         id: &str,
         params: serde_json::Value,
+        copies: Vec<serde_json::Value>,
         paths: Vec<PathBuf>,
+        then: Option<Answered>,
     ) {
+        let kind = match id {
+            "edit.undo" => PutOffKind::Undo,
+            "edit.redo" => PutOffKind::Redo,
+            _ => PutOffKind::Edit,
+        };
+        let renumbers = crate::put_off_numbers::renumbered_by(id, &params, &copies);
         let id = id.to_owned();
-        self.put_off(paths, move |app| {
-            match app.run_command_now(&id, params.clone()) {
+        let mut then = then;
+        self.put_off_as(kind, paths, renumbers, move |app| {
+            match app.run_command_spread(&id, params.clone(), copies.clone()) {
                 Err(error) if error == disccraft_engine::STILL_READING => {
                     Err(disccraft_build::unread())
                 }
-                _ => Ok(()),
+                Ok(value) => {
+                    if let Some(then) = then.take() {
+                        then(app, &value);
+                    }
+                    Ok(())
+                }
+                Err(_) => Ok(()),
             }
         });
     }
 
     /// The files the first edit put off that waits for any waits for (none when none does).
-    fn waited_paths(&self) -> &[PathBuf] {
+    pub(crate) fn waited_paths(&self) -> &[PathBuf] {
         self.put_off
             .iter()
             .find(|edit| !edit.paths.is_empty())
@@ -124,23 +512,6 @@ impl DiscCraftApp {
         }
         self.after_put_off = Some(after);
         true
-    }
-
-    /// M6.1413: `save` made in line behind the edits put off (call it while there are any): what is saved is the project
-    /// with them, as the user takes it; the status bar says so meanwhile.
-    pub(crate) fn save_after_put_off(&mut self, save: impl FnOnce(&mut Self) + 'static) {
-        let mut save = Some(save);
-        self.put_off(Vec::new(), move |app| {
-            if let Some(save) = save.take() {
-                save(app);
-            }
-            Ok(())
-        });
-        let name = reading_name(self.waited_paths());
-        self.status = tlf!(
-            "Reading {name}… The project is saved once it is read.",
-            name = name
-        );
     }
 
     /// M6.1413: makes what waited for the edits put off ([`Self::waits_for_put_off`]) once they are all made. Every pass.
@@ -161,12 +532,34 @@ impl DiscCraftApp {
 
     /// M6.1413: the dialog while something waits for the edits put off ([`AfterPutOff`]): which file is read, and that
     /// the edits go first. Cancel gives up waiting; the edits are still made once it is read.
+    ///
+    /// M6.1660: closing DiscCraft, it has Exit too, which leaves out the edits not made yet: on a drive that does not answer
+    /// they may never be made, and DiscCraft could not be closed (the window's × only waited, and Cancel kept it open).
+    ///
+    /// M6.1663: while an import or a timeline made of a file waits, it has Stop Reading too ([`Self::stop_reading`]), and
+    /// what waited goes on once the other edits are made (at once when none waits for a file): the project could not be
+    /// closed, nor another opened or made, while a drive did not answer.
     pub(crate) fn show_put_off_wait(&mut self, ui: &mut egui::Ui) {
-        if self.after_put_off.is_none() {
+        let Some(after) = self.after_put_off.as_ref() else {
             return;
-        }
+        };
+        let exits = matches!(
+            after,
+            AfterPutOff::Action(crate::confirm::PendingAction::Exit)
+        );
+        let stops = self.reading_put_off();
         let reading = reading_words(self.waited_paths());
-        let answer = crate::widgets::dialog("put_off_wait", "DiscCraft")
+        let mut dialog = crate::widgets::dialog("put_off_wait", "DiscCraft");
+        let mut buttons = Vec::new();
+        if exits {
+            dialog = dialog.button(tl!("Exit"), DialogRole::Alternate);
+            buttons.push(Waited::Exit);
+        }
+        if stops {
+            dialog = dialog.button(tl!("Stop Reading"), DialogRole::Alternate);
+            buttons.push(Waited::StopReading);
+        }
+        let answer = dialog
             .button(tl!("Cancel"), DialogRole::Cancel)
             .show(ui, |ui| {
                 ui.set_width(WIDTH);
@@ -174,18 +567,54 @@ impl DiscCraftApp {
                 ui.label(tl!(
                     "The edits made while it is read are made first, then DiscCraft goes on."
                 ));
+                if stops {
+                    ui.label(tl!(
+                        "Stop Reading leaves out the imports and timelines not made yet."
+                    ));
+                }
+                if exits {
+                    ui.label(tl!("Exit leaves out the edits not made yet."));
+                }
             });
-        match answer {
-            crate::widgets::DialogAnswer::Open => {}
-            crate::widgets::DialogAnswer::Picked(_) | crate::widgets::DialogAnswer::Closed => {
+        let picked = match answer {
+            crate::widgets::DialogAnswer::Open => return,
+            crate::widgets::DialogAnswer::Picked(index) => buttons.get(index).copied(),
+            crate::widgets::DialogAnswer::Closed => None,
+        };
+        match picked {
+            Some(Waited::Exit) => {
+                // (What was made stays, and is asked about as at any Exit. M6.1675: what the control channel sent meanwhile
+                // is left out too: it was made after this, on the project DiscCraft closed without asking about it.)
+                self.put_off.clear();
+                self.put_off_left = None;
+                self.leave_out_held_requests();
                 self.after_put_off = None;
+                self.status.clear();
+                self.confirm_or_run(ui.ctx(), crate::confirm::PendingAction::Exit);
             }
+            // (What waited goes on once the others are made: `resume_after_put_off`.)
+            Some(Waited::StopReading) => self.stop_reading(),
+            None => self.after_put_off = None,
         }
     }
 
     /// M6.1399: makes the edits put off whose files are read now, in order, each as one Edit ▸ Undo; the window looks again
     /// soon while one is still put off.
+    ///
+    /// M6.1663: an edit acts on what the window showed chosen when it was asked for: what the edits put off are made on is
+    /// taken then (the items, the rows chosen with them, `put_off_command`), and they are not made on a pass whose input
+    /// acts ([`acts`]), whose keys and clicks were made on what the window showed before them: on the next pass, drawn
+    /// with what they made (for [`HELD_AT_MOST`] at most while every pass has such input, a key held down). They were made
+    /// at the start of the pass: a Delete pressed while an import's file was read removed what the import chose, which the
+    /// window had not shown, and not the asset shown chosen.
     pub(crate) fn poll_put_off(&mut self, ctx: &egui::Context) {
+        let ready = self.put_off.front().is_some_and(|edit| !edit.waits());
+        if !ready || !acts(ctx) {
+            self.put_off_held = None;
+        } else if self.put_off_held.get_or_insert_with(Instant::now).elapsed() < HELD_AT_MOST {
+            ctx.request_repaint();
+            return;
+        }
         let waiting = self.put_off.iter().find(|edit| !edit.paths.is_empty());
         let said = waiting.map(|edit| reading_words(&edit.paths));
         self.make_put_off(false);
@@ -199,20 +628,37 @@ impl DiscCraftApp {
 
     /// M6.1399: makes the edits put off, in order, each as one Edit ▸ Undo: those whose files are read now, or (`wait`: a
     /// command that waits comes after them) all of them, waiting for their files.
+    ///
+    /// M6.1663: what is chosen follows each of them, as it follows an edit made on a pass of its own (what one took away is
+    /// chosen no more): an import, its Undo and its Redo made together left the asset chosen, which they leave unchosen
+    /// when made at once (the Undo takes away what the import chose, and the Redo does not choose it).
+    ///
+    /// M6.1675: after Stop Reading, what it left out comes before them as it would have ([`LeftOut`]).
     pub(crate) fn make_put_off(&mut self, wait: bool) {
         while let Some(mut edit) = self.put_off.pop_front() {
-            // (M6.1416: or still being opened, as a timeline made of the file waits for.)
-            if !wait
-                && edit.paths.iter().any(|path| {
-                    disccraft_build::reading_groups(path) || disccraft_build::warming(path)
-                })
-            {
+            if !wait && edit.waits() {
                 self.put_off.push_front(edit);
                 break;
             }
+            if let Some(steps) = self.put_off_left.as_mut() {
+                for _ in 0..std::mem::take(&mut edit.left_before) {
+                    steps.left();
+                }
+            }
+            if !self.made_after_left_out(&mut edit) {
+                continue;
+            }
+            let steps = self.session.steps_made();
             self.session.begin_undo_group();
             let again = (edit.then)(self);
             self.session.end_undo_group();
+            self.validate_selection();
+            let stepped = self.session.steps_made() != steps;
+            if let Some(steps) = self.put_off_left.as_mut()
+                && !matches!(edit.kind, PutOffKind::Undo | PutOffKind::Redo)
+            {
+                steps.made(stepped);
+            }
             // (One that says nothing it waits for is done with, and so is one that waited.)
             if let Err(paths) = again
                 && !paths.is_empty()
@@ -222,6 +668,25 @@ impl DiscCraftApp {
                 self.put_off.push_front(edit);
                 break;
             }
+        }
+        if !self.put_off.iter().any(|edit| edit.stopped) {
+            self.put_off_left = None;
+        }
+    }
+
+    /// M6.1675: whether `edit` is made: not an Undo or a Redo asked for before Stop Reading that would take back what it left
+    /// out, or make it again ([`LeftOut`]; told once).
+    fn made_after_left_out(&mut self, edit: &mut PutOffEdit) -> bool {
+        let Some(steps) = self.put_off_left.as_mut() else {
+            return true;
+        };
+        if !std::mem::take(&mut edit.stopped) {
+            return true;
+        }
+        match edit.kind {
+            PutOffKind::Undo => steps.undo(self.session.can_undo()),
+            PutOffKind::Redo => steps.redo(self.session.can_redo()),
+            PutOffKind::Read | PutOffKind::Edit | PutOffKind::Other => true,
         }
     }
 }
@@ -485,14 +950,13 @@ mod tests {
             window.app.session.undo_labels()[steps..],
             [label("timeline.addChapter"), label("project.rename")]
         );
-        // M6.1413: the save waited for them: the file has both, and the project is not changed since.
+        // M6.1663: the save meanwhile was made at once, without them: the file has neither, and the project has unsaved
+        // changes since they were made.
         let read = disccraft_project::load(&saved).unwrap();
         let timeline = read.timeline(id).unwrap();
-        assert_eq!(
-            (timeline.name.as_str(), timeline.chapters.len()),
-            ("Main", 2)
-        );
-        assert!(!window.app.session.dirty);
+        assert_ne!(timeline.name, "Main");
+        assert_eq!(timeline.chapters.len(), 1);
+        assert!(window.app.session.dirty);
         made_where_a_window_that_waits_makes_them(&mut window, &asset, id);
         // One Edit ▸ Undo each (after the two of the second timeline).
         let undo = |window: &mut crate::ui_test::Window| {
@@ -507,8 +971,8 @@ mod tests {
     }
 
     /// Asks the window of timeline `id` (its GOPs being read) for a chapter at frame 37, a rename, a save as `saved` (File ▸
-    /// Save As…) and the Monitor's step to the next GOP from frame 37: none is made meanwhile, nor saved, and the window goes
-    /// on.
+    /// Save As…) and the Monitor's step to the next GOP from frame 37: none is made meanwhile, and the window goes on. M6.1663:
+    /// the save is made at once, without them.
     fn put_off_while_read(
         window: &mut crate::ui_test::Window,
         saved: &std::path::Path,
@@ -532,15 +996,18 @@ mod tests {
             window.app.run_command_for("project.rename", rename)
         };
         assert_eq!(said, Err(STILL_READING.to_owned()));
-        // M6.1413: a save meanwhile waits in line behind them (the status bar says so): nothing is written yet.
+        // M6.1663: a save meanwhile is made at once, without them (the status bar says so). It waited in line behind them
+        // (M6.1413).
         let ctx = window.ctx.clone();
         window.app.save_project_to(&ctx, saved, true, None);
-        assert!(!saved.exists());
+        assert!(saved.exists());
         let saving = tlf!(
-            "Reading {name}… The project is saved once it is read.",
+            "Saved: {path} (without the edits waiting for {name}: they are made once it is read)",
+            path = saved.display(),
             name = "Put off window.mpg"
         );
         assert_eq!(window.app.status, saving);
+        assert!(!window.app.session.dirty);
         // Alt + Step Forward: the playhead stays until they are read, and the status bar says why.
         let from = ticks_to_seconds(37 * FRAME);
         let stayed = {
@@ -556,9 +1023,8 @@ mod tests {
         }
         assert!(window.app.session.project.timeline(id) == before.timeline(id));
         assert_eq!(window.app.session.undo_labels().len(), steps);
-        assert_eq!(window.app.put_off.len(), 4);
+        assert_eq!(window.app.put_off.len(), 3);
         assert_eq!(window.app.status, reading);
-        assert!(!saved.exists());
     }
 
     /// The chapter of timeline `id` made once its GOPs were read is where a window that waits puts one at frame 37 (on a
@@ -623,6 +1089,241 @@ mod tests {
             window.app.session.undo_labels()[steps..],
             [label("timeline.addChapter"), label("project.rename")]
         );
+    }
+
+    /// M6.1689: an In point typed in the Subtitle Clip sheet for clips of two tracks while an edit before it waits (a chapter
+    /// of a timeline whose GOPs are read) moves the clips of both once it is made, past the others, in one Edit ▸ Undo, and
+    /// they are chosen where they are then. Each track's was an undo step of its own, and the places the clips had had
+    /// stayed chosen, which other subtitles had then.
+    #[test]
+    fn a_time_typed_for_subtitle_clips_of_two_tracks_while_an_edit_waits_is_one_step() {
+        use crate::clip_sheets::CueRow;
+        use crate::timeline_view::ClipPick;
+        let dir = TempDir::new("put-off-cues").unwrap();
+        let video = dir.join("Put off cues.mpg");
+        if !program_stream(&video) {
+            return;
+        }
+        let (mut window, _, id) = window_reading(&video, "Put off cues");
+        let words = "1\n00:00:01,000 --> 00:00:02,500\nHello\n\n2\n00:00:03,000 --> 00:00:05,000\nAgain\n\n\
+                     3\n00:00:06,000 --> 00:00:08,000\nThird\n";
+        for name in ["en.srt", "fr.srt"] {
+            let srt = dir.join(name);
+            std::fs::write(&srt, words).unwrap();
+            let asset = window.run("asset.import", json!({ "path": srt }))["asset"].clone();
+            let _ = window.run(
+                "timeline.addSubtitleTrack",
+                json!({ "timeline": id.0, "asset": asset }),
+            );
+        }
+        let shown = |window: &mut crate::ui_test::Window| -> Vec<Vec<(String, i64)>> {
+            (0..2)
+                .map(|track| {
+                    (window.app.track_cues(id, track).iter())
+                        .map(|cue| (cue.text.clone(), (cue.start * 1000.0).round() as i64))
+                        .collect()
+                })
+                .collect()
+        };
+        let three = shown(&mut window);
+        let hello = vec![ClipPick::Cue(0, 0), ClipPick::Cue(1, 0)];
+        window.app.choose_clips(id, hello.clone());
+        let steps = window.app.session.undo_labels().len();
+        chapter_put_off(&mut window, id);
+        let clips = window.app.chosen_cues(id, &[(0, 0), (1, 0)]);
+        {
+            let _no_wait = disccraft_build::NoWait::begin(true);
+            window
+                .app
+                .type_cue_time(id, &clips, CueRow::In, "00;00;09;00");
+        }
+        // Not made meanwhile: what was shown stays chosen.
+        for _ in 0..3 {
+            let _ = window.pass(Vec::new());
+        }
+        assert_eq!(shown(&mut window), three);
+        assert_eq!(window.app.chosen_clips(id), hello);
+        // Once they are read.
+        disccraft_build::slow_group_reads_for_tests("Put off cues", Duration::ZERO);
+        until_made(&mut window);
+        let moved = vec![
+            ("Again".to_owned(), 3000),
+            ("Third".to_owned(), 6000),
+            ("Hello".to_owned(), 9009),
+        ];
+        let label = |id: &str| disccraft_engine::find_command(id).unwrap().label;
+        let made = (
+            shown(&mut window),
+            window.app.session.undo_labels()[steps..].to_vec(),
+            window.app.chosen_clips(id),
+        );
+        assert_eq!(
+            made,
+            (
+                vec![moved.clone(), moved],
+                vec![label("timeline.addChapter"), label("subtitle.placeCues")],
+                vec![ClipPick::Cue(0, 2), ClipPick::Cue(1, 2)],
+            )
+        );
+        // One Undo takes both back.
+        let _ = window.run("edit.undo", json!({}));
+        assert_eq!(shown(&mut window), three);
+    }
+
+    /// M6.1693: two times typed one after the other in the Subtitle Clip sheet of a clip, while an edit before them waits (a
+    /// chapter of a timeline whose GOPs are read): the second moves the clip the first moved, from where it is then, and no
+    /// other, and it stays chosen. The second was worked out where the clip had been when it was typed (the window showed it
+    /// there), for the subtitle's number then, which another subtitle had once the first went past it: that one went to
+    /// where the clip had been, and the first stayed.
+    #[test]
+    fn two_times_typed_for_a_subtitle_clip_while_an_edit_waits_move_that_clip() {
+        use crate::clip_sheets::CueRow;
+        use crate::timeline_view::ClipPick;
+        // In past the others, then its Duration; In past the others, then In back to the start.
+        let cases = [
+            (
+                CueRow::Duration,
+                "00;00;01;00",
+                [
+                    ("Again", 3000, 5000),
+                    ("Third", 6000, 8000),
+                    ("Hello", 9009, 10010),
+                ],
+                ClipPick::Cue(0, 2),
+            ),
+            (
+                CueRow::In,
+                "00;00;00;00",
+                [
+                    ("Hello", 0, 1500),
+                    ("Again", 3000, 5000),
+                    ("Third", 6000, 8000),
+                ],
+                ClipPick::Cue(0, 0),
+            ),
+        ];
+        let dir = TempDir::new("put-off-twice").unwrap();
+        for (case, (row, time, wanted, chosen)) in cases.into_iter().enumerate() {
+            let mark = format!("Put off twice {case}");
+            let video = dir.join(format!("{mark}.mpg"));
+            if !program_stream(&video) {
+                return;
+            }
+            let (mut window, _, id) = window_reading(&video, &mark);
+            let srt = dir.join(format!("{case}.srt"));
+            std::fs::write(
+                &srt,
+                "1\n00:00:01,000 --> 00:00:02,500\nHello\n\n2\n00:00:03,000 --> 00:00:05,000\nAgain\n\n\
+                 3\n00:00:06,000 --> 00:00:08,000\nThird\n",
+            )
+            .unwrap();
+            let asset = window.run("asset.import", json!({ "path": srt }))["asset"].clone();
+            let _ = window.run(
+                "timeline.addSubtitleTrack",
+                json!({ "timeline": id.0, "asset": asset }),
+            );
+            let shown = |window: &mut crate::ui_test::Window| -> Vec<(String, i64, i64)> {
+                (window.app.track_cues(id, 0).iter())
+                    .map(|cue| {
+                        let ms = |seconds: f64| (seconds * 1000.0).round() as i64;
+                        (cue.text.clone(), ms(cue.start), ms(cue.end))
+                    })
+                    .collect()
+            };
+            let three = shown(&mut window);
+            window.app.choose_clips(id, vec![ClipPick::Cue(0, 0)]);
+            let steps = window.app.session.undo_labels().len();
+            chapter_put_off(&mut window, id);
+            for (row, time) in [(CueRow::In, "00;00;09;00"), (row, time)] {
+                // (The sheet of what the window shows meanwhile: the clip where it was.)
+                let clips = window.app.chosen_cues(id, &[(0, 0)]);
+                let _no_wait = disccraft_build::NoWait::begin(true);
+                window.app.type_cue_time(id, &clips, row, time);
+            }
+            for _ in 0..3 {
+                let _ = window.pass(Vec::new());
+            }
+            assert_eq!(shown(&mut window), three);
+            disccraft_build::slow_group_reads_for_tests(&mark, Duration::ZERO);
+            until_made(&mut window);
+            let label = |id: &str| disccraft_engine::find_command(id).unwrap().label;
+            let wanted: Vec<(String, i64, i64)> = (wanted.iter())
+                .map(|(text, start, end)| ((*text).to_owned(), *start, *end))
+                .collect();
+            assert_eq!(
+                (
+                    shown(&mut window),
+                    window.app.session.undo_labels()[steps..].to_vec(),
+                    window.app.chosen_clips(id),
+                ),
+                (
+                    wanted,
+                    vec![
+                        label("timeline.addChapter"),
+                        label("subtitle.placeCues"),
+                        label("subtitle.placeCues"),
+                    ],
+                    vec![chosen],
+                ),
+                "case {case}"
+            );
+        }
+    }
+
+    /// M6.1695: a time typed in the Subtitle Clip sheet while a subtitle of its track is deleted behind an edit that waits
+    /// (a chapter of a timeline whose GOPs are read) is not made, nor put in line (the status bar says what waits): the
+    /// deletion numbers the subtitles again. Once they are read the subtitle is deleted, and the others stay.
+    #[test]
+    fn a_time_typed_after_a_subtitle_deleted_while_an_edit_waits_is_not_made() {
+        use crate::clip_sheets::CueRow;
+        use crate::timeline_view::ClipPick;
+        let dir = TempDir::new("put-off-typed-deleted").unwrap();
+        let mark = "Put off typed deleted";
+        let video = dir.join(format!("{mark}.mpg"));
+        if !program_stream(&video) {
+            return;
+        }
+        let (mut window, _, id) = window_reading(&video, mark);
+        let srt = dir.join("words.srt");
+        std::fs::write(
+            &srt,
+            "1\n00:00:01,000 --> 00:00:02,500\nHello\n\n2\n00:00:03,000 --> 00:00:05,000\nAgain\n",
+        )
+        .unwrap();
+        let asset = window.run("asset.import", json!({ "path": srt }))["asset"].clone();
+        let _ = window.run(
+            "timeline.addSubtitleTrack",
+            json!({ "timeline": id.0, "asset": asset }),
+        );
+        window.app.choose_clips(id, vec![ClipPick::Cue(0, 1)]);
+        chapter_put_off(&mut window, id);
+        let removed = json!({ "asset": asset, "cue": 0, "timeline": id.0, "track": 0 });
+        let said = asked(&mut window, "subtitle.removeCue", removed);
+        assert_eq!(said, Err(STILL_READING.to_owned()));
+        let clips = window.app.chosen_cues(id, &[(0, 1)]);
+        {
+            let _no_wait = disccraft_build::NoWait::begin(true);
+            window
+                .app
+                .type_cue_time(id, &clips, CueRow::Duration, "00;00;01;00");
+        }
+        let words = tlf!(
+            "Waiting for {name}: do it again once the edits before it are made.",
+            name = format!("{mark}.mpg")
+        );
+        assert_eq!(
+            (window.app.status.clone(), window.app.put_off.len()),
+            (words, 2)
+        );
+        disccraft_build::slow_group_reads_for_tests(mark, Duration::ZERO);
+        until_made(&mut window);
+        let shown: Vec<(String, i64, i64)> = (window.app.track_cues(id, 0).iter())
+            .map(|cue| {
+                let ms = |seconds: f64| (seconds * 1000.0).round() as i64;
+                (cue.text.clone(), ms(cue.start), ms(cue.end))
+            })
+            .collect();
+        assert_eq!(shown, vec![("Again".to_owned(), 3000, 5000)]);
     }
 
     /// Puts off a chapter at frame 37 of timeline `id` (its GOPs being read), as the window's menus ask it.
@@ -713,6 +1414,116 @@ mod tests {
         );
     }
 
+    /// M6.1660: DiscCraft can be closed while an import waits for a drive that does not answer (its readings never end): the
+    /// window's × only waited, and the dialog's Cancel kept DiscCraft open. Exit leaves out the edits not made yet, and asks
+    /// about what was made as any Exit does.
+    #[test]
+    fn disccraft_closes_while_an_import_waits_for_a_drive_that_does_not_answer() {
+        use craft_ui::shell::embed::CloseDecision;
+        let mark = "drive-does-not-answer";
+        let dir = TempDir::new(mark).unwrap();
+        let path = dir.join(format!("{mark}.m2v"));
+        crate::evening_tests::video(&path, 5);
+        let mut window = crate::ui_test::Window::new();
+        window.app.language = crate::i18n::Language::En;
+        window.app.new_project();
+        window.app.wait_reads = false;
+        // (In English from here on.)
+        let _ = window.settle();
+        let never = Duration::from_secs(60 * 60);
+        disccraft_transcode::troubled_reads_for_tests(mark, never, Some(u64::MAX));
+        {
+            let _pass = disccraft_build::NoWait::begin(true);
+            window
+                .app
+                .import_dropped(std::slice::from_ref(&path), Vec::new());
+        }
+        let reading = tlf!("Reading {name}…", name = format!("{mark}.m2v"));
+        let waits = (window.app.put_off.len(), window.app.status.clone());
+        // Close Project waits as before: Cancel keeps the project (the edit waits on).
+        let (ctx, exit) = (
+            window.ctx.clone(),
+            tl!("Exit leaves out the edits not made yet."),
+        );
+        window
+            .app
+            .confirm_or_run(&ctx, crate::confirm::PendingAction::CloseProject);
+        let _ = window.settle();
+        let first = tl!("The edits made while it is read are made first, then DiscCraft goes on.");
+        let project_waits = window.shows(first) && !window.shows(exit);
+        let _ = window.click(tl!("Cancel"));
+        let decided = window.app.close_decision();
+        let _ = window.settle();
+        let says = window.shows(exit);
+        let _ = window.click(tl!("Exit"));
+        let closes = window.app.close_decision();
+        let imported = window.app.session.project.assets.len();
+        disccraft_transcode::troubled_reads_for_tests(mark, Duration::ZERO, None);
+        // (Its reading goes on to its end before its folder goes.)
+        let began = Instant::now();
+        while disccraft_transcode::warming(&path) {
+            assert!(began.elapsed() < LONGEST_WAIT);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(waits, (1, reading), "put off, and said so");
+        assert!(project_waits, "Close Project: {:?}", window.shown);
+        assert_eq!(decided, CloseDecision::Hold);
+        assert!(says, "{:?}", window.shown);
+        assert_eq!((closes, imported), (CloseDecision::Close, 0));
+    }
+
+    /// M6.1660: files imported one after the other while the first is still asked ahead are imported in that order, each as
+    /// one Edit ▸ Undo, and closing the project meanwhile waits for them and then asks about them, as at once.
+    #[test]
+    fn imports_put_off_are_made_in_order_each_one_undo() {
+        let mark = "imports-in-a-row";
+        let dir = TempDir::new(mark).unwrap();
+        let paths = ["a", "b"].map(|name| dir.join(format!("{mark}-{name}.m2v")));
+        for path in &paths {
+            crate::evening_tests::video(path, 5);
+        }
+        let mut window = crate::ui_test::Window::new();
+        window.app.language = crate::i18n::Language::En;
+        window.app.new_project();
+        window.app.wait_reads = false;
+        let _ = window.settle();
+        // (Each reading a while: longer than the window waits for them.)
+        disccraft_transcode::troubled_reads_for_tests(
+            mark,
+            Duration::from_millis(50),
+            Some(u64::MAX),
+        );
+        for path in &paths {
+            let _pass = disccraft_build::NoWait::begin(true);
+            window
+                .app
+                .import_dropped(std::slice::from_ref(path), Vec::new());
+        }
+        let put_off = window.app.put_off.len();
+        let ctx = window.ctx.clone();
+        window
+            .app
+            .confirm_or_run(&ctx, crate::confirm::PendingAction::CloseProject);
+        until_made(&mut window);
+        disccraft_transcode::troubled_reads_for_tests(mark, Duration::ZERO, None);
+        let question = tlf!("Save changes to {name}?", name = tl!("Untitled"));
+        let asked = window.shows(&question);
+        let _ = window.click(tl!("Cancel"));
+        let names = |window: &crate::ui_test::Window| -> Vec<String> {
+            let assets = window.app.session.project.assets.values();
+            assets.map(|asset| asset.name.clone()).collect()
+        };
+        let imported = names(&window);
+        let _ = window.run("edit.undo", json!({}));
+        let undone = names(&window);
+        let _ = window.run("edit.undo", json!({}));
+        assert_eq!(put_off, 2);
+        assert!(asked, "{:?}", window.shown);
+        assert_eq!(imported, [format!("{mark}-a"), format!("{mark}-b")]);
+        assert_eq!(undone, [format!("{mark}-a")]);
+        assert!(names(&window).is_empty());
+    }
+
     /// M6.1413: the Build button while an edit is put off waits for it (the dialog says so); once it is read the edit is made
     /// and the project with it is checked (here a file is offline, so no build begins). A save the control channel asks for
     /// meanwhile waits for it, as the tools wait for what is read, and saves the project with it.
@@ -762,5 +1573,1062 @@ mod tests {
         assert!(!window.app.build_job.is_running());
         let made = window.app.session.project.timeline(id).cloned().unwrap();
         assert_eq!(made.chapters.len(), 2);
+    }
+
+    /// M6.1653: the edits of a timeline of a file that does not open as media (its reading failed on the way as it was
+    /// opened: a network drive that was going) do not read it again on the window's thread: they read its head there (8
+    /// times for a chapter and a trim), to be told again that it does not open (whether it is Matroska), each
+    /// reading seconds on such a drive. (What the first edit asks of it for the first time is read once.)
+    #[test]
+    fn an_edit_does_not_read_again_on_the_windows_thread_a_file_that_does_not_open() {
+        let dir = TempDir::new("ui-put-off-unopened").unwrap();
+        let mark = "Not opened";
+        let video = dir.join(format!("{mark}.mpg"));
+        if !program_stream(&video) {
+            return;
+        }
+        // Its readings fail from a third of it on while it is imported and opened (its head is read).
+        let third = std::fs::metadata(&video).unwrap().len() / 3;
+        disccraft_transcode::troubled_reads_for_tests(mark, Duration::ZERO, Some(third));
+        let mut window = crate::ui_test::Window::new();
+        window.app.wait_reads = false;
+        window.app.wait_refresh = false;
+        let run = |window: &mut crate::ui_test::Window, id: &str, params: Value| {
+            let _pass = disccraft_build::NoWait::begin(true);
+            window.app.run_command_for(id, params)
+        };
+        let asset =
+            run(&mut window, "asset.import", json!({ "path": video })).unwrap()["asset"].clone();
+        // (A pass asks what is being opened, which opens it; M6.668.)
+        let _ = window.pass(Vec::new());
+        let began = Instant::now();
+        while disccraft_transcode::warming(&video) {
+            assert!(began.elapsed() < LONGEST_WAIT);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            disccraft_transcode::media_open(&video)
+                && disccraft_transcode::probe_video(&video).is_err()
+        );
+        let timeline =
+            run(&mut window, "timeline.create", json!({ "asset": asset })).unwrap()["timeline"]
+                .clone();
+        let edits = |window: &mut crate::ui_test::Window, k: i64| {
+            let _ = run(
+                window,
+                "timeline.addChapter",
+                json!({ "timeline": timeline, "time": FRAME * 15 * k }),
+            );
+            let params = json!({ "timeline": timeline, "clip": 0, "edge": "end", "time": FRAME * (100 - k) });
+            let _ = run(window, "timeline.trimVideo", params);
+            until_made(window);
+        };
+        edits(&mut window, 1);
+        let read = disccraft_transcode::troubled_reads_here_for_tests();
+        for k in 2..5 {
+            edits(&mut window, k);
+        }
+        let read = disccraft_transcode::troubled_reads_here_for_tests() - read;
+        disccraft_transcode::troubled_reads_for_tests(mark, Duration::ZERO, None);
+        assert_eq!(read, 0, "readings on the window's thread");
+    }
+
+    /// M6.1663: a window (in English, a new project) that does not wait for what is read, and `count` videos of five seconds
+    /// named after `mark` whose readings do not end until the test lets them ([`drive_answers`]): a drive that does not answer.
+    fn window_of_a_drive_that_does_not_answer(
+        mark: &str,
+        count: usize,
+    ) -> (crate::ui_test::Window, Vec<std::path::PathBuf>, TempDir) {
+        let dir = TempDir::new(mark).unwrap();
+        let paths: Vec<std::path::PathBuf> = (0..count)
+            .map(|n| dir.join(format!("{mark}-{n}.m2v")))
+            .collect();
+        for path in &paths {
+            crate::evening_tests::video(path, 5);
+        }
+        let mut window = crate::ui_test::Window::new();
+        window.app.language = crate::i18n::Language::En;
+        window.app.new_project();
+        window.app.wait_reads = false;
+        let _ = window.settle();
+        let never = Duration::from_secs(60 * 60);
+        disccraft_transcode::troubled_reads_for_tests(mark, never, Some(u64::MAX));
+        (window, paths, dir)
+    }
+
+    /// Imports `path` as a drop on the window does.
+    fn dropped(window: &mut crate::ui_test::Window, path: &std::path::Path) {
+        let _pass = disccraft_build::NoWait::begin(true);
+        window.app.import_dropped(&[path.to_path_buf()], Vec::new());
+    }
+
+    /// The command `id` with `params` as the window's menus run it.
+    fn asked(
+        window: &mut crate::ui_test::Window,
+        id: &str,
+        params: Value,
+    ) -> Result<Value, String> {
+        let _pass = disccraft_build::NoWait::begin(true);
+        window.app.run_command_for(id, params)
+    }
+
+    /// M6.1684: passes of `window` until the files of `local` are read: opened and asked again by the window when the files
+    /// of a test beside it let them go (what is opened is shared by the tests of this program, and only a few stay open).
+    fn until_read(window: &mut crate::ui_test::Window, local: &[std::path::PathBuf]) {
+        let started = Instant::now();
+        let read = |path: &std::path::PathBuf| {
+            !disccraft_build::warming(path) && !disccraft_build::reading_groups(path)
+        };
+        while !local.iter().all(read) {
+            assert!(started.elapsed() < LONGEST_WAIT, "never read");
+            let _ = window.pass(Vec::new());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Lets the drive of `mark` answer, and waits for `paths` to be read to their end.
+    fn drive_answers(mark: &str, paths: &[std::path::PathBuf]) {
+        disccraft_transcode::troubled_reads_for_tests(mark, Duration::ZERO, None);
+        let began = Instant::now();
+        while paths.iter().any(|path| disccraft_transcode::warming(path)) {
+            assert!(began.elapsed() < LONGEST_WAIT);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// M6.1663: File ▸ Save while an import waits for a drive that does not answer saves the project as it is now, without
+    /// the import (the status bar says so); the import is made once its file is read, and the project has unsaved changes
+    /// again then. The save waited in line behind it (M6.1413), and the project could not be saved while the drive did not
+    /// answer.
+    #[test]
+    fn a_save_while_an_import_waits_for_its_drive_saves_the_project_as_it_is() {
+        let mark = "saved-while-it-waits";
+        let (mut window, paths, dir) = window_of_a_drive_that_does_not_answer(mark, 1);
+        let project = dir.join(format!("{mark}.dcproj"));
+        let _ = window.app.session.save(Some(&project)).unwrap();
+        let _ = window.run("disc.setName", json!({ "name": "Before" }));
+        dropped(&mut window, &paths[0]);
+        let waits = window.app.put_off.len();
+        window.app.save_project(false);
+        let saved = disccraft_project::load(&project)
+            .ok()
+            .map(|read| (read.settings.name.clone(), read.assets.len()));
+        let (said, dirty) = (window.app.status.clone(), window.app.session.dirty);
+        drive_answers(mark, &paths);
+        until_made(&mut window);
+        let imported = window.app.session.project.assets.len();
+        let read = disccraft_project::load(&project).unwrap();
+        assert_eq!(waits, 1, "put off");
+        assert_eq!(
+            saved,
+            Some(("Before".to_owned(), 0)),
+            "saved at once, without the import"
+        );
+        let saying = tlf!(
+            "Saved: {path} (without the edits waiting for {name}: they are made once it is read)",
+            path = project.display(),
+            name = format!("{mark}-0.m2v")
+        );
+        assert_eq!(said, saying);
+        assert!(!dirty);
+        assert_eq!((imported, read.assets.len()), (1, 0), "imported, not saved");
+        assert!(window.app.session.dirty, "changed again once imported");
+    }
+
+    /// M6.1663: Stop Reading on the status bar leaves out the imports waiting for a drive that does not answer, and an Undo
+    /// that would take one back; an edit asked for meanwhile is made. Nothing of them comes once the files are read. They
+    /// waited for as long as DiscCraft ran, and so did every edit after them.
+    #[test]
+    fn stop_reading_leaves_out_the_imports_waiting_for_their_drive() {
+        let mark = "stop-reading-bar";
+        let (mut window, paths, _dir) = window_of_a_drive_that_does_not_answer(mark, 2);
+        // An import alone: left out, and the status bar says so.
+        dropped(&mut window, &paths[0]);
+        let _ = window.settle();
+        let _ = window.click(tl!("Stop Reading"));
+        let alone = (window.app.put_off.len(), window.app.status.clone());
+        // Then with an edit and an Undo among them.
+        dropped(&mut window, &paths[0]);
+        let named = asked(&mut window, "disc.setName", json!({ "name": "One" }));
+        dropped(&mut window, &paths[1]);
+        let undone = asked(&mut window, "edit.undo", json!({}));
+        let kinds: Vec<super::PutOffKind> =
+            window.app.put_off.iter().map(|edit| edit.kind).collect();
+        let _ = window.settle();
+        let shown = window.shows(tl!("Stop Reading"));
+        let _ = window.click(tl!("Stop Reading"));
+        let left = window.app.put_off.len();
+        let made = (
+            window.app.session.project.settings.name.clone(),
+            window.app.session.project.assets.len(),
+        );
+        let shown_after = window.shows(tl!("Stop Reading"));
+        drive_answers(mark, &paths);
+        for _ in 0..10 {
+            let _ = window.pass(Vec::new());
+        }
+        let later = window.app.session.project.assets.len();
+        let label = |id: &str| disccraft_engine::find_command(id).unwrap().label;
+        let last = window.app.session.undo_labels().last().cloned();
+        use super::PutOffKind::{Edit, Read, Undo};
+        assert_eq!(kinds, [Read, Edit, Read, Undo]);
+        assert_eq!(
+            (named, undone),
+            (Err(STILL_READING.to_owned()), Err(STILL_READING.to_owned()))
+        );
+        let stopped =
+            tl!("Stopped reading: the imports and timelines that waited for it are not made.");
+        assert_eq!(alone, (0, stopped.to_owned()));
+        assert!(shown, "{:?}", window.shown);
+        assert_eq!((left, made), (0, ("One".to_owned(), 0)));
+        assert!(!shown_after);
+        assert_eq!(later, 0, "nothing imported once read");
+        assert_eq!(last, Some(label("disc.setName")));
+    }
+
+    /// M6.1663: closing the project while an import waits for a drive that does not answer: the dialog has Stop Reading too,
+    /// which leaves the import out, and the closing goes on, asking about the changes made, as at once. It could only be
+    /// cancelled, and the project could not be closed, nor another opened or made.
+    #[test]
+    fn closing_the_project_goes_on_once_its_reading_is_stopped() {
+        let mark = "stop-reading-closing";
+        let (mut window, paths, _dir) = window_of_a_drive_that_does_not_answer(mark, 1);
+        let _ = window.run("disc.setName", json!({ "name": "Kept" }));
+        dropped(&mut window, &paths[0]);
+        let ctx = window.ctx.clone();
+        window
+            .app
+            .confirm_or_run(&ctx, crate::confirm::PendingAction::CloseProject);
+        let _ = window.settle();
+        let says = window.shows(tl!(
+            "Stop Reading leaves out the imports and timelines not made yet."
+        ));
+        let _ = window.click(tl!("Stop Reading"));
+        let _ = window.settle();
+        let question = tlf!("Save changes to {name}?", name = tl!("Untitled"));
+        let asked = window.shows(&question);
+        let _ = window.click(tl!("No"));
+        let closed = (
+            window.app.session.project.settings.name.clone(),
+            window.app.session.project.assets.len(),
+        );
+        drive_answers(mark, &paths);
+        assert!(says, "{:?}", window.shown);
+        assert!(asked, "{:?}", window.shown);
+        assert_ne!(closed.0, "Kept", "closed");
+        assert_eq!(closed.1, 0);
+    }
+
+    /// M6.1663: which edits put off Stop Reading keeps: all but the imports and timelines, and an Undo or Redo of one of them.
+    #[test]
+    fn an_undo_of_what_stop_reading_leaves_out_is_left_out_too() {
+        use super::PutOffKind::{Edit, Other, Read, Redo, Undo};
+        use super::kept_without_reading as kept;
+        assert_eq!(kept(&[Read, Edit, Read, Undo]), [false, true, false, false]);
+        // An Undo of an edit after it, or of one made before them all, is made.
+        assert_eq!(
+            kept(&[Read, Edit, Undo, Undo, Undo]),
+            [false, true, true, false, true]
+        );
+        // A Redo goes as its Undo went, and so does an Undo of what it made again.
+        assert_eq!(
+            kept(&[Edit, Read, Undo, Redo, Undo, Redo, Undo, Undo]),
+            [true, false, false, false, false, false, false, true]
+        );
+        // A Redo of what was undone before them all is made until an edit comes; after one left out it finds nothing.
+        assert_eq!(kept(&[Redo, Undo, Redo]), [true, true, true]);
+        assert_eq!(kept(&[Read, Redo]), [false, false]);
+        assert_eq!(kept(&[Other, Redo, Read]), [true, true, false]);
+    }
+
+    /// M6.1663: Delete acts on what the window showed chosen when it was pressed. Pressed while an import waits for its
+    /// file, it removes the asset chosen, once the import is made (the import's own is not in the project yet, and the
+    /// window does not show it). Pressed on the pass the import's file is read, it does the same: the import is made on
+    /// the next pass. It was made at the start of that pass, and the import's asset, which the window had not shown, was
+    /// removed.
+    #[test]
+    fn delete_acts_on_what_the_window_showed_chosen_while_an_import_waits() {
+        use crate::app::Selection;
+        use disccraft_project::AssetId;
+        for (mark, read_first) in [
+            ("chosen-while-it-waits", false),
+            ("chosen-as-it-comes", true),
+        ] {
+            let (mut window, paths, _dir) = window_of_a_drive_that_does_not_answer(mark, 1);
+            // (Not in the folder of the drive that does not answer, whose path has the mark.)
+            let other = TempDir::new("m1663-shown").unwrap();
+            let before = other.join("chosen-before.m2v");
+            crate::evening_tests::video(&before, 5);
+            let imported = window.run("asset.import", crate::gui_params::import_asset(&before));
+            let chosen = AssetId(imported["asset"].as_u64().unwrap());
+            window.app.select(Selection::Asset(chosen));
+            window.app.active_panel = Some(crate::workspace::Panel::Project);
+            dropped(&mut window, &paths[0]);
+            let _ = window.settle();
+            let shown = window.app.selection;
+            if read_first {
+                // (Read, and nothing drawn since.)
+                drive_answers(mark, &paths);
+            }
+            let _ = window.press(egui::Key::Delete, egui::Modifiers::NONE);
+            drive_answers(mark, &paths);
+            until_made(&mut window);
+            let assets = &window.app.session.project.assets;
+            let names: Vec<String> = assets.values().map(|asset| asset.name.clone()).collect();
+            let new = assets.keys().copied().find(|id| *id != chosen);
+            assert_eq!(shown, Selection::Asset(chosen), "{mark}");
+            assert_eq!(names, [format!("{mark}-0")], "{mark}: what is left");
+            assert_eq!(
+                window.app.selection,
+                Selection::Asset(new.unwrap()),
+                "{mark}"
+            );
+        }
+    }
+
+    /// M6.1663: an edit made in the combined sheet of rows chosen together while an import waits goes to every row chosen
+    /// then, once the import is made: what it is made on is taken when it is asked for. It went to the row the sheet is
+    /// drawn for alone (the rows chosen together are told while the sheet is drawn, and the edit came after).
+    #[test]
+    fn an_edit_of_rows_chosen_together_goes_to_each_once_the_import_before_it_is_made() {
+        let mark = "together-while-it-waits";
+        let (mut window, paths, _dir) = window_of_a_drive_that_does_not_answer(mark, 1);
+        let menu = |window: &mut crate::ui_test::Window, name: &str| {
+            window.run("menu.create", json!({ "name": name }))["menu"]
+                .as_u64()
+                .unwrap()
+        };
+        let (one, two) = (menu(&mut window, "One"), menu(&mut window, "Two"));
+        dropped(&mut window, &paths[0]);
+        let together = crate::combined::Combined {
+            kind: "menu",
+            primary: one,
+            aliases: Vec::new(),
+            others: vec![two],
+        };
+        let described = json!({ "kind": "menu", "id": one, "description": "Both" });
+        let asked = window.app.with_combined(Some(together), |app| {
+            let _pass = disccraft_build::NoWait::begin(true);
+            app.run_command_for("project.setDescription", described)
+        });
+        drive_answers(mark, &paths);
+        until_made(&mut window);
+        let project = &window.app.session.project;
+        let description = |id: u64| {
+            project
+                .menu(disccraft_project::MenuId(id))
+                .unwrap()
+                .description
+                .clone()
+        };
+        assert_eq!(asked, Err(STILL_READING.to_owned()), "put off");
+        assert_eq!(project.assets.len(), 1);
+        assert_eq!(
+            (description(one), description(two)),
+            ("Both".to_owned(), "Both".to_owned())
+        );
+    }
+
+    /// M6.1663: what is chosen after an import, its Undo and its Redo made once the import's file is read is what is chosen
+    /// after them made at once: nothing (the Undo takes away what the import chose, and the Redo does not choose it). The
+    /// asset was chosen: what was chosen followed the three only once they were all made.
+    #[test]
+    fn what_is_chosen_after_an_import_undone_and_redone_meanwhile_is_as_at_once() {
+        use crate::app::Selection;
+        let mark = "chosen-after-undo";
+        let (mut window, paths, _dir) = window_of_a_drive_that_does_not_answer(mark, 1);
+        // At once: an import of a file read at once, then Undo and Redo.
+        let other = TempDir::new("m1663-at-once").unwrap();
+        let at_once = other.join("read-at-once.m2v");
+        crate::evening_tests::video(&at_once, 5);
+        dropped(&mut window, &at_once);
+        until_made(&mut window);
+        let imported = window.app.selection;
+        let _ = asked(&mut window, "edit.undo", json!({}));
+        let _ = window.settle();
+        let _ = asked(&mut window, "edit.redo", json!({}));
+        let _ = window.settle();
+        let made_at_once = (
+            window.app.selection,
+            window.app.session.project.assets.len(),
+        );
+        // Put off: the three made once the file is read.
+        dropped(&mut window, &paths[0]);
+        let undone = asked(&mut window, "edit.undo", json!({}));
+        let redone = asked(&mut window, "edit.redo", json!({}));
+        let waited = window.app.put_off.len();
+        drive_answers(mark, &paths);
+        until_made(&mut window);
+        let made = (
+            window.app.selection,
+            window.app.session.project.assets.len(),
+        );
+        assert!(matches!(imported, Selection::Asset(_)), "{imported:?}");
+        assert_eq!(made_at_once, (Selection::None, 1));
+        assert_eq!(waited, 3);
+        assert_eq!(
+            (undone, redone),
+            (Err(STILL_READING.to_owned()), Err(STILL_READING.to_owned()))
+        );
+        assert_eq!(made, (Selection::None, 2));
+    }
+
+    /// M6.1663: a timeline made of a file whose every reading fails (each after 0.3 seconds) is made once the file is found
+    /// not to open and a reading of it failed, while what else it asks of the file is still asked (and fails): it waited for
+    /// all of that too, and came 13 seconds after it was asked for (3 before M6.1660, which made it at once).
+    #[test]
+    fn a_timeline_of_a_file_whose_readings_fail_waits_only_for_its_opening() {
+        let mark = "readings-fail-timeline";
+        let dir = TempDir::new(mark).unwrap();
+        let path = dir.join(format!("{mark}.m2v"));
+        crate::evening_tests::video(&path, 5);
+        let mut window = crate::ui_test::Window::new();
+        window.app.language = crate::i18n::Language::En;
+        window.app.new_project();
+        window.app.wait_reads = false;
+        window.app.wait_refresh = false;
+        let _ = window.settle();
+        disccraft_transcode::troubled_reads_for_tests(mark, Duration::from_millis(300), Some(0));
+        dropped(&mut window, &path);
+        until_made(&mut window);
+        let asset = *window.app.session.project.assets.keys().next().unwrap();
+        {
+            let _pass = disccraft_build::NoWait::begin(true);
+            window.app.create_timeline_of(asset, None);
+        }
+        let put_off = window.app.put_off.len();
+        let began = Instant::now();
+        while window.app.session.project.timelines.is_empty() {
+            assert!(began.elapsed() < LONGEST_WAIT, "no timeline");
+            let _ = window.pass(Vec::new());
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let open = disccraft_build::media_open(&path);
+        let asking = disccraft_build::asking_ahead(&path, disccraft_build::Ahead::Timeline);
+        // (What is still asked fails, and nothing waits for it.)
+        while disccraft_build::warming(&path) {
+            assert!(began.elapsed() < LONGEST_WAIT, "still read");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        disccraft_transcode::troubled_reads_for_tests(mark, Duration::ZERO, None);
+        assert_eq!(put_off, 1, "put off");
+        assert!(open, "made once the file is found not to open");
+        assert!(asking, "made while what else it asks is still asked");
+    }
+
+    /// M6.1675: Stop Reading leaves out only what waits for its files: an import of another drive's file and a timeline of an
+    /// asset of the project, asked for while an import waited for a drive that does not answer and made after it, are made
+    /// (M6.1663 left both out). And an Undo asked for after an edit that changed nothing, behind an import that is left out,
+    /// is left out with it: it took back the step made before them all (here the timeline).
+    #[test]
+    fn stop_reading_makes_what_waits_in_line_and_undoes_nothing_past_an_edit_that_changed_nothing()
+    {
+        use super::PutOffKind::{Edit, Read};
+        let mark = "m1675-in-line";
+        let dir = TempDir::new(mark).unwrap();
+        let other = TempDir::new("m1675-near").unwrap();
+        let local = ["first", "second"].map(|name| other.join(format!("{name}.m2v")));
+        let slow = ["a", "b"].map(|name| dir.join(format!("{mark}-{name}.m2v")));
+        for path in local.iter().chain(&slow) {
+            crate::evening_tests::video(path, 5);
+        }
+        let mut window = window_asked(&local, false);
+        let first = *window.app.session.project.assets.keys().next().unwrap();
+        let _ = window.run("disc.setName", json!({ "name": "Before" }));
+        disccraft_transcode::troubled_reads_for_tests(
+            mark,
+            Duration::from_secs(60 * 60),
+            Some(u64::MAX),
+        );
+        dropped(&mut window, &slow[0]);
+        dropped(&mut window, &local[1]);
+        {
+            let _pass = disccraft_build::NoWait::begin(true);
+            window.app.create_timeline_of(first, None);
+        }
+        let kinds: Vec<super::PutOffKind> =
+            window.app.put_off.iter().map(|edit| edit.kind).collect();
+        window.app.stop_reading();
+        until_made(&mut window);
+        let names = |window: &crate::ui_test::Window| -> Vec<String> {
+            let assets = window.app.session.project.assets.values();
+            assets.map(|asset| asset.name.clone()).collect()
+        };
+        let made = (names(&window), window.app.session.project.timelines.len());
+        // An import of the drive, the disc's own name, Undo.
+        dropped(&mut window, &slow[1]);
+        let named = asked(&mut window, "disc.setName", json!({ "name": "Before" }));
+        let undone = asked(&mut window, "edit.undo", json!({}));
+        window.app.stop_reading();
+        until_made(&mut window);
+        let last = window.app.session.undo_labels().last().copied();
+        let after = (names(&window), window.app.session.project.timelines.len());
+        drive_answers(mark, &slow);
+        let label = |id: &str| disccraft_engine::find_command(id).unwrap().label;
+        assert_eq!(kinds, [Read, Edit, Edit]);
+        assert_eq!(made, (vec!["first".to_owned(), "second".to_owned()], 1));
+        assert_eq!(
+            (named, undone),
+            (Err(STILL_READING.to_owned()), Err(STILL_READING.to_owned()))
+        );
+        assert_eq!(after, made, "nothing undone");
+        assert_eq!(last, Some(label("timeline.create")));
+    }
+
+    /// M6.1684: Stop Reading makes a timeline whose file was read while it waited in line: one of a file of the project, asked
+    /// for while the window opened that file again (let go meanwhile, as other files opened let it go), behind an import of
+    /// a drive that does not answer, is made once the file is open. Stop Reading left it out with the import (the random
+    /// edits of [`edits_asked_while_imports_wait_are_made_as_at_once`] made one timeline fewer, once, beside other tests).
+    #[test]
+    fn stop_reading_makes_a_timeline_whose_file_was_opened_while_it_waited() {
+        use super::PutOffKind::Read;
+        let mark = "m1684-opened";
+        let dir = TempDir::new(mark).unwrap();
+        let other = TempDir::new("m1684-near").unwrap();
+        let local = [other.join("first.m2v")];
+        let slow = [dir.join(format!("{mark}-a.m2v"))];
+        for path in local.iter().chain(&slow) {
+            crate::evening_tests::video(path, 5);
+        }
+        let mut window = window_asked(&local, false);
+        let first = *window.app.session.project.assets.keys().next().unwrap();
+        disccraft_transcode::troubled_reads_for_tests(
+            mark,
+            Duration::from_secs(60 * 60),
+            Some(u64::MAX),
+        );
+        dropped(&mut window, &slow[0]);
+        // The file of the project let go, and opened again (slowly) as the timeline is asked for.
+        disccraft_transcode::close_media(&local[0]);
+        disccraft_transcode::slow_opens_for_tests("m1684-near", Duration::from_secs(1));
+        disccraft_transcode::warm(&local[0]);
+        {
+            let _pass = disccraft_build::NoWait::begin(true);
+            window.app.create_timeline_of(first, None);
+        }
+        let kinds: Vec<super::PutOffKind> =
+            window.app.put_off.iter().map(|edit| edit.kind).collect();
+        until_read(&mut window, &local);
+        disccraft_transcode::slow_opens_for_tests("m1684-near", Duration::ZERO);
+        let waiting = window.app.put_off.len();
+        window.app.stop_reading();
+        until_made(&mut window);
+        let project = &window.app.session.project;
+        let made = (project.assets.len(), project.timelines.len());
+        drive_answers(mark, &slow);
+        for _ in 0..10 {
+            let _ = window.pass(Vec::new());
+        }
+        let later = window.app.session.project.assets.len();
+        assert_eq!((kinds, waiting), (vec![Read, Read], 2));
+        assert_eq!(made, (1, 1), "the timeline made, the import left out");
+        assert_eq!(later, 1, "nothing imported once the drive answers");
+    }
+
+    /// M6.1675: an edit asked for in [`edits_asked_while_imports_wait_are_made_as_at_once`].
+    #[derive(Clone, Copy, Debug)]
+    enum Asked {
+        /// A file of the drive that does not answer dropped on the window.
+        Slow,
+        /// A file of another drive dropped (what its import asks was asked before).
+        Local,
+        /// The disc's name set to one of [`NAMES`] (to the one it has: no change).
+        Name(usize),
+        Undo,
+        Redo,
+        /// A timeline made of the asset imported first.
+        Timeline,
+    }
+
+    /// The names [`Asked::Name`] gives the disc.
+    const NAMES: [&str; 3] = ["Alpha", "Beta", "Gamma"];
+
+    /// The `count` edits of `seed`.
+    fn asked_of(seed: u64, count: usize) -> Vec<Asked> {
+        let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        (0..count)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                let name = usize::try_from((state >> 8) % 3).unwrap();
+                match state % 9 {
+                    0 | 1 => Asked::Slow,
+                    2 => Asked::Local,
+                    3 | 4 => Asked::Name(name),
+                    5 | 6 => Asked::Undo,
+                    7 => Asked::Redo,
+                    _ => Asked::Timeline,
+                }
+            })
+            .collect()
+    }
+
+    /// What a window made of edits: the project, its Undo and Redo steps, what is chosen.
+    type Made = (String, Vec<&'static str>, Vec<&'static str>, String);
+
+    /// What `window` made of the edits.
+    fn made_by(window: &crate::ui_test::Window) -> Made {
+        let session = &window.app.session;
+        (
+            disccraft_project::to_json(&session.project).unwrap(),
+            session.undo_labels().to_vec(),
+            session.redo_labels().to_vec(),
+            format!("{:?}", window.app.selection),
+        )
+    }
+
+    /// A window (in English, a new project) with the first of `local` imported, its file asked ahead for an import and a
+    /// timeline (so are the others): a window that waits for what is read (the headless test window's) until `waits` is
+    /// false.
+    fn window_asked(local: &[std::path::PathBuf], waits: bool) -> crate::ui_test::Window {
+        let mut window = crate::ui_test::Window::new();
+        window.app.language = crate::i18n::Language::En;
+        window.app.new_project();
+        let _ = window.settle();
+        window.app.import_dropped(&local[..1], Vec::new());
+        let _ = window.settle();
+        for path in local {
+            for what in [
+                disccraft_build::Ahead::Import,
+                disccraft_build::Ahead::Timeline,
+            ] {
+                disccraft_build::ask_ahead(path, what);
+                let began = Instant::now();
+                while disccraft_build::asking_ahead(path, what) || disccraft_build::warming(path) {
+                    assert!(began.elapsed() < LONGEST_WAIT);
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+        }
+        window.app.wait_reads = waits;
+        window
+    }
+
+    /// Asks `window` for `asked` as the window's menus and drops ask for them, the drive's files from `slow` one after the
+    /// other, with a pass after each. `left_out`: as the window makes them once Stop Reading has left out the imports of
+    /// `slow` (made at once, the window waiting for what is read): an import of one makes nothing, nor an Undo or a Redo that
+    /// would take it back or make it again; every other edit is made as at once.
+    fn ask_all(
+        window: &mut crate::ui_test::Window,
+        edits: &[Asked],
+        (slow, local): (&[std::path::PathBuf], &[std::path::PathBuf]),
+        left_out: bool,
+    ) {
+        let first = *window.app.session.project.assets.keys().next().unwrap();
+        let mut slow = slow.iter();
+        // (Of `left_out`: whether each step the edits put on the Undo steps is made, those they took off onto the Redo
+        // steps, and whether a Redo finds what was undone before them.)
+        let (mut done, mut undone, mut redo_before) = (Vec::new(), Vec::new(), true);
+        for edit in edits {
+            let steps = window.app.session.steps_made();
+            let mut made = true;
+            match edit {
+                Asked::Slow => {
+                    let path = slow.next().unwrap();
+                    if left_out {
+                        (made, redo_before) = (false, false);
+                        done.push(false);
+                        undone.clear();
+                    } else {
+                        dropped(window, path);
+                    }
+                }
+                Asked::Local => dropped(window, &local[1]),
+                Asked::Name(name) => {
+                    let _ = asked(window, "disc.setName", json!({ "name": NAMES[*name] }));
+                }
+                Asked::Timeline => {
+                    let _pass = disccraft_build::NoWait::begin(true);
+                    window.app.create_timeline_of(first, None);
+                }
+                Asked::Undo | Asked::Redo if left_out => {
+                    let undo = matches!(edit, Asked::Undo);
+                    let step = if undo { done.pop() } else { undone.pop() };
+                    let some = if undo {
+                        window.app.session.can_undo()
+                    } else {
+                        window.app.session.can_redo() && (step.is_some() || redo_before)
+                    };
+                    if step != Some(false) && some {
+                        let id = if undo { "edit.undo" } else { "edit.redo" };
+                        let _ = asked(window, id, json!({}));
+                    }
+                    if let Some(step) = step.or(some.then_some(true)) {
+                        if undo {
+                            undone.push(step);
+                        } else {
+                            done.push(step);
+                        }
+                    }
+                    made = false;
+                }
+                Asked::Undo => {
+                    let _ = asked(window, "edit.undo", json!({}));
+                }
+                Asked::Redo => {
+                    let _ = asked(window, "edit.redo", json!({}));
+                }
+            }
+            if left_out && made && window.app.session.steps_made() != steps {
+                done.push(true);
+                undone.clear();
+                redo_before = false;
+            }
+            let _ = window.pass(Vec::new());
+        }
+    }
+
+    /// M6.1675: edits asked for in a random order while imports wait for a drive that does not answer (imports from it and
+    /// from another drive, timelines, names, Undo, Redo) make, once the drive answers, the project, the Undo and Redo steps
+    /// and the choice they make at once. Stopped (Stop Reading), they make what they make at once without the imports from
+    /// the drive, an Undo or a Redo that would take one back or make it again doing nothing. (`DISCCRAFT_PUT_OFF_SEEDS`:
+    /// how many lists, 12 by default.) M6.1684: stopped once the files of the other drive are read: beside other tests, the
+    /// window may open one of them again as an edit asks for it (other files opened let it go), and Stop Reading leaves out
+    /// one asked for then that still waits for it (seed 6 made a timeline fewer, once, in a whole run of the tests).
+    #[test]
+    fn edits_asked_while_imports_wait_are_made_as_at_once() {
+        let mark = "m1675-asked";
+        let dir = TempDir::new(mark).unwrap();
+        let other = TempDir::new("m1675-other").unwrap();
+        let local: Vec<std::path::PathBuf> = ["first", "second"]
+            .iter()
+            .map(|name| other.join(format!("{name}.m2v")))
+            .collect();
+        for path in &local {
+            crate::evening_tests::video(path, 5);
+        }
+        let seeds: u64 = std::env::var("DISCCRAFT_PUT_OFF_SEEDS")
+            .ok()
+            .and_then(|seeds| seeds.parse().ok())
+            .unwrap_or(12);
+        let mut wrong = Vec::new();
+        for seed in 0..seeds {
+            let asked = asked_of(seed, 9);
+            let slows = asked
+                .iter()
+                .filter(|edit| matches!(edit, Asked::Slow))
+                .count();
+            for stopped in [false, true] {
+                let slow: Vec<std::path::PathBuf> = (0..slows)
+                    .map(|n| dir.join(format!("{mark}-{seed}-{stopped}-{n}.m2v")))
+                    .collect();
+                for path in &slow {
+                    crate::evening_tests::video(path, 5);
+                }
+                let mut waiting = window_asked(&local, false);
+                disccraft_transcode::troubled_reads_for_tests(
+                    mark,
+                    Duration::from_secs(60 * 60),
+                    Some(u64::MAX),
+                );
+                ask_all(&mut waiting, &asked, (&slow, &local), false);
+                if stopped {
+                    // (M6.1684: for the drive that does not answer, once the other drive's files are read.)
+                    until_read(&mut waiting, &local);
+                    waiting.app.stop_reading();
+                }
+                drive_answers(mark, &slow);
+                until_made(&mut waiting);
+                let mut at_once = window_asked(&local, true);
+                ask_all(&mut at_once, &asked, (&slow, &local), stopped);
+                let _ = at_once.settle();
+                let (made, as_at_once) = (made_by(&waiting), made_by(&at_once));
+                if made != as_at_once {
+                    let steps = |made: &Made| {
+                        format!("{:?} {:?} {} {}", made.1, made.2, made.3, made.0.len())
+                    };
+                    wrong.push(format!(
+                        "seed {seed}, stopped {stopped}, {asked:?}: {}, at once {}{}",
+                        steps(&made),
+                        steps(&as_at_once),
+                        if made.0 == as_at_once.0 {
+                            ""
+                        } else {
+                            " (projects differ)"
+                        }
+                    ));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// M6.1695: a menu named `name` of `count` buttons labelled `B0`, `B1`… one beside the other (each told by its place
+    /// across the menu: [`button_at`]); its id.
+    fn buttons_menu(window: &mut crate::ui_test::Window, name: &str, count: u16) -> u64 {
+        let menu = window.run("menu.create", json!({ "name": name }))["menu"]
+            .as_u64()
+            .unwrap();
+        let buttons: Vec<Value> = (0..count)
+            .map(|n| {
+                let rect = json!({ "x": button_x(n), "y": 200, "w": 100, "h": 40 });
+                json!({ "label": format!("B{n}"), "rect": rect })
+            })
+            .collect();
+        let _ = window.run(
+            "menu.pasteButtons",
+            json!({ "menu": menu, "buttons": buttons }),
+        );
+        menu
+    }
+
+    /// Where across its menu the button made `n`th by [`buttons_menu`] is (no edit of the tests moves it).
+    fn button_x(n: u16) -> u16 {
+        20 + 130 * n
+    }
+
+    /// The number of the button of `menu` made `n`th by [`buttons_menu`], as `window` shows the menu now.
+    fn button_at(window: &crate::ui_test::Window, menu: u64, n: u16) -> Option<usize> {
+        let project = &window.app.session.project;
+        let menu = project.menu(disccraft_project::MenuId(menu))?;
+        menu.buttons
+            .iter()
+            .position(|button| button.rect.x == button_x(n))
+    }
+
+    /// The labels of the buttons of `menu`, in their order.
+    fn labels_of(window: &crate::ui_test::Window, menu: u64) -> Vec<String> {
+        let project = &window.app.session.project;
+        project
+            .menu(disccraft_project::MenuId(menu))
+            .map(|menu| {
+                menu.buttons
+                    .iter()
+                    .map(|button| button.label.clone())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// M6.1695: while an import waits for a drive that does not answer, a button is deleted (put off) and then the label of
+    /// another one after it is changed, as the window shows the menu (without the deletion made): the label is not changed,
+    /// nor put in line (the status bar says what waits), and once the import is made the button is deleted and the others
+    /// are as they were. It went to the button after the one named, which had its number by then. A button of another menu
+    /// and what names nothing by its number are made in their turn, and an edit the control channel sends after them is made
+    /// on the buttons as they are then.
+    #[test]
+    fn a_button_named_after_one_deleted_while_an_import_waits_is_not_changed() {
+        let mark = "m1695-named";
+        let (mut window, paths, _dir) = window_of_a_drive_that_does_not_answer(mark, 1);
+        let menu = buttons_menu(&mut window, "Main", 4);
+        let other = buttons_menu(&mut window, "Other", 2);
+        dropped(&mut window, &paths[0]);
+        assert_eq!(window.app.put_off.len(), 1);
+        let deleted = asked(
+            &mut window,
+            "menu.removeButtons",
+            json!({ "menu": menu, "buttons": [1] }),
+        );
+        assert_eq!(deleted, Err(STILL_READING.to_owned()));
+        let named = json!({ "menu": menu, "button": 2, "label": "Changed" });
+        let refused = asked(&mut window, "button.setLabel", named);
+        let words = tlf!(
+            "Waiting for {name}: do it again once the edits before it are made.",
+            name = paths[0].file_name().unwrap().to_string_lossy()
+        );
+        assert_eq!(
+            (refused, window.app.status.clone(), window.app.put_off.len()),
+            (Err(words.clone()), words, 2)
+        );
+        // Of another menu, a link to it, and what names nothing by its number.
+        let linked = json!({ "menu": other, "button": 0, "target": { "menu": menu } });
+        for (id, params) in [
+            (
+                "button.setLabel",
+                json!({ "menu": other, "button": 1, "label": "Other's" }),
+            ),
+            ("button.setLink", linked),
+            ("disc.setName", json!({ "name": "Named" })),
+        ] {
+            assert_eq!(
+                asked(&mut window, id, params),
+                Err(STILL_READING.to_owned()),
+                "{id}"
+            );
+        }
+        assert_eq!(window.app.put_off.len(), 5);
+        // The control channel's waits for them all, and names the buttons as they are then.
+        let let_go = std::thread::spawn({
+            let paths = paths.clone();
+            move || drive_answers(mark, &paths)
+        });
+        let tool = window.app.run_command_for(
+            "button.setLabel",
+            json!({ "menu": menu, "button": 2, "label": "Tool" }),
+        );
+        let_go.join().unwrap();
+        assert!(tool.is_ok(), "{tool:?}");
+        until_made(&mut window);
+        let project = &window.app.session.project;
+        assert_eq!(
+            (
+                labels_of(&window, menu),
+                labels_of(&window, other),
+                project.settings.name.clone(),
+                project.assets.len(),
+            ),
+            (
+                vec!["B0".to_owned(), "B2".to_owned(), "Tool".to_owned()],
+                vec!["B0".to_owned(), "Other's".to_owned()],
+                "Named".to_owned(),
+                1,
+            )
+        );
+    }
+
+    /// M6.1695: an edit asked for in [`buttons_named_while_an_import_waits_are_those_shown`], of the button of one of two
+    /// menus made `n`th ([`button_at`]).
+    #[derive(Clone, Copy, Debug)]
+    enum OfButton {
+        /// Delete it.
+        Delete(usize, u16),
+        /// Its label changed.
+        Label(usize, u16),
+        /// Brought to the front (the last of the menu's buttons).
+        Front(usize, u16),
+        /// Edit ▸ Undo.
+        Undo,
+        /// The disc's name (no number).
+        Name,
+    }
+
+    /// The `count` edits of `seed`.
+    fn of_buttons(seed: u64, count: usize) -> Vec<OfButton> {
+        let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        (0..count)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                let menu = usize::try_from((state >> 8) % 2).unwrap();
+                let n = u16::try_from((state >> 16) % 4).unwrap();
+                match state % 9 {
+                    0 | 1 => OfButton::Delete(menu, n),
+                    2..=4 => OfButton::Label(menu, n),
+                    5 => OfButton::Front(menu, n),
+                    6 => OfButton::Undo,
+                    _ => OfButton::Name,
+                }
+            })
+            .collect()
+    }
+
+    /// The command and parameters of `edit`, the `step`th, on the buttons of `menus` as `window` shows them (`None` for a
+    /// button not there).
+    fn button_edit(
+        window: &crate::ui_test::Window,
+        menus: [u64; 2],
+        edit: OfButton,
+        step: usize,
+    ) -> Option<(&'static str, Value)> {
+        let of = |menu: usize, n: u16| {
+            let menu = menus[menu];
+            button_at(window, menu, n).map(|button| (menu, button))
+        };
+        Some(match edit {
+            OfButton::Delete(menu, n) => {
+                let (menu, button) = of(menu, n)?;
+                (
+                    "menu.removeButtons",
+                    json!({ "menu": menu, "buttons": [button] }),
+                )
+            }
+            OfButton::Label(menu, n) => {
+                let (menu, button) = of(menu, n)?;
+                let label = format!("L{step}");
+                (
+                    "button.setLabel",
+                    json!({ "menu": menu, "button": button, "label": label }),
+                )
+            }
+            OfButton::Front(menu, n) => {
+                let (menu, button) = of(menu, n)?;
+                let front = json!({ "menu": menu, "buttons": [button], "arrange": "front" });
+                ("menu.arrangeButtons", front)
+            }
+            OfButton::Undo => ("edit.undo", json!({})),
+            OfButton::Name => ("disc.setName", json!({ "name": format!("N{step}") })),
+        })
+    }
+
+    /// M6.1695: edits of the buttons of two menus asked for in a random order while an import waits for a drive that does
+    /// not answer (each naming a button as the window shows it: deleted, labelled, brought to the front; Undo; the disc's
+    /// name) make, once the drive answers, what those of them not refused make at once, each on the button the window
+    /// showed: one naming a button of a menu while an edit put off may number its buttons again (a deletion, a button brought
+    /// to the front, an Undo) is not made. They went to the button that had the number by then.
+    /// (`DISCCRAFT_PUT_OFF_SEEDS`: how many lists, 12 by default.)
+    #[test]
+    fn buttons_named_while_an_import_waits_are_those_shown() {
+        let mark = "m1695-buttons";
+        let seeds: u64 = std::env::var("DISCCRAFT_PUT_OFF_SEEDS")
+            .ok()
+            .and_then(|seeds| seeds.parse().ok())
+            .unwrap_or(12);
+        let mut wrong = Vec::new();
+        for seed in 0..seeds {
+            let edits = of_buttons(seed, 8);
+            let (mut waiting, paths, _dir) =
+                window_of_a_drive_that_does_not_answer(&format!("{mark}-{seed}"), 1);
+            let menus = [
+                buttons_menu(&mut waiting, "First", 4),
+                buttons_menu(&mut waiting, "Second", 4),
+            ];
+            dropped(&mut waiting, &paths[0]);
+            let mut made = Vec::new();
+            for (step, edit) in edits.iter().enumerate() {
+                let Some((id, params)) = button_edit(&waiting, menus, *edit, step) else {
+                    continue;
+                };
+                match asked(&mut waiting, id, params) {
+                    Err(error) if error == STILL_READING => made.push((step, *edit)),
+                    _ => {}
+                }
+                let _ = waiting.pass(Vec::new());
+            }
+            drive_answers(&format!("{mark}-{seed}"), &paths);
+            until_made(&mut waiting);
+            let mut at_once = crate::ui_test::Window::new();
+            at_once.app.language = crate::i18n::Language::En;
+            at_once.app.new_project();
+            let _ = at_once.settle();
+            let shown = [
+                buttons_menu(&mut at_once, "First", 4),
+                buttons_menu(&mut at_once, "Second", 4),
+            ];
+            dropped(&mut at_once, &paths[0]);
+            let _ = at_once.settle();
+            for (step, edit) in &made {
+                if let Some((id, params)) = button_edit(&at_once, shown, *edit, *step) {
+                    let _ = asked(&mut at_once, id, params);
+                }
+            }
+            let _ = at_once.settle();
+            let of = |window: &crate::ui_test::Window| {
+                let session = &window.app.session;
+                (
+                    disccraft_project::to_json(&session.project).unwrap(),
+                    session.undo_labels().to_vec(),
+                    session.redo_labels().to_vec(),
+                    [labels_of(window, menus[0]), labels_of(window, menus[1])],
+                )
+            };
+            let (put_off, as_at_once) = (of(&waiting), of(&at_once));
+            if put_off != as_at_once {
+                wrong.push(format!(
+                    "seed {seed}, {edits:?}, made {made:?}: {:?} {:?}, at once {:?} {:?}{}",
+                    put_off.3,
+                    put_off.1,
+                    as_at_once.3,
+                    as_at_once.1,
+                    if put_off.0 == as_at_once.0 {
+                        ""
+                    } else {
+                        " (projects differ)"
+                    }
+                ));
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 }

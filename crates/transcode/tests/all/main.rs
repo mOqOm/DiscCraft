@@ -7,6 +7,7 @@
 //! in `tests/`, beside this folder, where nothing else runs beside it:
 //! - `decoded_room`: sets how many conversions run at a time and asks running ones to stop (both the process's)
 //! - `hd_hardware`: puts a fake hardware encoder in place of the card's for every H.264 conversion of the process
+//! - `hd_room`: tells every HD conversion of the process how much room its drive has
 //! - `hd_stop`: asks every running conversion of the process to stop
 //! - `media_cache`: turns on the process's media cache in a folder of its own
 //! - `mkv_index`: turns on the process's media cache and index store
@@ -51,6 +52,7 @@ mod lost_pictures;
 mod lpcm_gaps;
 mod moved_sound;
 mod moved_streams;
+mod noisy_h264;
 mod open_gops;
 mod own_gops;
 mod own_video;

@@ -21,7 +21,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use craft_media::isobmff::parse_asc;
-use filmcraft_media::reader::{FileReader, SharedReader};
+use filmcraft_media::reader::SharedReader;
 
 use crate::Answers;
 use crate::avi::read;
@@ -365,7 +365,7 @@ fn contents(reader: &SharedReader) -> Option<Flv> {
 /// Whether the FLV file at `path` has sound, and whether it has video, whatever they are: by its first tags, as what its
 /// header says of it is often wrong. `None` for any other file.
 pub(crate) fn has(path: &Path) -> Option<(bool, bool)> {
-    let reader: SharedReader = Arc::new(FileReader::open(path).ok()?);
+    let reader: SharedReader = Arc::new(crate::read_trouble::file_reader(path).ok()?);
     let (mut sound, mut video) = (false, false);
     each_tag(&reader, &mut |kind, tag| {
         sound |= kind == 8;
@@ -781,7 +781,7 @@ fn unread(path: &Path) -> Option<(Option<&'static str>, Option<&'static str>)> {
     type Unread = Option<(Option<&'static str>, Option<&'static str>)>;
     static KNOWN: Answers<(), Unread> = Answers::new();
     let look = || {
-        let reader: SharedReader = Arc::new(FileReader::open(path).ok()?);
+        let reader: SharedReader = Arc::new(crate::read_trouble::file_reader(path).ok()?);
         if read(&reader, 0, SIGNATURE.len()).is_none_or(|head| head != SIGNATURE) {
             return Some(None);
         }
@@ -918,7 +918,8 @@ mod tests {
                 "{rate}: {length}"
             );
             // Its pictures are counted in frames, not in the milliseconds of the FLV (the `mdhd` of the first track).
-            let reader: SharedReader = Arc::new(FileReader::open(&flv).unwrap());
+            let reader: SharedReader =
+                Arc::new(filmcraft_media::reader::FileReader::open(&flv).unwrap());
             let head = read(&as_mp4(&reader).unwrap(), 0, 1000).unwrap();
             let at = head.windows(4).position(|name| name == b"mdhd").unwrap();
             let clock = u32::from_be_bytes(*head[at + 24..].first_chunk().unwrap());

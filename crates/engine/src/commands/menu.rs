@@ -1616,8 +1616,8 @@ fn run_set_popup_background(session: &mut Session, params: &Value) -> CommandRes
     Ok(empty_object())
 }
 
-/// Encore's ループ回数 of a motion menu: once (なし), a number of plays, forever (無限), or null for the earlier rule
-/// (once with an end action, forever without).
+/// Encore's ループ回数 of a motion menu: once (なし), a number of plays after the first (2: three plays in all), forever
+/// (無限), or null for the earlier rule (once with an end action, forever without).
 fn run_set_loops(session: &mut Session, params: &Value) -> CommandResult {
     use disccraft_project::{MAX_MENU_LOOPS, MenuLoops};
     let menu_id = MenuId(req_u64(params, "menu")?);
@@ -1636,11 +1636,8 @@ fn run_set_loops(session: &mut Session, params: &Value) -> CommandResult {
                         "\"loops\" must be \"once\", \"forever\", 1 to {MAX_MENU_LOOPS} or null"
                     )
                 })?;
-            Some(if times == 1 {
-                MenuLoops::Once
-            } else {
-                MenuLoops::Times(times)
-            })
+            // M6.1668: the plays after the first (Encore's ループ回数): 1 plays twice.
+            Some(MenuLoops::Times(times))
         }
     };
     set_on_pages(session, menu_id, &loops, |menu| &mut menu.loops)

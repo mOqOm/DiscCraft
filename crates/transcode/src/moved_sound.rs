@@ -15,7 +15,6 @@
 //! others stay what they were, so that the streams keep their numbers (as `crate::mono_tracks`'s). Only for the files a
 //! project says so of ([`JoinedSounds`]): a project made before has a track of each, and it stays as it was.
 
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -227,7 +226,7 @@ fn look(path: &Path, file: &File, listed: &[usize]) -> Option<Vec<Chain>> {
     if later.is_empty() {
         return Some(Vec::new());
     }
-    let source = fs::File::open(path).ok()?;
+    let source = crate::read_trouble::open_file(path).ok()?;
     let looked = Looked {
         source: &source,
         file,
@@ -279,7 +278,7 @@ fn look(path: &Path, file: &File, listed: &[usize]) -> Option<Vec<Chain>> {
 
 /// What is looked at in a file for its moves.
 struct Looked<'a> {
-    source: &'a fs::File,
+    source: &'a crate::read_trouble::ReadFile,
     file: &'a File,
     /// Where the file's transport packets start, and how long each is.
     layout: (usize, usize),

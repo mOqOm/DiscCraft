@@ -236,7 +236,7 @@ pub(crate) fn read_as_frames(
     path: &Path,
 ) -> Option<Frames> {
     let stream = file.find(Kind::Video, |codec| *codec == Codec::H264)?;
-    let source = std::fs::File::open(path).ok()?;
+    let source = crate::read_trouble::open_file(path).ok()?;
     let frames = coded_frames(&source, file, stream);
     if frames.iter().all(|frame| frame.units == 1) {
         return None;

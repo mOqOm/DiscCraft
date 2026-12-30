@@ -154,6 +154,13 @@ fn words_of(error: &str) -> Option<String> {
                 "The image built before at the Location is read-only, so the build cannot replace it. Clear its read-only setting, or choose another file name."
             ),
         ),
+        // M6.1633: a DVD image larger than two layers, which is not made (M6.1569).
+        (
+            "more than a dual-layer DVD holds",
+            tl!(
+                "The disc came out larger than a dual-layer DVD holds, so no image of it can be made. Lower the video's bit rate, or take something off the disc."
+            ),
+        ),
         (
             "internal error during build",
             tl!(
@@ -194,6 +201,8 @@ impl DiscCraftApp {
             None => error.clone(),
         };
         self.build_reason = reason;
+        // M6.1633: an image larger than a dual-layer DVD, which is not made, may fit at lower rates.
+        self.build_fit = disccraft_build::fit_after(&error);
         self.build_failure = Some(error);
     }
 
@@ -202,14 +211,21 @@ impl DiscCraftApp {
     pub(crate) fn show_build_failure(&mut self, ui: &mut egui::Ui) {
         let Some(error) = self.build_failure.clone() else {
             self.build_reason = None;
+            self.build_fit = None;
             return;
         };
         let reason = self.build_reason.clone();
+        let fit = self.build_fit.clone();
+        let mut again = false;
         let answer = crate::widgets::dialog("build_failure", tl!("Build Failed"))
             .button(tl!("OK"), craft_ui::sections::DialogRole::Accept)
             .footer(|ui| {
                 if ui.push_button(tl!("Copy")).clicked() {
                     ui.ctx().copy_text(error.clone());
+                }
+                // M6.1633.
+                if fit.is_some() {
+                    again = ui.push_button(tl!("Build Again to Fit")).clicked();
                 }
             })
             .show(ui, |ui| {
@@ -252,10 +268,23 @@ impl DiscCraftApp {
                             );
                         }
                     });
+                // M6.1633: as at the end of a build whose disc came out larger than the one chosen.
+                if let Some(fit) = &fit {
+                    ui.add_space(crate::theme::GAP);
+                    ui.add(egui::Label::new(crate::build_done::fit_words(fit, false)).wrap());
+                }
             });
+        if again && let Some(fit) = &fit {
+            self.build_failure = None;
+            self.build_reason = None;
+            self.build_fit = None;
+            self.build_again_to_fit(fit);
+            return;
+        }
         if answer.accepted().is_some() {
             self.build_failure = None;
             self.build_reason = None;
+            self.build_fit = None;
         }
     }
 }
@@ -412,6 +441,62 @@ mod tests {
         let _ = window.settle();
         let row = format!("Extras: {}", tl!("The file is offline."));
         assert!(window.shows(&row), "{:?}", window.shown);
+    }
+
+    /// M6.1633: a build that stopped as its DVD image is larger than two layers says so in the window's language and,
+    /// where lower rates make the disc fit, what the rate goes from and to, beside Build Again to Fit, which builds the disc
+    /// again at them (the dialog had neither: a folder's build, which is made, had them at its end). Another error has no
+    /// Build Again to Fit.
+    #[test]
+    fn an_image_larger_than_two_layers_can_be_built_again_to_fit() {
+        let dir = disccraft_test_support::TempDir::new("failed-to-fit").unwrap();
+        let mut window = Window::new();
+        window.app.language = Language::En;
+        // (A build of a disc made before, which is quick, is what Build Again to Fit starts here.)
+        let video_ts = dir.join("made").join("VIDEO_TS");
+        std::fs::create_dir_all(&video_ts).unwrap();
+        for (name, bytes) in disccraft_test_support::dvd_files() {
+            std::fs::write(video_ts.join(name), bytes).unwrap();
+        }
+        window.app.build_source.kind = crate::build_source::SourceKind::Folder;
+        window.app.build_source.folder = video_ts.display().to_string();
+        window.app.build_path = dir.join("disc.iso").display().to_string();
+        window.app.build_output = disccraft_build::OutputKind::Iso;
+        let _ = window.settle();
+        let error = "the disc came out at 8547993600 bytes, more than a dual-layer DVD holds (8547991552 bytes), so no \
+                     image of it can be made: lower the video's bit rate or take something off the disc (what was \
+                     converted stays for the next build)";
+        let fit = disccraft_build::DiscFit::for_tests(2048, 44_000_000, 7_330_000, 7_240_000);
+        disccraft_build::keep_fit_for_tests(error, fit);
+        window.app.handle_build_result(Err(error.to_owned()));
+        let _ = window.settle();
+        let words = "The disc came out larger than a dual-layer DVD holds, so no image of it can be made. Lower the video's bit rate, or take something off the disc.";
+        let plan = "DiscCraft can lower the bit rate it chose for the video from 7.3 Mbps to 7.2 Mbps and build the disc again so that it fits.";
+        for text in [words, plan, error, "Build Again to Fit"] {
+            assert!(window.shows(text), "{text}: {:?}", window.shown);
+        }
+        assert!(!window.shows("The disc made now"), "{:?}", window.shown);
+        assert!(!dir.join("disc.iso").exists());
+        let _ = window.click("Build Again to Fit");
+        assert!(
+            window.app.build_failure.is_none(),
+            "{:?}",
+            window.app.build_failure
+        );
+        // (The build it started, which may be done already.)
+        let started = std::time::Instant::now();
+        while window.app.job_running() {
+            assert!(started.elapsed() < disccraft_test_support::LONGEST_WAIT);
+            let _ = window.pass(Vec::new());
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(dir.join("disc.iso").is_file(), "{}", window.app.status);
+
+        let other = "mux error: invalid input: mux rate exceeded at 7302.428 s";
+        window.app.handle_build_result(Err(other.to_owned()));
+        let _ = window.settle();
+        assert!(window.shows(other), "{:?}", window.shown);
+        assert!(!window.shows("Build Again to Fit") && !window.shows(plan));
     }
 
     /// M6.1439: a Blu-ray clip the build finds is not in time once it is made (`disccraft_dvd::ClipOverRoom`, the build's

@@ -607,8 +607,11 @@ mod tests {
     }
 
     /// M6.1161: sound that starts after the last picture stops the build at its start when nothing may be left off, and
-    /// Project Check names its track. It stopped once everything was converted. M6.1344: the title goes on over black to the
-    /// last whole frame of the sound, so what is left off is what plays inside the frame after that.
+    /// Project Check names its track. It stopped once everything was converted. M6.1344: the title goes on over black
+    /// to the last whole frame of the sound, so what is left off is what plays inside the frame after that. M6.1661:
+    /// and to the frame after that too when three quarters of it have sound (as Encore CS6 counts a sound's frames), so
+    /// the sound left off is less than three quarters of a frame (2 s from the second frame, and 3 s, were left off
+    /// before).
     #[test]
     fn sound_past_the_end_of_the_video_is_told_beforehand() -> Result<(), Box<dyn Error>> {
         let dir = disccraft_test_support::TempDir::new("sound-past-end")?;
@@ -617,11 +620,15 @@ mod tests {
         video(&film, 60, 0..0)?;
         let short = wav(&dir.join("short.wav"), (2, 48_000), 2)?;
         let long = wav(&dir.join("long.wav"), (2, 48_000), 3)?;
+        // (299.7 frames.)
+        let longer = wav(&dir.join("longer.wav"), (2, 48_000), 10)?;
         // The file, where its clip starts and ends (frames), and whether it goes on after the video.
         for (sound, start, end, past) in [
             (&short, 0, None, false),
-            (&short, 1, None, true),
-            (&long, 0, None, true),
+            // (Black for the 61st frame, and the sound ends in it: 60.94 frames.)
+            (&short, 1, None, false),
+            (&long, 0, None, false),
+            (&longer, 0, None, true),
             (&long, 0, Some(60), false),
             // (Black for the 61st frame, and the sound ends with it.)
             (&long, 0, Some(61), false),

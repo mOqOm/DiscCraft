@@ -124,6 +124,11 @@ fn problem(
 ) -> Option<(&'static str, String)> {
     let asset = project.assets.get(&id)?;
     let media = asset.media_file();
+    // (M6.1650: the black the build gave a timeline of sound alone is its own, and not written for a title the Blu-ray
+    // build encodes.)
+    if prepare::built_black_seconds(&media).is_some() {
+        return None;
+    }
     // Subtitles edited here are the project's own: their file is not read.
     let edited = asset.cues.is_some() && subtitle_file(&media) == SubtitleFile::Text;
     let file_needed = !edited || parts.iter().any(|part| *part != Part::Subtitles);

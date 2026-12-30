@@ -184,8 +184,17 @@ fn the_preview_closes_with_its_project() {
 /// Passes until `done`, at most [`disccraft_test_support::LONGEST_WAIT`] (M6.1369: it was 500 passes, about 10 s,
 /// which a busy machine can take).
 fn until(window: &mut Window, done: impl Fn(&Window) -> bool) -> bool {
+    until_in(window, disccraft_test_support::LONGEST_WAIT, done)
+}
+
+/// M6.1667: [`until`], at most `most`.
+fn until_in(
+    window: &mut Window,
+    most: std::time::Duration,
+    done: impl Fn(&Window) -> bool,
+) -> bool {
     let started = std::time::Instant::now();
-    while started.elapsed() < disccraft_test_support::LONGEST_WAIT {
+    while started.elapsed() < most {
         let _ = window.pass(Vec::new());
         if done(window) {
             return true;
@@ -304,6 +313,274 @@ fn a_file_another_program_holds_is_read_when_it_lets_go() {
     window.app.show_panel(Panel::TimelineViewer);
     let read = until(&mut window, |window| length(window, timeline) == 5);
     assert!(read, "{}", window.app.status);
+}
+
+/// M6.1660: a project of a timeline made of the video at `path` (whose path has `mark` in it) while it could not be read
+/// (each reading of it failed), its timeline in the viewer; the file can be read once it is made.
+fn made_unread(window: &mut Window, path: &Path, mark: &str) -> TimelineId {
+    disccraft_transcode::troubled_reads_for_tests(mark, std::time::Duration::ZERO, Some(0));
+    window.app.language = Language::En;
+    window.app.new_project();
+    let _ = window.drop_files(&[path.to_path_buf()]);
+    let _ = window.settle_media();
+    let asset = *window.app.session.project.assets.keys().last().unwrap();
+    window.app.create_timeline(asset);
+    let _ = window.settle_media();
+    let timeline = *window.app.session.project.timelines.keys().last().unwrap();
+    window.app.select(Selection::Timeline(timeline));
+    window.app.show_panel(Panel::TimelineViewer);
+    let _ = window.settle_media();
+    disccraft_transcode::troubled_reads_for_tests(mark, std::time::Duration::ZERO, None);
+    timeline
+}
+
+/// M6.1660: a file that could not be read while it was opened (a network drive that went for a while, a disk that gave an
+/// error) is read once it can be, in a while, without the user doing anything: it stayed one that cannot be read until
+/// DiscCraft was started anew.
+#[test]
+fn a_file_that_could_not_be_read_is_read_once_it_can_be() {
+    let mark = "read-once-it-can-be";
+    let dir = disccraft_test_support::TempDir::new(mark).unwrap();
+    let path = dir.join(format!("{mark}.m2v"));
+    video(&path, 5);
+    let wait = std::time::Duration::from_millis(200);
+    disccraft_transcode::again_waits_for_tests(mark, Some(wait));
+    let mut window = Window::new();
+    let timeline = made_unread(&mut window, &path, mark);
+    let unread = (length(&window, timeline), window.app.status.clone());
+    let read = until(&mut window, |window| length(window, timeline) == 5);
+    disccraft_transcode::again_waits_for_tests(mark, None);
+    assert!(
+        unread.0 == 0 && unread.1.contains("cannot be read"),
+        "{unread:?}"
+    );
+    assert!(read, "{}", window.app.status);
+}
+
+/// M6.1667: a file that could not be read while it was opened is read once it can be also in a window of another DiscCraft
+/// of the same program (as tests are run): the first window to ask took the files opened again, and another's timeline
+/// stayed without its length (`a_file_that_could_not_be_read_is_read_once_it_can_be` did not end, run beside others).
+#[test]
+fn a_file_opened_again_is_told_to_each_window() {
+    use std::time::Duration;
+    let mark = "told-to-each-window";
+    let dir = disccraft_test_support::TempDir::new(mark).unwrap();
+    let path = dir.join(format!("{mark}.m2v"));
+    video(&path, 5);
+    let wait = Duration::from_millis(300);
+    disccraft_transcode::again_waits_for_tests(mark, Some(wait));
+    let mut window = Window::new();
+    let timeline = made_unread(&mut window, &path, mark);
+    let unread = length(&window, timeline);
+    // Another window, of the same project, opens it again once its time is up, and asks first what was opened again.
+    // (M6.1666: one of another project does not open it again.)
+    let mut other = Window::new();
+    other.app.session.project = window.app.session.project.clone();
+    disccraft_transcode::slow_opens_for_tests(mark, wait);
+    std::thread::sleep(wait + wait / 2);
+    let most = Duration::from_secs(20);
+    let started = until_in(&mut other, most, |_| disccraft_transcode::warming(&path));
+    let opened = until_in(&mut other, most, |_| !disccraft_transcode::warming(&path));
+    let _ = other.pass(Vec::new());
+    disccraft_transcode::slow_opens_for_tests(mark, Duration::ZERO);
+    let read = until_in(&mut window, most, |window| length(window, timeline) == 5);
+    disccraft_transcode::again_waits_for_tests(mark, None);
+    assert_eq!(unread, 0, "while it could not be read");
+    assert!(started, "opened again by the other window");
+    assert!(opened && read, "{}", window.app.status);
+}
+
+/// M6.1667: two files that could not be read while they were opened, opened again at other times, are both read once they
+/// can be.
+#[test]
+fn two_files_that_could_not_be_read_are_read_once_they_can_be() {
+    use std::time::Duration;
+    let marks = ["read-once-first", "read-once-second"];
+    let dir = disccraft_test_support::TempDir::new("read-once-two").unwrap();
+    let paths = marks.map(|mark| dir.join(format!("{mark}.m2v")));
+    for (mark, (path, wait)) in marks.iter().zip(paths.iter().zip([200, 600])) {
+        video(path, 5);
+        disccraft_transcode::again_waits_for_tests(mark, Some(Duration::from_millis(wait)));
+        disccraft_transcode::troubled_reads_for_tests(mark, Duration::ZERO, Some(0));
+    }
+    let mut window = Window::new();
+    window.app.language = Language::En;
+    let _ = window.drop_files(&paths);
+    let _ = window.settle_media();
+    let assets: Vec<AssetId> = window.app.session.project.assets.keys().copied().collect();
+    let mut timelines = Vec::new();
+    for asset in &assets {
+        window.app.create_timeline(*asset);
+        let _ = window.settle_media();
+        timelines.push(*window.app.session.project.timelines.keys().last().unwrap());
+    }
+    window.app.show_panel(Panel::TimelineViewer);
+    let mut unread = Vec::new();
+    for timeline in &timelines {
+        window.app.select(Selection::Timeline(*timeline));
+        let _ = window.settle_media();
+        unread.push(length(&window, *timeline));
+    }
+    for mark in marks {
+        disccraft_transcode::troubled_reads_for_tests(mark, Duration::ZERO, None);
+    }
+    let most = Duration::from_secs(20);
+    let mut lengths = Vec::new();
+    for timeline in &timelines {
+        window.app.select(Selection::Timeline(*timeline));
+        let _ = until_in(&mut window, most, |window| length(window, *timeline) == 5);
+        lengths.push(length(&window, *timeline));
+    }
+    for mark in marks {
+        disccraft_transcode::again_waits_for_tests(mark, None);
+    }
+    assert_eq!(
+        (assets.len(), unread),
+        (2, vec![0, 0]),
+        "while they could not be read"
+    );
+    assert_eq!(lengths, [5, 5], "{}", window.app.status);
+}
+
+/// M6.1667: a window with nothing else to do shows a file that could not be read as read a moment after it is opened again:
+/// it was drawn again only when the next time to open one again was up (twice the wait before it, up to an hour), or at the
+/// user's next move.
+#[test]
+fn an_idle_window_shows_a_file_read_once_it_is_opened_again() {
+    use std::time::{Duration, Instant};
+    let mark = "shown-once-opened-again";
+    let dir = disccraft_test_support::TempDir::new(mark).unwrap();
+    let path = dir.join(format!("{mark}.m2v"));
+    video(&path, 5);
+    let wait = Duration::from_secs(3);
+    disccraft_transcode::again_waits_for_tests(mark, Some(wait));
+    let mut window = Window::new();
+    let timeline = made_unread(&mut window, &path, mark);
+    let unread = length(&window, timeline);
+    // Its opening again takes a second.
+    disccraft_transcode::slow_opens_for_tests(mark, Duration::from_secs(1));
+    // Drawn only when it asks to be (as eframe draws it).
+    let began = Instant::now();
+    let most = Duration::from_secs(30);
+    let (mut opening, mut shown) = (None, None);
+    while shown.is_none() && began.elapsed() < most {
+        std::thread::sleep(window.drawn_again.min(most.saturating_sub(began.elapsed())));
+        let _ = window.pass(Vec::new());
+        if opening.is_none() && disccraft_transcode::warming(&path) {
+            opening = Some(Instant::now());
+        }
+        if length(&window, timeline) == 5 {
+            shown = opening.map(|opening| opening.elapsed());
+        }
+    }
+    disccraft_transcode::slow_opens_for_tests(mark, Duration::ZERO);
+    disccraft_transcode::again_waits_for_tests(mark, None);
+    assert_eq!(unread, 0, "while it could not be read");
+    // (Twice the wait before the fix.)
+    let soon = shown.is_some_and(|shown| shown < Duration::from_secs(4));
+    assert!(soon, "{opening:?} {shown:?}: {}", window.app.status);
+}
+
+/// M6.1660: a file that could not be read while it was opened, chosen again with Replace Asset once it can be, is read at
+/// once: it stayed one that cannot be read until DiscCraft was started anew.
+#[test]
+fn a_file_that_could_not_be_read_is_read_when_it_is_chosen_again() {
+    let mark = "chosen-again-once-read";
+    let dir = disccraft_test_support::TempDir::new(mark).unwrap();
+    let path = dir.join(format!("{mark}.m2v"));
+    video(&path, 5);
+    // (Not opened again in the meantime.)
+    let hour = std::time::Duration::from_secs(60 * 60);
+    disccraft_transcode::again_waits_for_tests(mark, Some(hour));
+    let mut window = Window::new();
+    let timeline = made_unread(&mut window, &path, mark);
+    let unread = length(&window, timeline);
+    let asset = *window.app.session.project.assets.keys().last().unwrap();
+    window.app.relink_asset_to(asset, &path);
+    let read = until(&mut window, |window| length(window, timeline) == 5);
+    disccraft_transcode::again_waits_for_tests(mark, None);
+    assert_eq!(unread, 0, "while it could not be read");
+    assert!(read, "{}", window.app.status);
+}
+
+/// M6.1660: a file that could not be read while it was opened, as its drive was going, is read once the drive is back and
+/// the file is found again: it stayed one that cannot be read until DiscCraft was started anew.
+#[test]
+fn a_file_that_could_not_be_read_is_read_when_its_drive_comes_back() {
+    let mark = "drive-comes-back";
+    let dir = disccraft_test_support::TempDir::new(mark).unwrap();
+    let (path, away) = (dir.join(format!("{mark}.m2v")), dir.join("away.m2v"));
+    video(&path, 5);
+    // (Not opened again in the meantime.)
+    let hour = std::time::Duration::from_secs(60 * 60);
+    disccraft_transcode::again_waits_for_tests(mark, Some(hour));
+    let mut window = Window::new();
+    let timeline = made_unread(&mut window, &path, mark);
+    let unread = length(&window, timeline);
+    let asset = *window.app.session.project.assets.keys().last().unwrap();
+    let offline = move |window: &Window| window.app.session.project.assets[&asset].offline;
+    std::fs::rename(&path, &away).unwrap();
+    // (Looked for when the window is back in front.)
+    window.focus(false);
+    let _ = window.settle();
+    window.focus(true);
+    let gone = until(&mut window, offline);
+    std::fs::rename(&away, &path).unwrap();
+    let back = until(&mut window, move |window| !offline(window));
+    let read = until(&mut window, |window| length(window, timeline) == 5);
+    disccraft_transcode::again_waits_for_tests(mark, None);
+    assert_eq!(unread, 0, "while it could not be read");
+    assert!(gone && back && read, "{}", window.app.status);
+}
+
+/// M6.1666: a file that could not be read while it was opened, of a project closed since, is not opened again in a while:
+/// it was for as long as DiscCraft ran (10, 30, 70 and 150 seconds after, then every hour), a network drive that went too.
+#[test]
+fn a_file_of_a_project_closed_since_is_not_opened_again() {
+    use std::time::{Duration, Instant};
+    let mark = "closed-since-unread";
+    let dir = disccraft_test_support::TempDir::new(mark).unwrap();
+    let path = dir.join(format!("{mark}.m2v"));
+    video(&path, 5);
+    disccraft_transcode::again_waits_for_tests(mark, Some(Duration::from_millis(100)));
+    let began = Instant::now();
+    disccraft_transcode::troubled_reads_for_tests(mark, Duration::ZERO, Some(0));
+    let mut window = Window::new();
+    window.app.language = Language::En;
+    window.app.new_project();
+    let _ = window.drop_files(std::slice::from_ref(&path));
+    let _ = window.settle_media();
+    let asset = *window.app.session.project.assets.keys().last().unwrap();
+    window.app.create_timeline(asset);
+    let _ = window.settle_media();
+    let unread = window.app.status.clone();
+    window.app.new_project();
+    let _ = window.settle();
+    let opening = |_: &Window| disccraft_transcode::warming(&path);
+    let settled = until(&mut window, |window| !opening(window));
+    // Each reading of it now waits, as one of a network drive that went does: it is seen being opened again. (Its time
+    // to be opened again, doubled each time from a tenth of a second, is up within twice as long as it has been refused.)
+    disccraft_transcode::troubled_reads_for_tests(mark, Duration::from_secs(60), Some(0));
+    let watched = began.elapsed().saturating_mul(2) + Duration::from_secs(1);
+    let watched = watched.min(disccraft_test_support::LONGEST_WAIT);
+    let from = Instant::now();
+    let mut opened = false;
+    while from.elapsed() < watched && !opened {
+        let _ = window.pass(Vec::new());
+        opened = opening(&window);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    disccraft_transcode::troubled_reads_for_tests(mark, Duration::ZERO, None);
+    let done = until(&mut window, |window| !opening(window));
+    disccraft_transcode::close_media(&path);
+    disccraft_transcode::again_waits_for_tests(mark, None);
+    assert!(unread.contains("cannot be read"), "{unread}");
+    assert!(settled && done);
+    assert!(
+        !opened,
+        "opened again {:?} after its project was closed",
+        from.elapsed()
+    );
 }
 
 /// M6.1080: photos saved again in another app are the new ones, in the Project panel and in the menu that shows one, once
@@ -537,6 +814,50 @@ fn the_computer_stays_awake_for_a_job() {
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
     panic!("still kept awake: {}", window.app.status);
+}
+
+/// M6.1623: the window's thread comes before DiscCraft's others while the project's menus whose still picture plays under a
+/// sound are coded on threads of their own (several at a time, which fill the processor), and not after. It did not.
+#[test]
+fn the_window_comes_first_while_its_still_menus_are_coded() {
+    let dir = disccraft_test_support::TempDir::new("disccraft-window-first").unwrap();
+    let sound = dir.path().join("sound.wav");
+    disccraft_test_support::made::tone(&sound).unwrap();
+    let mut window = Window::new();
+    let _ = window.settle();
+    assert_eq!(window.app.progress_watch.gives_way, (false, false));
+    let project = &mut window.app.session.project;
+    project.settings.kind = disccraft_project::DiscKind::BluRay;
+    project.settings.bd_video = disccraft_project::BdVideo::Hd1080p23;
+    let sound = project.add_asset(&sound).unwrap();
+    // (A colour of its own: a picture coded before in this run, or remembered from another, is not coded again.)
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap();
+    let colour = now.subsec_nanos().to_le_bytes();
+    let menu = project.add_menu(None).unwrap();
+    let found = project.menu_mut(menu).unwrap();
+    found.background = disccraft_project::MenuBackground::Color {
+        color: [colour[0], colour[1], colour[2]],
+    };
+    found.audio = Some(sound);
+    let coded = disccraft_build::still_looked_at(&window.app.session.project);
+    assert_eq!(coded.len(), 1);
+    let _ = window.hidden_pass();
+    assert_eq!(window.app.progress_watch.gives_way, (true, false));
+    let started = std::time::Instant::now();
+    while coded
+        .iter()
+        .any(|path| disccraft_build::file_still_looked_at(path))
+    {
+        assert!(
+            started.elapsed() < disccraft_test_support::LONGEST_WAIT,
+            "not coded"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let _ = window.hidden_pass();
+    assert_eq!(window.app.progress_watch.gives_way, (false, false));
 }
 
 /// M6.1145: a video put behind a menu makes the menu as long as it is (it was 10 seconds whatever the video; M6.1401: and at

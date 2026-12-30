@@ -113,8 +113,11 @@ By default, panels are arranged as follows.
   > - Below the bar is a scrubber with chapter flags.
   > - Home / End moves the playhead to the start / end.
   > - Moving the playhead while the Monitor plays plays on from there, as in Encore (while it is dragged the playback
-  >   waits, until the button is let go). Adding or deleting a clip, an audio clip or a slide stops the playback; other
-  >   edits, such as a trim, play on with what is there now.
+  >   waits, and plays on once the playhead stays put a moment with the button held, or once the button is let go).
+  >   Adding or deleting a clip, an audio clip or a slide stops the playback, and so does moving a video clip (the
+  >   playhead stays); moving a subtitle or audio clip takes the playhead to where the clip starts now, and the playback
+  >   goes on from there. Other edits, such as a trim, or adding or deleting a slideshow's audio, play on with what is
+  >   there now.
   > - **Play** on a timeline or slideshow with nothing on it goes one frame on, in black, and stops.
   > - Poster frames are set in the Timeline menu.
 - **Menu Viewer**: The canvas for menus. Tab names match the open menu's name. The tab's ▼ lists **Close** (closes this

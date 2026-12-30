@@ -213,13 +213,16 @@ impl DiscCraftApp {
 
     /// The chosen clips of timeline `id` dragged together by `seconds` (later when more than 0): they stay chosen. M6.1358:
     /// and the chapter points chosen with them, each to a GOP start (Encore CS6; the first stays at the start).
-    pub(crate) fn move_clips(&mut self, id: TimelineId, seconds: f64) {
+    pub(crate) fn move_clips(&mut self, id: TimelineId, seconds: f64) -> Option<f64> {
         let picks = self.chosen_clips(id);
         let clips = self.engine_picks(id, &picks);
-        let _ = self.run_command(
+        // M6.1677: how far they went (seconds), when they did.
+        let moved = self.run_command(
             "timeline.moveClips",
             json!({ "timeline": id.0, "clips": clips, "by": seconds_to_ticks(seconds) }),
-        );
+        )?;
+        let by = moved.get("by").and_then(serde_json::Value::as_i64)?;
+        Some(crate::timeline_view::ticks_to_seconds(by))
     }
 
     /// The edge (`out`: the out point) of the chosen clips of timeline `id` dragged by `seconds`: that edge of each.

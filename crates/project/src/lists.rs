@@ -618,9 +618,15 @@ fn is_first_group(group: &u8) -> bool {
     *group == 0
 }
 
+/// What a slide's subtitle alignment is read as when the file has none: the bottom, which the versions before M6.1630
+/// gave every new slide and so never wrote (a project saved by them keeps its subtitles where they were).
 fn bottom_aligned() -> u8 {
     100
 }
+
+/// M6.1630: a new slide's subtitle alignment, the middle (docs/encore-behavior.md 9.148: Encore's, whatever was used
+/// before, in a new project and after Encore is started again). It was the bottom (100).
+const NEW_SLIDE_ALIGN: u8 = 50;
 
 fn is_bottom_aligned(percent: &u8) -> bool {
     *percent == 100
@@ -765,7 +771,8 @@ pub struct Slide {
     /// Encore's Stroke of the subtitle: the outline around its letters.
     #[serde(default, skip_serializing_if = "is_default_stroke")]
     pub subtitle_stroke: SlideStroke,
-    /// Encore's Alignment of the subtitle: where it sits from the top (0) to the bottom (100), in percent.
+    /// Encore's Alignment of the subtitle: where it sits from the top (0) to the bottom (100), in percent. A new slide's
+    /// is 50 (M6.1630); a file without it is read as 100 ([`bottom_aligned`]).
     #[serde(default = "bottom_aligned", skip_serializing_if = "is_bottom_aligned")]
     pub subtitle_align: u8,
     /// Encore's Highlight of the subtitle: the colour group (from 0) it uses.
@@ -1402,7 +1409,7 @@ impl Project {
             subtitle_without_name: false,
             subtitle_description: false,
             subtitle_stroke: SlideStroke::default(),
-            subtitle_align: 100,
+            subtitle_align: NEW_SLIDE_ALIGN,
             subtitle_group: 0,
             effect: None,
             kept_effect: None,
@@ -3308,6 +3315,38 @@ mod slide_text_tests {
             project
                 .set_slideshow_subtitle_colors(show, Some(colors))
                 .is_err()
+        );
+        Ok(())
+    }
+
+    /// M6.1630 (docs/encore-behavior.md 9.148): as in Encore, a new slide's subtitle sits in the middle (50 %), when
+    /// Create Subtitle is turned on too, and whatever the slide before was given; it was at the bottom (100 %). A file
+    /// written by the earlier versions is read as it was (`io`'s
+    /// a_slide_saved_without_its_alignment_keeps_its_subtitle_at_the_bottom).
+    #[test]
+    fn a_new_slide_s_subtitle_is_in_the_middle() -> Result<(), Box<dyn std::error::Error>> {
+        let mut project = Project::default();
+        let dir = std::env::temp_dir();
+        let image = project.add_asset(&dir.join("disccraft-slide-align.png"))?;
+        let show = project.add_slideshow(None)?;
+        let tick = Tick(filmcraft_time::TICKS_PER_SECOND);
+        let first = project.add_slide(show, image, tick)?;
+        let align = |project: &Project, index: usize| {
+            project
+                .slideshow(show)
+                .and_then(|show| show.slides.get(index))
+                .map(|slide| slide.subtitle_align)
+        };
+        assert_eq!(align(&project, first), Some(50));
+        project.set_slide_subtitle(show, first, true)?;
+        assert_eq!(align(&project, first), Some(50));
+        project.set_slide_subtitle_look(show, first, None, Some(20))?;
+        let second = project.add_slide(show, image, tick)?;
+        assert_eq!(align(&project, second), Some(50));
+        project.set_slide_subtitle(show, second, true)?;
+        assert_eq!(
+            (align(&project, first), align(&project, second)),
+            (Some(20), Some(50))
         );
         Ok(())
     }

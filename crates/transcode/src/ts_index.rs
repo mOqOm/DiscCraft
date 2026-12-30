@@ -168,11 +168,16 @@ fn key_of(path: &Path) -> Option<Key> {
 /// file cannot be read or is not such a stream.
 #[must_use]
 pub fn open(path: &Path) -> Option<(fs::File, Arc<File>)> {
+    made(path).map(|(source, made)| (source.into_inner(), made.file))
+}
+
+/// M6.1640: [`open`], with a file whose failures to read are noted ([`crate::read_trouble`]).
+pub(crate) fn opened(path: &Path) -> Option<(crate::read_trouble::ReadFile, Arc<File>)> {
     made(path).map(|(source, made)| (source, made.file))
 }
 
 /// [`open`] with the times the file states, where others name them (a Blu-ray's playlists, M6.776).
-pub(crate) fn open_as_clocked(path: &Path) -> Option<(fs::File, Arc<File>)> {
+pub(crate) fn open_as_clocked(path: &Path) -> Option<(crate::read_trouble::ReadFile, Arc<File>)> {
     made(path).map(|(source, made)| (source, made.as_clocked))
 }
 
@@ -265,9 +270,9 @@ pub(crate) fn is_cut(path: &Path) -> bool {
 /// The kind of [`crate::media_cache::find_fact`] while an index is made for an edit put off ([`made`]).
 const MAKING: &str = "index";
 
-fn made(path: &Path) -> Option<(fs::File, Made)> {
+fn made(path: &Path) -> Option<(crate::read_trouble::ReadFile, Made)> {
     let key = key_of(path)?;
-    let source = fs::File::open(path).ok()?;
+    let source = crate::read_trouble::open_file(path).ok()?;
     let slot = kept().lock().ok()?.slot(&key);
     // M6.1428: an edit the window puts off (`crate::PutOff`) does not wait for the index of a program or transport stream to
     // be made, a reading of all of it (1.1 to 1.5 seconds for a 30-minute MPEG-2 transport stream, at the first chapter on

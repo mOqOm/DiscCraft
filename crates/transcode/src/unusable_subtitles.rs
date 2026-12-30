@@ -36,12 +36,19 @@ pub struct UnusableSubtitle {
 
 /// The subtitle tracks of the video file at `path` that cannot be taken out, in its order. Those of a DVD's program stream
 /// are not listed there.
+///
+/// M6.1660: kept while the file stays as it is ([`crate::Answers::of_read`]), as [`crate::embedded_subtitles`].
 #[must_use]
 pub fn unusable_subtitles(path: &Path) -> Vec<UnusableSubtitle> {
-    let found = in_matroska(path)
-        .or_else(|| in_mp4(path))
-        .or_else(|| in_transport_stream(path));
-    found.unwrap_or_default()
+    static KNOWN: crate::Answers<(), Vec<UnusableSubtitle>> = crate::Answers::new();
+    let ask = || {
+        let _file = crate::read_trouble::open_file(path).ok()?;
+        let found = in_matroska(path)
+            .or_else(|| in_mp4(path))
+            .or_else(|| in_transport_stream(path));
+        Some(found.unwrap_or_default())
+    };
+    KNOWN.of_read(path, (), ask).unwrap_or_default()
 }
 
 fn in_matroska(path: &Path) -> Option<Vec<UnusableSubtitle>> {
@@ -125,7 +132,7 @@ fn in_transport_stream(path: &Path) -> Option<Vec<UnusableSubtitle>> {
     if !streams.iter().any(is_any) {
         return Some(Vec::new());
     }
-    let (source, file) = crate::ts_index::open(path)?;
+    let (source, file) = crate::ts_index::opened(path)?;
     let mut left = Vec::new();
     for (kind, pid, info) in streams {
         let mut known = file.streams.iter();

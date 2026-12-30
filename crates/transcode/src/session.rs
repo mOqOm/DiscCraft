@@ -5,7 +5,8 @@
 //!
 //! The results are kept in a folder of the system's temporary folder. A document gets a new one when its file
 //! changes (place, size, time), and for a session also when the audio files beside it do; the older ones of the
-//! same document are removed then, and so is whatever has not been touched for a month.
+//! same document are removed then, and so is whatever has not been touched for a month. M6.1678: and at a start
+//! ([`tidy_documents`]), and a part file that was left a day ago (a render that ended with its program).
 
 use std::borrow::Cow;
 use std::hash::{Hash, Hasher};
@@ -18,6 +19,9 @@ use crate::{TranscodeError, io_error};
 const CACHE_FOLDER: &str = "disccraft-sessions";
 /// A kept file nobody has made or used for this long is removed.
 const KEEP: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+/// M6.1678: a part file not written for this long is one a render left that ended with its program (one that goes on
+/// writes it all along): it went after [`KEEP`], a month, as large as the mixdown or the render.
+const PART_KEEP: Duration = Duration::from_secs(24 * 60 * 60);
 /// The most files looked at beside a session (its audio files) when telling whether it changed.
 const MAX_SIBLINGS: usize = 4096;
 /// The folder SoundCraft keeps a session's audio files in, beside the session.
@@ -165,6 +169,7 @@ pub(crate) fn resolved(media: &Path) -> Result<Cow<'_, Path>, TranscodeError> {
         craft.extension()
     ));
     if kept.is_file() {
+        crate::temp_cache::used(&kept);
         return Ok(Cow::Owned(kept));
     }
     // One at a time in this process: the length, the waveform and the playback of a document all ask for it at
@@ -173,6 +178,7 @@ pub(crate) fn resolved(media: &Path) -> Result<Cow<'_, Path>, TranscodeError> {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     if kept.is_file() {
+        crate::temp_cache::used(&kept);
         return Ok(Cow::Owned(kept));
     }
     std::fs::create_dir_all(&folder).map_err(|error| io_error(&folder, error))?;
@@ -205,7 +211,7 @@ pub(crate) fn resolved(media: &Path) -> Result<Cow<'_, Path>, TranscodeError> {
             path.display()
         )));
     }
-    prune(&folder, &prefix, &kept, SystemTime::now());
+    prune(&folder, Some(&prefix), &kept_name(&kept), SystemTime::now());
     Ok(Cow::Owned(kept))
 }
 
@@ -262,23 +268,51 @@ fn name_prefix(absolute: &Path) -> String {
 }
 
 /// Whether a kept file goes when `kept` has just been made: an older result of the same document (its name starts
-/// with `prefix`), or anything not touched for [`KEEP`].
-fn outdated(name: &str, age: Option<Duration>, prefix: &str, kept: &str) -> bool {
+/// with `prefix`), or anything not touched for [`KEEP`]. M6.1678: a part file ([`is_part`]) once it has not been written
+/// for [`PART_KEEP`]; without `prefix` (at a start), the old ones alone.
+fn outdated(name: &str, age: Option<Duration>, prefix: Option<&str>, kept: &str) -> bool {
     if name == kept {
         return false;
     }
     // A part file may be another process's render in progress: only its age removes it.
-    let same_document = name.starts_with(prefix) && !name.contains("part-");
-    same_document || age.is_some_and(|age| age > KEEP)
+    if is_part(name) {
+        return age.is_some_and(|age| age > PART_KEEP);
+    }
+    prefix.is_some_and(|prefix| name.starts_with(prefix)) || age.is_some_and(|age| age > KEEP)
+}
+
+/// M6.1678: whether `name` is that of a part file ([`part_name`]: `…part-<process>-<number>.<extension>`). (It was any
+/// name with `part-` in it: the results of a document named so were no older ones of it, and stayed for a month.)
+fn is_part(name: &str) -> bool {
+    let base = name.rsplit_once('.').map_or(name, |(base, _)| base);
+    let mut back = base.rsplitn(3, '-');
+    let digits = |text: &str| !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit());
+    match (back.next(), back.next(), back.next()) {
+        (Some(number), Some(process), Some(rest)) => {
+            digits(number) && digits(process) && rest.ends_with("part")
+        }
+        _ => false,
+    }
+}
+
+/// The name of the file `kept`.
+fn kept_name(kept: &Path) -> String {
+    kept.file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
+/// M6.1678: at a start, removes from the folder of the mixdowns and renders what has not been touched for a month and
+/// the part files left a day ago ([`outdated`]). They went only when another document was made: one used once stayed,
+/// as large as its mixdown or render, for as long as no other one was.
+pub(crate) fn tidy_documents() {
+    let folder = disccraft_project::temporary_folder().join(CACHE_FOLDER);
+    prune(&folder, None, "", SystemTime::now());
 }
 
 /// Removes what [`outdated`] names. Failures are left alone (a file in use stays until the next time). M6.1222: only
 /// files, and nothing when `folder` is not a folder of this user's, or is a link (to a folder whose files would go).
-fn prune(folder: &Path, prefix: &str, kept: &Path, now: SystemTime) {
-    let kept_name = kept
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_default();
+fn prune(folder: &Path, prefix: Option<&str>, kept_name: &str, now: SystemTime) {
     if !disccraft_project::is_own_folder(folder) {
         return;
     }
@@ -286,17 +320,20 @@ fn prune(folder: &Path, prefix: &str, kept: &Path, now: SystemTime) {
         return;
     };
     for entry in entries.filter_map(Result::ok).take(MAX_SIBLINGS) {
-        if !entry.file_type().is_ok_and(|kind| kind.is_file()) {
+        let path = entry.path();
+        // M6.1686: the file's own time, looked at just before it may go: on Windows the folder's entry keeps the time a
+        // file had when it was opened for as long as a program writes it, and a render written for more than a day went
+        // as a part file left a day ago.
+        let Ok(metadata) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !metadata.is_file() {
             continue;
         }
         let name = entry.file_name().to_string_lossy().into_owned();
-        let age = entry
-            .metadata()
-            .ok()
-            .and_then(|metadata| metadata.modified().ok())
-            .and_then(|modified| now.duration_since(modified).ok());
-        if outdated(&name, age, prefix, &kept_name) {
-            let _ = std::fs::remove_file(entry.path());
+        let age = (metadata.modified().ok()).and_then(|modified| now.duration_since(modified).ok());
+        if outdated(&name, age, prefix, kept_name) {
+            let _ = std::fs::remove_file(&path);
         }
     }
 }
@@ -313,7 +350,10 @@ fn kept_path(folder: &Path, absolute: &Path, version: u64, craft: Craft) -> std:
 
 #[cfg(test)]
 mod tests {
-    use super::{Craft, KEEP, kept_path, name_prefix, outdated, prune, resolved, siblings};
+    use super::{
+        Craft, KEEP, PART_KEEP, kept_name, kept_path, name_prefix, outdated, part_name, prune,
+        resolved, siblings,
+    };
     use std::path::Path;
     use std::time::{Duration, SystemTime};
 
@@ -362,13 +402,13 @@ mod tests {
         assert!(!super::outdated(
             &format!("{second}0000000000000002.mp4"),
             Some(std::time::Duration::from_secs(60)),
-            &first,
+            Some(&first),
             &kept
         ));
         assert!(super::outdated(
             &format!("{first}0000000000000000.mp4"),
             Some(std::time::Duration::from_secs(60)),
-            &first,
+            Some(&first),
             &kept
         ));
     }
@@ -431,7 +471,8 @@ mod tests {
     #[test]
     fn older_results_and_stale_files_go() {
         let day = Duration::from_secs(24 * 60 * 60);
-        let (prefix, kept) = ("Song-00aa-", "Song-00aa-0002.wav");
+        let (prefix, kept) = (Some("Song-00aa-"), "Song-00aa-0002.wav");
+        let part = part_name("Song-00aa-", 123, 0, "wav");
         assert!(!outdated(kept, Some(day), prefix, kept));
         assert!(outdated("Song-00aa-0001.wav", Some(day), prefix, kept));
         assert!(!outdated("Other-00bb-0001.wav", Some(day), prefix, kept));
@@ -441,14 +482,86 @@ mod tests {
             prefix,
             kept
         ));
-        assert!(!outdated("Song-00aa-part-123.wav", Some(day), prefix, kept));
-        assert!(outdated(
-            "Song-00aa-part-123.wav",
-            Some(KEEP + day),
-            prefix,
-            kept
-        ));
+        assert!(!outdated(&part, Some(PART_KEEP / 2), prefix, kept));
+        assert!(outdated(&part, Some(KEEP + day), prefix, kept));
         assert!(!outdated("Other-00bb-0001.wav", None, prefix, kept));
+    }
+
+    /// M6.1678: a part file a day old is one a render left that ended with its program: it goes, at a start too
+    /// (without a document just made), where it stayed for a month, as large as the result. The results of a document
+    /// whose name has `part-` in it are results (an older one goes when a new one is made), and at a start only what has
+    /// not been touched for a month goes.
+    #[test]
+    fn a_part_file_a_day_old_goes_and_a_documents_named_part_are_results() {
+        let (minute, day) = (Duration::from_secs(60), Duration::from_secs(24 * 60 * 60));
+        let part = part_name("Song-00aa-", 4321, 7, "wav");
+        assert!(super::is_part(&part), "{part}");
+        assert!(outdated(&part, Some(PART_KEEP + minute), None, ""));
+        assert!(!outdated(&part, Some(PART_KEEP - minute), None, ""));
+        let named = name_prefix(Path::new("C:/music/my-part-1.scraft"));
+        let (older, new) = (
+            format!("{named}0000000000000001.wav"),
+            format!("{named}0000000000000002.wav"),
+        );
+        assert!(!super::is_part(&older), "{older}");
+        assert!(outdated(&older, Some(minute), Some(&named), &new));
+        assert!(!outdated(&older, Some(day), None, ""));
+        assert!(outdated(&older, Some(KEEP + day), None, ""));
+    }
+
+    /// M6.1678: a start tidies the folder of the mixdowns and renders: a part file a day old goes (a render that ended with
+    /// its program left it), a fresh one and a result stay. (M6.1686: in a folder of the test's own, as
+    /// [`super::tidy_documents`] does the temporary folder's: it tidied the user's own when the tests ran in it.)
+    #[test]
+    fn a_start_tidies_the_part_files_a_render_left() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = disccraft_test_support::TempDir::new("session-start-tidy")?;
+        let folder = dir.join(super::CACHE_FOLDER);
+        std::fs::create_dir_all(&folder)?;
+        let prefix = format!("m1678-{}-00aa-", std::process::id());
+        let (left, going, result) = (
+            folder.join(part_name(&prefix, 1, 0, "wav")),
+            folder.join(part_name(&prefix, 2, 0, "wav")),
+            folder.join(format!("{prefix}0000000000000001.wav")),
+        );
+        for file in [&left, &going, &result] {
+            let made = std::fs::File::create(file)?;
+            if file == &left {
+                made.set_modified(SystemTime::now() - PART_KEEP - Duration::from_secs(60))?;
+            }
+        }
+        prune(&folder, None, "", SystemTime::now());
+        let found = (left.exists(), going.exists(), result.exists());
+        assert_eq!(found, (false, true, true), "left, going on, a result");
+        Ok(())
+    }
+
+    /// M6.1686: a part file another DiscCraft has written for more than a day, and a result a month old that it writes
+    /// again, stay while it writes them: their age is the file's own (made now as it is written), not the one the
+    /// folder's entry kept on Windows from when it was opened (two days, a month and a day), with which a start took them.
+    #[test]
+    fn what_is_written_now_stays_though_its_folder_says_it_is_old()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = disccraft_test_support::TempDir::new("session-written-now")?;
+        let prefix = format!("m1686-{}-00bb-", std::process::id());
+        let (part, result) = (
+            dir.join(part_name(&prefix, 3, 0, "mp4")),
+            dir.join(format!("{prefix}0000000000000002.mp4")),
+        );
+        let mut open = Vec::new();
+        for (file, age) in [(&part, 2 * PART_KEEP), (&result, KEEP + PART_KEEP)] {
+            std::fs::File::create(file)?.set_modified(SystemTime::now() - age)?;
+            let mut writing = std::fs::OpenOptions::new().append(true).open(file)?;
+            std::io::Write::write_all(&mut writing, b"written now")?;
+            open.push(writing);
+        }
+        prune(&dir, None, "", SystemTime::now());
+        assert_eq!(
+            (part.exists(), result.exists()),
+            (true, true),
+            "the part, the result"
+        );
+        drop(open);
+        Ok(())
     }
 
     /// On disk: pruning removes the document's older result and leaves the rest; the audio files beside a
@@ -476,7 +589,7 @@ mod tests {
         for file in [&old, &new, &other] {
             std::fs::write(file, [0_u8; 1])?;
         }
-        prune(&cache, &prefix, &new, SystemTime::now());
+        prune(&cache, Some(&prefix), &kept_name(&new), SystemTime::now());
         assert!(!old.exists() && new.exists() && other.exists());
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
@@ -497,9 +610,14 @@ mod tests {
             return Ok(());
         }
         let kept = link.join(format!("{prefix}0002.wav"));
-        prune(&link, &prefix, &kept, SystemTime::now());
+        prune(&link, Some(&prefix), &kept_name(&kept), SystemTime::now());
         assert!(file.is_file());
-        prune(&elsewhere, &prefix, &kept, SystemTime::now());
+        prune(
+            &elsewhere,
+            Some(&prefix),
+            &kept_name(&kept),
+            SystemTime::now(),
+        );
         assert!(!file.exists(), "in the folder itself it goes");
         Ok(())
     }

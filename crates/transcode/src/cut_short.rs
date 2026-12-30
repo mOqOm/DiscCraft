@@ -58,7 +58,7 @@ pub(crate) fn held(path: &Path) -> Option<Held> {
 
 /// [`Held`] of an MP4 / QuickTime file.
 fn mp4_held(path: &Path) -> Option<Held> {
-    let mut file = std::fs::File::open(path).ok()?;
+    let mut file = crate::read_trouble::open_file(path).ok()?;
     let length = file.metadata().ok()?.len();
     if !runs_past_its_end(&mut file, length)? {
         return None;
@@ -110,7 +110,7 @@ fn mp4_held(path: &Path) -> Option<Held> {
 /// last, cut chunk as a frame, and an uncompressed frame cut short failed the conversion. The chunks are walked only
 /// for a file whose RIFF size runs past its end.
 fn avi_held(path: &Path) -> Option<Held> {
-    let mut file = std::fs::File::open(path).ok()?;
+    let mut file = crate::read_trouble::open_file(path).ok()?;
     let length = file.metadata().ok()?.len();
     let mut head = [0_u8; 12];
     if crate::mkv_probe::read_at(&mut file, 0, &mut head)? < head.len()
@@ -124,7 +124,7 @@ fn avi_held(path: &Path) -> Option<Held> {
         return None;
     }
     let reader: filmcraft_media::SharedReader =
-        Arc::new(filmcraft_media::reader::FileReader::open(path).ok()?);
+        Arc::new(crate::read_trouble::file_reader(path).ok()?);
     let avi = crate::avi::read_avi(&reader)?;
     let number = avi
         .streams
@@ -156,7 +156,7 @@ fn avi_held(path: &Path) -> Option<Held> {
 
 /// Whether the top-level boxes of the file run past its end (`length` bytes); `None` when the file does not start
 /// as an MP4 or QuickTime file does, a box is malformed, or there are more than [`MOST_BOXES`].
-fn runs_past_its_end(file: &mut std::fs::File, length: u64) -> Option<bool> {
+fn runs_past_its_end(file: &mut crate::read_trouble::ReadFile, length: u64) -> Option<bool> {
     let mut at = 0_u64;
     let mut boxes = 0_usize;
     while at < length {
@@ -202,7 +202,7 @@ pub(crate) fn is_cut_short(path: &Path) -> bool {
 /// the samples a fragmented file cut short no longer holds (its last `moof`, and its runs past the cut), so [`held`]
 /// finds none past the end and the media reader gives the file as long as it holds; the file is still cut short.
 fn mp4_runs_past_its_end(path: &Path) -> bool {
-    let Ok(mut file) = std::fs::File::open(path) else {
+    let Ok(mut file) = crate::read_trouble::open_file(path) else {
         return false;
     };
     let Ok(metadata) = file.metadata() else {
@@ -420,7 +420,7 @@ mod tests {
         let dir = TempDir::new("cut-short-boxes").unwrap();
         let path = dir.path().join("file.mp4");
         std::fs::write(&path, bytes).unwrap();
-        let mut file = std::fs::File::open(&path).unwrap();
+        let mut file = crate::read_trouble::open_file(&path).unwrap();
         runs_past_its_end(&mut file, bytes.len() as u64)
     }
 

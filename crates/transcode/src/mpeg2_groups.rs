@@ -13,7 +13,6 @@
 //! `00 00 01 00`).
 
 use std::collections::HashMap;
-use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
@@ -297,7 +296,7 @@ fn forget(path: &Path) {
 /// The GOPs remembered on disk for the file as it is, else scanned (and remembered). M6.800: a file that is no MPEG-2
 /// video stream by its first bytes has none, whatever was remembered of it before.
 fn remembered_or_scanned(path: &Path) -> Option<Groups> {
-    let mut file = File::open(path).ok()?;
+    let mut file = crate::read_trouble::open_file(path).ok()?;
     let kind = Kind::of(&mut file)?;
     if let Some(blob) = crate::cached_blob(BLOB, path)
         && let Some(remembered) = decode(&blob)
@@ -561,12 +560,12 @@ impl Kind {
     /// file. M6.800: an MP4, a Matroska file or an AVI was read through as an elementary stream, and was taken for one
     /// when the first three bytes 00 00 01 anywhere in it happened to have a B3 after them (the length of a picture of
     /// 435 bytes in an MP4, say): its chapters then went to the starts of GOPs that were not there.
-    fn of(file: &mut File) -> Option<Self> {
+    fn of(file: &mut crate::read_trouble::ReadFile) -> Option<Self> {
         Self::read(file).ok().flatten()
     }
 
     /// [`Self::of`], with the error when the file cannot be read.
-    fn read(file: &mut File) -> std::io::Result<Option<Self>> {
+    fn read(file: &mut crate::read_trouble::ReadFile) -> std::io::Result<Option<Self>> {
         use std::io::{Seek, SeekFrom};
         let mut head = Vec::new();
         let _ = file.by_ref().take(MOST_ZEROS).read_to_end(&mut head)?;
@@ -589,7 +588,7 @@ static KINDS: crate::answers::Answers<(), Option<Kind>> = crate::answers::Answer
 
 /// [`Kind::of`] the file at `path`, as kept ([`KINDS`]); `None` too when it cannot be read.
 fn kind_of(path: &Path) -> Option<Kind> {
-    let ask = || Kind::read(&mut File::open(path).ok()?).ok();
+    let ask = || Kind::read(&mut crate::read_trouble::open_file(path).ok()?).ok();
     KINDS.of(path, (), ask).flatten()
 }
 
@@ -973,7 +972,7 @@ mod tests {
             (Vec::new(), None),
         ] {
             std::fs::write(&path, &bytes).unwrap();
-            let mut file = std::fs::File::open(&path).unwrap();
+            let mut file = crate::read_trouble::open_file(&path).unwrap();
             let head = &bytes[..bytes.len().min(16)];
             assert_eq!(Kind::of(&mut file), kind, "{head:02X?}");
             if kind != Some(Kind::Program) {

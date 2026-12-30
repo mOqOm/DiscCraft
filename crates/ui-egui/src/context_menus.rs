@@ -128,9 +128,13 @@ impl DiscCraftApp {
         self.first_play_items(ui, selection);
 
         ui.divider();
-        // 切り取りは Encore でも灰色。コピーは項目を覚え、貼り付けはその複製を作る（アセットは複製しない）。
+        // 切り取りは Encore でも灰色。コピーは項目を覚え、貼り付けはその複製を作る（アセットは複製しない）。M6.1687: アセットも
+        // コピーでき（Encore CS6）、メニュービューアーで貼り付けるとメニューに入る（Project パネルの貼り付けは灰色のまま）。
         let _ = ui.menu_item_enabled(false, tl!("Cut"));
-        if ui.menu_item_enabled(asset.is_none(), tl!("Copy")).clicked() {
+        if ui
+            .menu_item_enabled(self.copies(selection), tl!("Copy"))
+            .clicked()
+        {
             self.copy_item(ui.ctx(), selection);
         }
         self.paste_item(ui);
@@ -287,6 +291,8 @@ impl DiscCraftApp {
         // M6.1487: its viewer comes forward (before, the right-click had chosen it, and Open did nothing).
         if ui.menu_item(tl!("Open")).clicked() {
             self.open_item(selection);
+            // M6.1652: its viewer in use after, as Encore's (docs/encore-behavior.md 9.150).
+            self.use_viewer_of(selection);
         }
         self.flow_auto_layout_item(ui, node);
         if let Selection::Menu(id) = selection {
@@ -338,7 +344,10 @@ impl DiscCraftApp {
     /// 6.6): Open / ─ / New ▸ / Import ▸ (the background's). Before, it was the menu of the item's box.
     pub(crate) fn flow_tray_menu(&mut self, ui: &mut Ui, node: NodeId) {
         if ui.menu_item(tl!("Open")).clicked() {
-            self.open_item(node_selection(node));
+            let selection = node_selection(node);
+            self.open_item(selection);
+            // M6.1652: its viewer in use after, as Encore's (docs/encore-behavior.md 9.150).
+            self.use_viewer_of(selection);
         }
         ui.divider();
         crate::widgets::submenu(ui, tl!("New"), |ui| self.new_items(ui, None, None));
@@ -668,7 +677,8 @@ impl DiscCraftApp {
         }
     }
 
-    /// Copy of a Project panel item: it is what Paste then makes a copy of. Its name goes to the system clipboard,
+    /// Copy of a Project panel item: it is what Paste then makes a copy of (M6.1687: or, in the Menu Viewer, puts on its
+    /// menu; an asset only that, [`Self::copies`]). Its name goes to the system clipboard,
     /// which also makes Ctrl+V reach DiscCraft (the system sends no paste without text to paste).
     pub(crate) fn copy_item(&mut self, ctx: &Context, selection: Selection) {
         self.project_clipboard = selection;
@@ -687,10 +697,21 @@ impl DiscCraftApp {
                 .chapter_playlists
                 .get(&id)
                 .map(|item| item.name.clone()),
-            Selection::None | Selection::Asset(_) | Selection::Folder(_) => None,
+            // M6.1687: an asset, which Paste puts on a menu in the Menu Viewer.
+            Selection::Asset(id) => project.assets.get(&id).map(|item| item.name.clone()),
+            Selection::None | Selection::Folder(_) => None,
         };
         if let Some(name) = name.filter(|name| !name.is_empty()) {
             ctx.copy_text(name);
+        }
+    }
+
+    /// M6.1687: whether Copy keeps `selection` (Encore CS6, docs/encore-behavior.md 9.157): an item [`Self::copyable_item`]
+    /// copies, or an asset that is still there (which Paste puts on a menu in the Menu Viewer, and does not duplicate).
+    pub(crate) fn copies(&self, selection: Selection) -> bool {
+        match selection {
+            Selection::Asset(id) => self.session.project.assets.contains_key(&id),
+            other => self.copyable_item(other).is_some(),
         }
     }
 

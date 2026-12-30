@@ -162,8 +162,23 @@ impl DiscCraftApp {
                 let text = self
                     .build_status_text()
                     .unwrap_or_else(|| self.status.clone());
-                // M6.1004: a message longer than the bar ends in "…" and is whole under the pointer.
-                ui.horizontal(|ui| ui.add(egui::Label::new(text).truncate()));
+                // M6.1663: while an import or a timeline made of a file waits for it to be read, Stop Reading (in front:
+                // a long message is cut short).
+                let stops = self.reading_put_off();
+                let stopped = ui
+                    .horizontal(|ui| {
+                        let stopped = stops
+                            && ui
+                                .add(crate::widgets::button(tl!("Stop Reading")).small())
+                                .clicked();
+                        // M6.1004: a message longer than the bar ends in "…" and is whole under the pointer.
+                        let _ = ui.add(egui::Label::new(text).truncate());
+                        stopped
+                    })
+                    .inner;
+                if stopped {
+                    self.stop_reading();
+                }
             });
 
         // パネルの間の暗い溝の上にタブグループを並べる。

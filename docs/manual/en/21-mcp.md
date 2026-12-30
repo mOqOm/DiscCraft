@@ -112,6 +112,14 @@ the window's picture, `disccraft_screenshot`, is added.
 >   after the window opened it or last saved it (the window asks the same of a person, [2.3](02-getting-started.md#23-saving)):
 >   the error says so; open the project again, or give `"replace": true` to save over it. The same goes for the MCP
 >   server's own project.
+> - While edits made in the window wait for a file to be read (an import, a timeline made of a file, an edit on the GOPs
+>   of an MPEG-2 video just imported: [6.2](06-timelines.md#62-multiple-video-clips)), a `command` or `inspect` waits
+>   for them to be made, and is made after them, as before; so does a command whose `path` or `paths` name a video or
+>   sound file, while the head of that file is read. The window goes on meanwhile (it can be closed), the reply comes once
+>   the command is made, and the requests that came after it wait behind it, in order. One still waiting after 60 seconds
+>   gets the error above, and the command is still made when its turn comes. **Exit** in the dialog that waits for those
+>   edits when DiscCraft is closed leaves out the requests waiting too: each gets an error that it was not made, and
+>   nothing of it is made.
 > - Input as a person gives it (as in the other Craft apps): `ui.click` (`{"x", "y"}`, with `button`, `count` and
 >   modifier keys), `ui.move`, `ui.drag`, `ui.wheel`, `ui.key` (`{"key": "Z", "command": true}` is Ctrl+Z, ⌘Z on a
 >   Mac), `ui.release`, `ui.type` (`{"text"}`), `ui.focus`, `ui.drop` (`{"paths"}`, files dropped). Positions are in

@@ -127,7 +127,7 @@ pub(crate) fn head_of(path: &Path, length: u64) -> Option<Vec<u8>> {
 /// The index of the transport or program stream `path`, read through `source`, with the programme that is taken; and
 /// (M6.1410) where the kinds of its video streams' pictures change, when the index read all of the file in turn
 /// ([`crate::kinds_seen`]).
-pub(crate) fn index_of(path: &Path, source: &std::fs::File) -> Option<(File, Option<Seen>)> {
+pub(crate) fn index_of<S: ByteSource>(path: &Path, source: &S) -> Option<(File, Option<Seen>)> {
     match taken(path) {
         Some(number) => {
             let one = OneProgramme {
@@ -313,9 +313,9 @@ pub fn head_reads() -> u64 {
 }
 
 /// Opens the file `path` to read its first bytes (counted in [`head_reads`]).
-pub(crate) fn open_head(path: &Path) -> std::io::Result<std::fs::File> {
+pub(crate) fn open_head(path: &Path) -> std::io::Result<crate::read_trouble::ReadFile> {
     HEAD_READS.set(HEAD_READS.get().saturating_add(1));
-    std::fs::File::open(path)
+    crate::read_trouble::open_file(path)
 }
 
 /// The first `length` bytes of the file `path`.

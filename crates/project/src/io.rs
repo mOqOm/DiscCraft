@@ -769,6 +769,72 @@ mod tests {
         Ok(())
     }
 
+    /// M6.1630: a new slide's subtitle is in the middle (50 %) now, where it was at the bottom (100 %), which the
+    /// versions before never wrote. A project they saved keeps its slides' subtitles where they were: a slide without
+    /// `subtitleAlign` is read as 100 and written again without it, one with its own as it is, at every schema version
+    /// this one reads, and the new default needs no newer one (the field is older than schema 1).
+    #[test]
+    fn a_slide_saved_without_its_alignment_keeps_its_subtitle_at_the_bottom()
+    -> Result<(), Box<dyn Error>> {
+        let file = |version: u32| {
+            json!({
+                "format": "disccraft-project",
+                "version": version,
+                "project": {
+                    "assets": {
+                        "5": { "id": 5, "name": "photo.jpg", "path": "C:/media/photo.jpg", "kind": "image", "offline": true }
+                    },
+                    "slideshows": {
+                        "6": {
+                            "id": 6, "name": "Photos", "endAction": "lastMenu",
+                            "slides": [
+                                { "asset": 5, "duration": 1270080000_u64, "subtitle": true },
+                                { "asset": 5, "duration": 1270080000_u64, "subtitle": true, "subtitleAlign": 0 },
+                                { "asset": 5, "duration": 1270080000_u64 }
+                            ]
+                        }
+                    },
+                    "nextId": 7
+                }
+            })
+        };
+        let aligns = |project: &Project| -> Vec<u8> {
+            project.slideshow(6).map_or_else(Vec::new, |show| {
+                show.slides
+                    .iter()
+                    .map(|slide| slide.subtitle_align)
+                    .collect()
+            })
+        };
+        for version in 1..=super::SCHEMA_VERSION {
+            let read = from_json(&file(version).to_string())?;
+            assert_eq!(aligns(&read), [100, 0, 100], "schema {version}");
+            let written: Value = serde_json::from_str(&to_json(&read)?)?;
+            let slides = &written["project"]["slideshows"]["6"]["slides"];
+            assert!(slides[0].get("subtitleAlign").is_none());
+            assert_eq!(slides[1]["subtitleAlign"], 0);
+            assert!(slides[2].get("subtitleAlign").is_none());
+            let again = from_json(&written.to_string())?;
+            assert_eq!(aligns(&again), [100, 0, 100], "schema {version}");
+
+            // A slide added now is in the middle, and is written so; the file needs no newer schema for it.
+            let mut added = read.clone();
+            let image = crate::AssetId(5);
+            added.add_slide(6, image, crate::Tick(filmcraft_time::TICKS_PER_SECOND))?;
+            let with_new: Value = serde_json::from_str(&to_json(&added)?)?;
+            assert_eq!(with_new["version"], written["version"], "schema {version}");
+            assert_eq!(
+                with_new["project"]["slideshows"]["6"]["slides"][3]["subtitleAlign"],
+                50
+            );
+            assert_eq!(
+                aligns(&from_json(&with_new.to_string())?),
+                [100, 0, 100, 50]
+            );
+        }
+        Ok(())
+    }
+
     /// M6.1283: a file from before gave a slide the transition into it; read now, each goes onto the slide before as the
     /// transition out of it (the cut stays where it was), the first slide's is dropped (it never played), and the
     /// project is written with `transitionOut` only (schema 2). Read again, it stays as it is.

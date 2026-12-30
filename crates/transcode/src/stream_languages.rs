@@ -20,14 +20,26 @@ use craft_media::matroska::{Demuxer, OpenOptions, TrackKind};
 /// counts them): ISO 639-2 or BCP 47 as the file has them (`jpn`, `en-US`). `None` for a stream the file names no
 /// language for; empty when it names none, is not a Matroska or MP4 / QuickTime file, or lists its sound tracks
 /// otherwise than the media reader does. Only the file's headers are read.
+///
+/// M6.1660: kept while the file stays as it is ([`crate::Answers::of_read`]): the window asks it of a video whenever it
+/// tells what the video is (`asset.probe`) and makes a timeline of it, and each time read the file's headers (some 25
+/// readings of a transport stream, on the window's thread).
 #[must_use]
 pub fn audio_stream_languages(path: &Path) -> Vec<Option<String>> {
+    static KNOWN: crate::Answers<(), Vec<Option<String>>> = crate::Answers::new();
+    KNOWN
+        .of_read(path, (), || languages_now(path))
+        .unwrap_or_default()
+}
+
+/// [`audio_stream_languages`] from the file; `None` when its first bytes cannot be read.
+fn languages_now(path: &Path) -> Option<Vec<Option<String>>> {
     let mut head = [0u8; 8];
-    let read = std::fs::File::open(path)
+    let read = crate::read_trouble::open_file(path)
         .and_then(|mut file| std::io::Read::read_exact(&mut file, &mut head))
         .is_ok();
     if !read {
-        return Vec::new();
+        return None;
     }
     let named = if head.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]) {
         matroska(path).unwrap_or_default()
@@ -49,9 +61,9 @@ pub fn audio_stream_languages(path: &Path) -> Vec<Option<String>> {
     let languages = telling(named);
     // The streams must be the ones the media reader lists, one for one.
     if languages.is_empty() || languages.len() != crate::audio_stream_count(path) {
-        return Vec::new();
+        return Some(Vec::new());
     }
-    languages
+    Some(languages)
 }
 
 /// `named` with the languages that say nothing taken out: `und` and empty ones always, and English when every
@@ -78,7 +90,7 @@ fn telling(named: Vec<String>) -> Vec<Option<String>> {
 }
 
 fn matroska(path: &Path) -> Option<Vec<String>> {
-    let source = std::fs::File::open(path).ok()?;
+    let source = crate::read_trouble::open_file(path).ok()?;
     let options = OpenOptions {
         index: false,
         verify_crc: false,
@@ -128,7 +140,7 @@ fn transport_stream(path: &Path) -> Option<Vec<String>> {
 
 /// [`transport_stream`] by the index of `path`.
 fn languages_by_the_index(path: &Path) -> Option<Vec<String>> {
-    let (_, file) = crate::ts_index::open(path)?;
+    let (_, file) = crate::ts_index::opened(path)?;
     let language = |number: Option<usize>| file.streams.get(number?)?.language.clone();
     let order = crate::undecoded::in_order(path, &file).into_iter();
     Some(order.map(language).map(Option::unwrap_or_default).collect())
@@ -179,7 +191,7 @@ fn iso_639(descriptors: &[u8]) -> Option<String> {
 }
 
 fn mp4(path: &Path) -> Option<Vec<String>> {
-    let source = std::fs::File::open(path).ok()?;
+    let source = crate::read_trouble::open_file(path).ok()?;
     let file = isobmff::open(&source).ok()?;
     Some(
         file.tracks

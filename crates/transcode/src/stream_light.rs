@@ -233,7 +233,7 @@ fn annex_b(bytes: &[u8]) -> Vec<&[u8]> {
 /// first sample, a Matroska file's track and first block of video, or the pictures at the head of a transport stream,
 /// of HEVC or H.264. `None` where it says nothing, and for any other file.
 pub(crate) fn said_in(path: &Path) -> Option<HdrMetadata> {
-    let mut file = std::fs::File::open(path).ok()?;
+    let mut file = crate::read_trouble::open_file(path).ok()?;
     let mut magic = [0u8; 8];
     std::io::Read::read_exact(&mut file, &mut magic).ok()?;
     let boxes = [*b"ftyp", *b"moov", *b"mdat", *b"wide", *b"free", *b"skip"];
@@ -263,7 +263,7 @@ fn of_hevc(config: &HevcConfig) -> (Said, usize) {
 }
 
 /// [`said_in`] an MP4 or a MOV.
-fn in_mp4(source: &std::fs::File) -> Option<Said> {
+fn in_mp4(source: &crate::read_trouble::ReadFile) -> Option<Said> {
     let file = isobmff::open(source).ok()?;
     let track = file
         .track_of_kind(isobmff::TrackKind::Video)
@@ -299,7 +299,8 @@ fn in_matroska(path: &Path) -> Option<Said> {
         verify_crc: false,
         index_limit: None,
     };
-    let mut demuxer = Demuxer::with_options(std::fs::File::open(path).ok()?, options).ok()?;
+    let mut demuxer =
+        Demuxer::with_options(crate::read_trouble::open_file(path).ok()?, options).ok()?;
     let number = demuxer.file().track_of_kind(TrackKind::Video)?;
     let track = demuxer.file().tracks.get(number)?;
     // Compressed or encrypted frames are not read.

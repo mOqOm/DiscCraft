@@ -59,6 +59,16 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
         journal: true,
     },
     CommandSpec {
+        id: "subtitle.placeCues",
+        label: "Change Subtitle Times",
+        menu: &["Timeline"],
+        shortcut: None,
+        params: r#"{"asset": id, "timeline": id, "track": index, "cues": [{"cue": index, "start": ticks, "end": ticks}] (subtitles as subtitle.cues numbers them, and where each is to be on the timeline)} → {"cues": [index] (each one's number afterwards, in the order given), "asset"}; or of several tracks of the timeline at once: {"timeline": id, "tracks": [{"asset": id, "track": index, "cues": [...]}]} → {"tracks": [{"cues": [index], "asset"}]} (in the order given; all of them or none, one undo step). They go there all at once, past other subtitles too, as Encore's Subtitle Clip sheet puts them (its Duration, In-Point and Out-Point); refused when one would start before zero, end before it starts, or overlap another subtitle where they all are then (a track whose file another track shows too gets a copy of its own first, the answer's "asset")"#,
+        enabled: always_enabled,
+        run: run_place_cues,
+        journal: true,
+    },
+    CommandSpec {
         id: "subtitle.removeCue",
         label: "Delete Subtitle",
         menu: &["Timeline"],
@@ -118,6 +128,13 @@ const MAX_CUE_TEXT: usize = 2_000;
 
 /// The longest path of a picture subtitle's picture (bytes).
 const MAX_IMAGE_PATH: usize = 4_096;
+
+/// The most subtitles `subtitle.placeCues` places at once.
+const MOST_PLACED: usize = 100_000;
+
+/// M6.1689: the most tracks `subtitle.placeCues` makes room for at first (each is named once, and a track that is not there
+/// is refused).
+const MOST_TRACKS_PLACED: usize = 64;
 
 /// 字幕ファイルの名前の最後の部分が言語コードなら取り出す（`movie.en.srt` → `en`）。M6.1533: ui-egui から移した（CLI と MCP の
 /// `timeline.addSubtitleTrack` が言語のないときに使う。前は言語なしのトラックになった）。M6.1000: 地域の付いたもの
@@ -725,19 +742,149 @@ pub(super) fn run_set_cue(session: &mut Session, params: &Value) -> CommandResul
     Ok(json!({ "cue": index, "start": new_start.0, "end": new_end.0, "asset": track.asset.0 }))
 }
 
+/// M6.1677: several subtitles of a track go where they are to be on its timeline at once, past others too (Encore's
+/// Subtitle Clip sheet: a Duration, an In-Point or an Out-Point typed for the subtitle clips chosen). Refused when one
+/// would start before zero, end before it starts, or overlap another subtitle where they all are then.
+/// `{"cues": [the number of each afterwards], "asset"}`.
+fn run_place_cues(session: &mut Session, params: &Value) -> CommandResult {
+    // M6.1689: several tracks at once (the Subtitle Clip sheet's clips chosen on several tracks), all of them or none: the
+    // command's (a refused one leaves the project as it was), one undo step. The sheet made one command of each track: the
+    // tracks before one refused moved, and made, put off while a file was read, each was a step of its own.
+    let Some(tracks) = opt_value(params, "tracks") else {
+        return place_on_track(session, params);
+    };
+    let tracks = tracks
+        .as_array()
+        .ok_or_else(|| "parameter \"tracks\" must be an array of tracks".to_string())?;
+    if tracks.is_empty() {
+        return Err("parameter \"tracks\" names no track".to_string());
+    }
+    let timeline = req_u64(params, "timeline")?;
+    let mut named = BTreeSet::new();
+    let mut placed = Vec::with_capacity(tracks.len().min(MOST_TRACKS_PLACED));
+    for item in tracks {
+        let track = req_usize(item, "track")?;
+        if !named.insert(track) {
+            return Err(format!("track {track} is named twice"));
+        }
+        let mut one = item.clone();
+        let map = one
+            .as_object_mut()
+            .ok_or_else(|| "each track must be an object".to_string())?;
+        let _ = map.insert("timeline".to_string(), json!(timeline));
+        placed.push(
+            place_on_track(session, &one).map_err(|error| format!("track {track}: {error}"))?,
+        );
+    }
+    Ok(json!({ "tracks": placed }))
+}
+
+/// [`run_place_cues`] of one track.
+fn place_on_track(session: &mut Session, params: &Value) -> CommandResult {
+    let list = params
+        .get("cues")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "parameter \"cues\" must be an array of subtitles".to_string())?;
+    if list.is_empty() {
+        return Err("parameter \"cues\" names no subtitle".to_string());
+    }
+    if list.len() > MOST_PLACED {
+        return Err(format!(
+            "at most {MOST_PLACED} subtitles are placed at once"
+        ));
+    }
+    let mut asked: Vec<(usize, Tick, Tick)> = Vec::with_capacity(list.len());
+    let mut named = BTreeSet::new();
+    for item in list {
+        let cue = req_usize(item, "cue")?;
+        let start = opt_ticks(item, "start")?.ok_or("each subtitle needs \"start\"")?;
+        let end = opt_ticks(item, "end")?.ok_or("each subtitle needs \"end\"")?;
+        if !named.insert(cue) {
+            return Err(format!("subtitle {cue} is named twice"));
+        }
+        asked.push((cue, start, end));
+    }
+    // The times are those of a timeline's track.
+    let _ = req_u64(params, "timeline")?;
+    let _ = req_usize(params, "track")?;
+    let params = own_subtitles(session, params)?;
+    let moves = placed_as_asked(session, &params, &asked)?;
+    let numbers = set_times(session, &params, &moves, Overlap::Anywhere)?;
+    Ok(json!({ "cues": numbers, "asset": req_u64(&params, "asset")? }))
+}
+
+/// M6.1685: the moves of `subtitle.placeCues` for the subtitles `asked` names (each one's number, and where it is to start
+/// and to end on the timeline of `params`' track), as [`set_times`] makes them. A time a subtitle has where it is is left
+/// as it is (`None`, also a tick off it): an end that stays keeps what the timeline does not show of it in the file, as
+/// `subtitle.setCue` keeps it. (The Subtitle Clip sheet gives both; its Duration and Out-Point keep where each starts, and
+/// the head of one that a trimmed clip hid went from the file.) A time a tick off where another subtitle starts or ends
+/// is that time: those that went through seconds and back are, past four and a half hours, and one that was to end where
+/// the next starts ran into it, refused.
+fn placed_as_asked(
+    session: &mut Session,
+    params: &Value,
+    asked: &[(usize, Tick, Tick)],
+) -> Result<Vec<CueTimes>, String> {
+    let track = track_param(session, params)?;
+    let cues = editable_cues(session, params)?;
+    let shown: Vec<Option<(Tick, Tick)>> = cues
+        .iter()
+        .map(|cue| track.on_timeline(cue.start, cue.end))
+        .collect();
+    let edges: Vec<i64> = shown
+        .iter()
+        .flatten()
+        .flat_map(|(start, end)| [start.0, end.0])
+        .collect();
+    let near = |time: Tick| {
+        edges
+            .iter()
+            .copied()
+            .find(|edge| edge.abs_diff(time.0) <= 1)
+            .map_or(time, Tick)
+    };
+    let moved = |asked: Tick, now: Option<Tick>| match now {
+        Some(now) if asked.0.abs_diff(now.0) <= 1 => None,
+        _ => Some(near(asked)),
+    };
+    Ok(asked
+        .iter()
+        .map(|(cue, start, end)| {
+            let now = shown.get(*cue).copied().flatten();
+            (
+                *cue,
+                moved(*start, now.map(|(start, _)| start)),
+                moved(*end, now.map(|(_, end)| end)),
+            )
+        })
+        .collect())
+}
+
 /// M6.1368: a subtitle of a track (its number) and where it is to start and to end on the timeline (`None`: where it
 /// does).
 pub(super) type CueTimes = (usize, Option<Tick>, Option<Tick>);
 
+/// How [`set_times`] sees subtitles that run into others.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Overlap {
+    /// Each stays between the ones beside it: refused when one would run into the one before or after it, or further
+    /// into one than it already does (a move of clips along their tracks, M6.1368).
+    Neighbours,
+    /// M6.1677: they may go past others: refused when one moved would overlap another where they all are then (Encore's
+    /// Subtitle Clip sheet).
+    Anywhere,
+}
+
 /// Gives several subtitles of the track that `params` name their times at once, as [`run_set_cue`] gives one its own:
 /// the track is read and written once however many there are (M6.1368: one after another, thousands of them took the
-/// square of it). Refused when one would start before zero, end before it starts or run into another, or further into
-/// one than it already does.
+/// square of it). Refused when one would start before zero, end before it starts, or run `into` another. Gives the
+/// number of each of `moves` afterwards (they are in order of their starts again).
 pub(super) fn set_times(
     session: &mut Session,
     params: &Value,
     moves: &[CueTimes],
-) -> Result<(), String> {
+    into: Overlap,
+) -> Result<Vec<usize>, String> {
     let params = &own_subtitles(session, params)?;
     let track = track_param(session, params)?;
     let cues = editable_cues(session, params)?;
@@ -760,19 +907,11 @@ pub(super) fn set_times(
             return Err("a subtitle must end after it starts".to_string());
         }
     }
-    // Each and the one after it on the timeline, before and after.
-    let mut places: Vec<((Tick, Tick), (Tick, Tick))> = shown
-        .iter()
-        .copied()
-        .flatten()
-        .zip(after.iter().copied().flatten())
-        .collect();
-    places.sort_by_key(|(was, _)| was.0);
-    let into = |one: (Tick, Tick), next: (Tick, Tick)| one.1.0.saturating_sub(next.0.0);
-    if places.windows(2).any(|pair| match pair {
-        [one, next] => into(one.1, next.1) > into(one.0, next.0).max(0),
-        _ => false,
-    }) {
+    let runs_into = match into {
+        Overlap::Neighbours => runs_into_neighbours(&shown, &after),
+        Overlap::Anywhere => overlaps_one_moved(&after, moves),
+    };
+    if runs_into {
         return Err("a subtitle would run into another one".to_string());
     }
     let place = |index: usize| after.get(index).copied().flatten();
@@ -807,10 +946,63 @@ pub(super) fn set_times(
     };
     let cues = editable_cues(session, params)?;
     give_times(cues, &times);
-    // In order again (a moved one may have gone past one the timeline does not show); those that start together keep
-    // theirs.
+    // In order again (a moved one may have gone past one the timeline does not show, M6.1677: or past others); those that
+    // start together keep theirs. (The same stable sort of their numbers gives where each goes.)
+    let mut order: Vec<usize> = (0..cues.len()).collect();
+    order.sort_by_key(|index| cues.get(*index).map_or(0, |cue| cue.start.0));
+    let mut now = vec![0; order.len()];
+    for (place, index) in order.iter().enumerate() {
+        if let Some(number) = now.get_mut(*index) {
+            *number = place;
+        }
+    }
     cues.sort_by_key(|cue| cue.start.0);
-    Ok(())
+    Ok(times
+        .iter()
+        .filter_map(|(index, _)| now.get(*index).copied())
+        .collect())
+}
+
+/// Whether one of the subtitles a track shows (`was`, where each is: `None` for one the timeline does not show) would
+/// run into the one after it on the timeline at its place `now`, or further into it than it already does.
+fn runs_into_neighbours(was: &[Option<(Tick, Tick)>], now: &[Option<(Tick, Tick)>]) -> bool {
+    // Each and the one after it on the timeline, before and after.
+    let mut places: Vec<((Tick, Tick), (Tick, Tick))> = was
+        .iter()
+        .copied()
+        .flatten()
+        .zip(now.iter().copied().flatten())
+        .collect();
+    places.sort_by_key(|(was, _)| was.0);
+    let into = |one: (Tick, Tick), next: (Tick, Tick)| one.1.0.saturating_sub(next.0.0);
+    places.windows(2).any(|pair| match pair {
+        [one, next] => into(one.1, next.1) > into(one.0, next.0).max(0),
+        _ => false,
+    })
+}
+
+/// M6.1677: whether one of the subtitles `moves` names would overlap another subtitle where they all are (`now`, by
+/// number: `None` for one the timeline does not show). Others that already overlap each other may go on doing so.
+fn overlaps_one_moved(now: &[Option<(Tick, Tick)>], moves: &[CueTimes]) -> bool {
+    let moved: BTreeSet<usize> = moves.iter().map(|(index, _, _)| *index).collect();
+    let mut places: Vec<(Tick, Tick, bool)> = now
+        .iter()
+        .enumerate()
+        .filter_map(|(index, place)| place.map(|(start, end)| (start, end, moved.contains(&index))))
+        .collect();
+    places.sort_by_key(|(start, _, _)| start.0);
+    // How far the ones before reach, all of them and the moved ones.
+    let (mut all, mut of_moved) = (i64::MIN, i64::MIN);
+    for (start, end, is_moved) in places {
+        if start.0 < if is_moved { all } else { of_moved } {
+            return true;
+        }
+        all = all.max(end.0);
+        if is_moved {
+            of_moved = of_moved.max(end.0);
+        }
+    }
+    false
 }
 
 /// Gives the subtitles `times` name (by number) those times in the file.
@@ -2197,6 +2389,278 @@ Hello
     /// `list` as owned strings.
     fn words(list: &[&str]) -> Vec<String> {
         list.iter().map(|word| (*word).to_owned()).collect()
+    }
+
+    /// M6.1677: `subtitle.placeCues` (Encore's Subtitle Clip sheet: a Duration, In-Point or Out-Point typed for the clips
+    /// chosen) puts several subtitles of a track where they are to be at once, past others too, with one Undo, and
+    /// answers each one's number afterwards; one that would overlap another where they all are then is refused and
+    /// nothing moves; a track whose file another track shows gets a copy of its own first.
+    #[test]
+    fn subtitles_are_placed_past_others_at_once() -> Result<(), Box<dyn Error>> {
+        let dir = disccraft_test_support::TempDir::new("engine-subtitle-place")?;
+        let mut three_on = Three::new(&dir)?;
+        let place = |three_on: &mut Three, cues: Value| -> Result<Value, String> {
+            let params = three_on.on(json!({ "cues": cues }));
+            three_on.session.execute("subtitle.placeCues", &params)
+        };
+        let at = |cue: u64, start: f64, end: f64| json!({ "cue": cue, "start": (start * SECOND as f64) as i64, "end": (end * SECOND as f64) as i64 });
+        let numbers = |answer: &Value| -> Vec<u64> {
+            answer
+                .get("cues")
+                .and_then(Value::as_array)
+                .map(|cues| cues.iter().filter_map(Value::as_u64).collect())
+                .unwrap_or_default()
+        };
+        // Hello past Again and Third.
+        let placed = place(&mut three_on, json!([at(0, 9.0, 10.0)]))?;
+        assert_eq!(numbers(&placed), [2]);
+        assert_eq!(
+            three_on.shown(false)?,
+            [
+                ("Again".to_owned(), 3.0, 5.0),
+                ("Third".to_owned(), 6.0, 8.0),
+                ("Hello".to_owned(), 9.0, 10.0),
+            ]
+        );
+        three_on.undo()?;
+        assert_eq!(three_on.shown(false)?, three());
+        // Two packed after Third, in the order given.
+        let placed = place(&mut three_on, json!([at(1, 9.0, 11.0), at(0, 11.0, 12.5)]))?;
+        assert_eq!(numbers(&placed), [1, 2]);
+        assert_eq!(
+            three_on.shown(false)?,
+            [
+                ("Third".to_owned(), 6.0, 8.0),
+                ("Again".to_owned(), 9.0, 11.0),
+                ("Hello".to_owned(), 11.0, 12.5),
+            ]
+        );
+        three_on.undo()?;
+        // Into one that stays, into each other, before zero, backwards, twice, none, not on a timeline.
+        for bad in [
+            json!([at(1, 0.0, 2.0)]),
+            json!([at(0, 9.0, 10.0), at(1, 9.5, 11.0)]),
+            json!([at(0, -1.0, 0.5)]),
+            json!([at(0, 4.0, 4.0)]),
+            json!([at(0, 9.0, 10.0), at(0, 11.0, 12.0)]),
+            json!([at(7, 9.0, 10.0)]),
+            json!([]),
+            json!([{ "cue": 0, "start": 0 }]),
+        ] {
+            assert!(place(&mut three_on, bad.clone()).is_err(), "{bad}");
+            assert_eq!(three_on.shown(false)?, three(), "{bad}");
+        }
+        let no_track = json!({ "asset": three_on.asset.0, "cues": [at(0, 9.0, 10.0)] });
+        assert!(
+            three_on
+                .session
+                .execute("subtitle.placeCues", &no_track)
+                .is_err()
+        );
+        // One where it is, beside one that moves into the place the first left.
+        let placed = place(&mut three_on, json!([at(0, 1.0, 2.5), at(1, 2.5, 5.0)]))?;
+        assert_eq!(numbers(&placed), [0, 1]);
+        // A track whose file another track shows gets its own copy, and the other keeps the file's.
+        let other = three_on.other;
+        three_on.show(other, Some(Vec::new()));
+        let original = three_on.asset;
+        let placed = place(&mut three_on, json!([at(2, 0.0, 0.5)]))?;
+        assert_ne!(
+            placed.get("asset").and_then(Value::as_u64),
+            Some(original.0)
+        );
+        assert_eq!(numbers(&placed), [0]);
+        let on_other = json!({ "asset": original.0, "timeline": other.0, "track": 0 });
+        assert_eq!(
+            listed(&mut three_on.session, &on_other)?,
+            [
+                ("Hello".to_owned(), 1.0, 2.5),
+                ("Again".to_owned(), 2.5, 5.0),
+                ("Third".to_owned(), 6.0, 8.0),
+            ]
+        );
+        Ok(())
+    }
+
+    /// M6.1689: `subtitle.placeCues` of several tracks at once (`"tracks"`: the Subtitle Clip sheet's clips chosen on more than
+    /// one track) moves them all, one Undo takes them all back, and where one track's would be refused none moves. (The
+    /// sheet made a command of each track: the tracks before the one refused moved.)
+    #[test]
+    fn subtitles_of_several_tracks_are_placed_all_of_them_or_none() -> Result<(), Box<dyn Error>> {
+        let dir = disccraft_test_support::TempDir::new("engine-subtitle-place-tracks")?;
+        let mut session = Session::new();
+        let words = "1\n00:00:01,000 --> 00:00:02,500\nHello\n\n2\n00:00:03,000 --> 00:00:05,000\nAgain\n\n3\n00:00:06,000 --> 00:00:08,000\nThird\n";
+        let mut assets = Vec::new();
+        for name in ["en.srt", "fr.srt"] {
+            let srt = dir.path().join(name);
+            std::fs::write(&srt, words)?;
+            assets.push(session.project.add_asset(&srt)?);
+        }
+        let timeline = session.project.add_empty_timeline(None)?;
+        if let Some(found) = session.project.timeline_mut(timeline) {
+            found.subtitles = (assets.iter())
+                .map(|asset| disccraft_project::SubtitleTrack {
+                    stream: 0,
+                    asset: *asset,
+                    language: String::new(),
+                    group: 0,
+                    spans: Vec::new(),
+                })
+                .collect();
+        }
+        let at = |cue: u64, start: f64, end: f64| json!({ "cue": cue, "start": (start * SECOND as f64) as i64, "end": (end * SECOND as f64) as i64 });
+        let tracks = |first: Value, second: Value| {
+            json!({ "timeline": timeline.0, "tracks": [
+                { "asset": assets[0].0, "track": 0, "cues": first },
+                { "asset": assets[1].0, "track": 1, "cues": second },
+            ] })
+        };
+        let shown =
+            |session: &mut Session| -> Result<Vec<Vec<(String, f64, f64)>>, Box<dyn Error>> {
+                let mut both = Vec::new();
+                for (track, asset) in assets.iter().enumerate() {
+                    let params =
+                        json!({ "asset": asset.0, "timeline": timeline.0, "track": track });
+                    both.push(listed(session, &params)?);
+                }
+                Ok(both)
+            };
+        let steps = session.undo_depth();
+        // Hello past Third on the first, Again past it on the second.
+        let placed = session.execute(
+            "subtitle.placeCues",
+            &tracks(json!([at(0, 9.0, 10.0)]), json!([at(1, 9.0, 11.0)])),
+        )?;
+        let numbers: Vec<Vec<u64>> = (placed
+            .get("tracks")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten())
+        .map(|track| {
+            (track
+                .get("cues")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten())
+            .filter_map(Value::as_u64)
+            .collect()
+        })
+        .collect();
+        assert_eq!(numbers, [[2], [2]]);
+        assert_eq!(
+            shown(&mut session)?,
+            [
+                vec![
+                    ("Again".to_owned(), 3.0, 5.0),
+                    ("Third".to_owned(), 6.0, 8.0),
+                    ("Hello".to_owned(), 9.0, 10.0),
+                ],
+                vec![
+                    ("Hello".to_owned(), 1.0, 2.5),
+                    ("Third".to_owned(), 6.0, 8.0),
+                    ("Again".to_owned(), 9.0, 11.0),
+                ],
+            ]
+        );
+        assert_eq!(session.undo_depth(), steps + 1, "one step");
+        session.undo()?;
+        assert_eq!(shown(&mut session)?, [three(), three()]);
+        // The second's into Third: neither moves, and no step.
+        let refused = session.execute(
+            "subtitle.placeCues",
+            &tracks(json!([at(0, 9.0, 10.0)]), json!([at(1, 6.5, 7.0)])),
+        );
+        assert!(
+            refused
+                .as_ref()
+                .is_err_and(|error| error.starts_with("track 1: ")),
+            "{refused:?}"
+        );
+        assert_eq!(shown(&mut session)?, [three(), three()]);
+        assert_eq!(session.undo_depth(), steps);
+        // A track named twice, none, one that is not there.
+        let twice = json!({ "timeline": timeline.0, "tracks": [
+            { "asset": assets[0].0, "track": 0, "cues": [at(0, 9.0, 10.0)] },
+            { "asset": assets[0].0, "track": 0, "cues": [at(1, 9.0, 10.0)] },
+        ] });
+        let none = json!({ "timeline": timeline.0, "tracks": [] });
+        let missing = json!({ "timeline": timeline.0, "tracks": [
+            { "asset": assets[0].0, "track": 0, "cues": [at(0, 9.0, 10.0)] },
+            { "asset": assets[1].0, "track": 5, "cues": [at(0, 9.0, 10.0)] },
+        ] });
+        for bad in [twice, none, missing] {
+            assert!(
+                session.execute("subtitle.placeCues", &bad).is_err(),
+                "{bad}"
+            );
+            assert_eq!(shown(&mut session)?, [three(), three()], "{bad}");
+        }
+        Ok(())
+    }
+
+    /// M6.1685: a Duration or an Out-Point typed in the Subtitle Clip sheet (`subtitle.placeCues`, each one's start where
+    /// it is) keeps the part of a subtitle the timeline does not show before it: the head a trimmed clip hides is there
+    /// again when the clip is let out, as Trim Subtitle Out Point to Here keeps it. And a subtitle given where it is, or a
+    /// tick off it (through seconds and back), is not changed. Both of the sheet's times went to the file, and the head
+    /// went from it.
+    #[test]
+    fn a_time_typed_in_the_sheet_keeps_what_the_timeline_hides() -> Result<(), Box<dyn Error>> {
+        let dir = disccraft_test_support::TempDir::new("engine-subtitle-place-hidden")?;
+        let mut three_on = Three::new(&dir)?;
+        // The first second and a half of the file is not shown (a clip's head trimmed): Hello is from 1.5 s to 2.5 s.
+        three_on.show(three_on.timeline, Some(vec![span(SECOND * 3 / 2, None, 0)]));
+        assert_eq!(three_on.shown(false)?[0], ("Hello".to_owned(), 1.5, 2.5));
+        let ticks = |seconds: f64| (seconds * SECOND as f64).round() as i64;
+        let params = three_on.on(json!({ "cues": [
+            { "cue": 0, "start": ticks(1.5), "end": ticks(2.8) },
+            { "cue": 1, "start": ticks(3.0) + 1, "end": ticks(5.0) - 1 },
+        ] }));
+        three_on.session.execute("subtitle.placeCues", &params)?;
+        let in_file = [
+            ("Hello".to_owned(), 1.0, 2.8),
+            ("Again".to_owned(), 3.0, 5.0),
+        ];
+        assert_eq!(three_on.shown(true)?.get(..2), Some(&in_file[..]));
+        let placed = [
+            ("Hello".to_owned(), 1.5, 2.8),
+            ("Again".to_owned(), 3.0, 5.0),
+        ];
+        assert_eq!(three_on.shown(false)?.get(..2), Some(&placed[..]));
+        // The clip let out.
+        three_on.show(three_on.timeline, Some(Vec::new()));
+        assert_eq!(three_on.shown(false)?.get(..2), Some(&in_file[..]));
+        Ok(())
+    }
+
+    /// M6.1685: past four and a half hours a time that went through seconds and back is a tick off. The Subtitle Clip
+    /// sheet's Duration that takes a subtitle up to the next one ends it where the next one starts: it was refused (the
+    /// subtitle would run into another one).
+    #[test]
+    fn a_time_a_tick_off_where_the_next_subtitle_starts_is_that_time() -> Result<(), Box<dyn Error>>
+    {
+        let through_seconds =
+            |ticks: i64| ((ticks as f64 / SECOND as f64) * SECOND as f64).round() as i64;
+        let late = 16_384 * SECOND;
+        let offset = (0..10_000_i64)
+            .map(|step| late + step * 7_919)
+            .find(|offset| through_seconds(3 * SECOND + offset) == 3 * SECOND + offset + 1)
+            .ok_or("no time a tick off")?;
+        let dir = disccraft_test_support::TempDir::new("engine-subtitle-place-late")?;
+        let mut three_on = Three::new(&dir)?;
+        three_on.show(three_on.timeline, Some(vec![span(0, None, offset)]));
+        // Hello as long as it takes it to Again, as the sheet gives it.
+        let params = three_on.on(json!({ "cues": [{
+            "cue": 0,
+            "start": through_seconds(SECOND + offset),
+            "end": through_seconds(3 * SECOND + offset),
+        }] }));
+        three_on.session.execute("subtitle.placeCues", &params)?;
+        let in_file = [
+            ("Hello".to_owned(), 1.0, 3.0),
+            ("Again".to_owned(), 3.0, 5.0),
+        ];
+        assert_eq!(three_on.shown(true)?.get(..2), Some(&in_file[..]));
+        Ok(())
     }
 
     /// M6.1242: Encore's subtitle tracks are each their own. An edit on a track whose file another track shows too (a

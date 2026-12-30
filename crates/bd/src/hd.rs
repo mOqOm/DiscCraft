@@ -14,9 +14,13 @@ use disccraft_project::{Project, TimelineId};
 use disccraft_transcode::h264_hrd::{self, Hrd, Made, Unfixed};
 use disccraft_transcode::h264_joins::{self, Joint};
 use disccraft_transcode::hd::{
-    AccessUnit, HdCodec, HdOptions, HdPart, file_fits_the_buffer, keep_h264_to_the_buffer,
-    read_h264_index, transcode_h264_part,
+    AccessUnit, HdCodec, HdOptions, HdPart, HdStep, file_fits_the_buffer, keep_h264_to_the_buffer,
+    read_h264_index, room_to_make_again, room_to_make_again_bytes, transcode_h264_part_told,
 };
+
+/// M6.1671: what follows a step's name (a file's, [`clips_encoded`]) while its video is encoded again to keep to its bit
+/// rate (`disccraft_transcode::hd::HdStep::Again`): the window says so ("Transcoding … again to keep to its bit rate").
+pub const STEP_AGAIN: &str = "\u{1f}again";
 
 /// Ticks in a second (the project's time base).
 const TICKS_PER_SECOND: i64 = 254_016_000_000;
@@ -468,6 +472,11 @@ pub(crate) struct HdTitle {
     /// M6.1396: which of `streams` have pictures decoded at other times than they had in their own clip, for the clip
     /// behind them ([`join_hd_clips_moved`]); none where it is not known.
     pub(crate) moved: Vec<bool>,
+    /// M6.1650: the files of its black in the cache (each stream and its index: [`black_part`]).
+    pub(crate) black: Vec<PathBuf>,
+    /// M6.1679: its clips whose video came out over its bit rate and was not encoded again to keep to it, the cache's drive
+    /// having no room for it ([`encoded_told`]).
+    pub(crate) kept_over: Vec<crate::KeptOver>,
 }
 
 impl HdTitle {
@@ -888,18 +897,19 @@ pub(crate) fn hd_titles(
 }
 
 /// M6.1097: the HD video of every title is made, several side by side as in a build, for the build that finds it in the cache.
+/// M6.1655: each title's, as [`hd_titles`] (for the notes of its black).
 pub(crate) fn encode_titles(
     project: &Project,
     titles: &[TitleStreams],
     cache_dir: &Path,
     budget: Option<&disccraft_dvd::HdBudget>,
     progress: &mut dyn FnMut(&str, f32),
-) -> Result<(), BdError> {
+) -> Result<Vec<Option<HdTitle>>, BdError> {
     let made = |title: &TitleStreams, progress: &mut dyn FnMut(&str, f32)| {
         let rates = title_rates(project, title, budget);
-        hd_title(project, title, cache_dir, rates, progress).map(|_| ())
+        hd_title(project, title, cache_dir, rates, progress)
     };
-    several_titles(project, titles, &made, progress).map(|_| ())
+    several_titles(project, titles, &made, progress)
 }
 
 /// What `made` makes of each of the `titles`, several at a time.
@@ -1000,6 +1010,8 @@ pub(crate) fn hd_title(
                 places: None,
                 clips: Vec::new(),
                 moved: Vec::new(),
+                black: Vec::new(),
+                kept_over: Vec::new(),
             }));
         }
     };
@@ -1051,7 +1063,7 @@ pub(crate) fn hd_title(
     // `None` in `encodes`). [`on_chapters`] makes it, once, with a group of pictures at each chapter in it: it was made whole
     // here first, and made again in pieces when a chapter was in it.
     let mut blacks = std::collections::BTreeMap::new();
-    let (parts, title_codec) = {
+    let (parts, title_codec, kept_over) = {
         let mut parts = Vec::with_capacity(videos.len());
         let mut to_encode = Vec::new();
         let mut title_codec = options.codec;
@@ -1207,6 +1219,7 @@ pub(crate) fn hd_title(
             // (What it is made of, once the title's other clips are known.)
             to_encode.push(ToEncode {
                 part: parts.len(),
+                name: asset.name.clone(),
                 encode: encode.clone(),
                 files: (es.clone(), index, scan),
                 own: HdPart {
@@ -1234,12 +1247,17 @@ pub(crate) fn hd_title(
                 parts.push(to_be_black());
             }
         }
-        for (clip, units) in to_encode.iter().zip(clips_encoded(&to_encode, progress)?) {
+        let mut kept_over = Vec::new();
+        for (clip, (units, over)) in to_encode.iter().zip(clips_encoded(&to_encode, progress)?) {
+            // M6.1679: what came out over its rate and was not made again, for want of room.
+            if over {
+                kept_over.push(kept_over_of(TimelineId(id), clip, &units));
+            }
             if let Some((_, made)) = parts.get_mut(clip.part) {
                 *made = units;
             }
         }
-        (parts, title_codec)
+        (parts, title_codec, kept_over)
     };
     // The clips and gaps one after another. Each is read from its own cache file as the clip is written: hours
     // of video are never held in memory, nor written a second time as one file.
@@ -1297,12 +1315,13 @@ pub(crate) fn hd_title(
         rate: title_rate(project, video_format),
         options: &made_options,
     };
+    let mut black = Vec::new();
     let pieces = on_chapters(
         parts,
         (&encodes, &starts, &blacks),
         &chapters,
         &made,
-        progress,
+        (progress, &mut black),
     )?;
     // M6.1030: and the joins in the player's buffer in time.
     let parts = in_time(pieces, &made, progress)?;
@@ -1346,6 +1365,8 @@ pub(crate) fn hd_title(
         places,
         clips,
         moved,
+        black,
+        kept_over,
     }))
 }
 
@@ -1372,6 +1393,8 @@ fn in_coding(
 struct ToEncode {
     /// Which of the title's parts it is.
     part: usize,
+    /// M6.1679: the clip's name.
+    name: String,
     encode: Encode,
     /// The cache files: the stream, its index, and where its scan is kept.
     files: (PathBuf, PathBuf, Option<PathBuf>),
@@ -1381,11 +1404,12 @@ struct ToEncode {
 
 /// The access units of the `clips` of a title, each encoded unless it is in the cache. M6.1097: several at a time, but for
 /// those that fill the computer by themselves: these are made one after the other (a build that is stopped then has most of
-/// them in the cache).
+/// them in the cache). M6.1679: with whether each came out over its bit rate and was not encoded again to keep to it, the
+/// drive having no room for it ([`encoded_told`]).
 fn clips_encoded(
     clips: &[ToEncode],
     progress: &mut dyn FnMut(&str, f32),
-) -> Result<Vec<Vec<AccessUnit>>, BdError> {
+) -> Result<Vec<(Vec<AccessUnit>, bool)>, BdError> {
     let alone = |clip: &ToEncode| {
         let (es, index, _) = &clip.files;
         !(es.is_file() && index.is_file())
@@ -1399,7 +1423,8 @@ fn clips_encoded(
         (0..clips.len()).partition(|clip| clips.get(*clip).is_some_and(alone));
     // How far each is, as a share of those with its label: clips of one file are one step of the build.
     let mut steps = Steps::of(clips);
-    let mut made: Vec<Vec<AccessUnit>> = clips.iter().map(|_| Vec::new()).collect();
+    let mut made: Vec<(Vec<AccessUnit>, bool)> =
+        clips.iter().map(|_| (Vec::new(), false)).collect();
     for (numbers, at_a_time) in [
         (short, disccraft_transcode::hd::encodes_at_a_time()),
         (long, 1),
@@ -1412,23 +1437,28 @@ fn clips_encoded(
             &|clip, report| {
                 let (es, index, scan) = &clip.files;
                 let mut told = false;
-                let units = encoded(
+                let made = encoded_told(
                     &clip.encode.source,
                     (es, index, scan.as_deref()),
                     (&clip.encode.options, &clip.own),
-                    &mut |fraction| {
+                    &mut |fraction, step| {
                         told = true;
-                        report((fraction, true));
+                        report((fraction, true, step == HdStep::Again));
                     },
                 )?;
-                report((1.0, told));
-                Ok(units)
+                report((1.0, told, false));
+                Ok(made)
             },
-            &mut |clip, (fraction, told)| {
+            &mut |clip, (fraction, told, again)| {
                 if let Some(clip) = numbers.get(clip)
-                    && let Some((label, fraction)) = steps.told(*clip, fraction, told)
+                    && let Some((label, fraction, again)) =
+                        steps.told(*clip, (fraction, again), told)
                 {
-                    progress(label, fraction);
+                    if again {
+                        progress(&format!("{label}{STEP_AGAIN}"), fraction);
+                    } else {
+                        progress(label, fraction);
+                    }
                 }
             },
         )?;
@@ -1447,6 +1477,8 @@ struct Steps<'a> {
     clips: Vec<(&'a str, f64, f64)>,
     /// The labels that something was told of.
     begun: std::collections::BTreeSet<&'a str>,
+    /// M6.1671: the clips that are being encoded again to keep to their bit rate.
+    again: std::collections::BTreeSet<usize>,
 }
 
 impl<'a> Steps<'a> {
@@ -1467,15 +1499,27 @@ impl<'a> Steps<'a> {
         Self {
             clips: clips.collect(),
             begun: std::collections::BTreeSet::new(),
+            again: std::collections::BTreeSet::new(),
         }
     }
 
-    /// Clip number `clip` is so far: what there is to say of it, its label and how far all the clips with it are. Nothing of
-    /// a clip that was in the cache (not `told`), when nothing was said of the others.
-    fn told(&mut self, clip: usize, fraction: f32, told: bool) -> Option<(&'a str, f32)> {
+    /// Clip number `clip` is so far (`fraction`), and is being encoded `again` to keep to its bit rate or not: what there
+    /// is to say of it, its label, how far all the clips with it are and whether one of them is being encoded again.
+    /// Nothing of a clip that was in the cache (not `told`), when nothing was said of the others.
+    fn told(
+        &mut self,
+        clip: usize,
+        (fraction, again): (f32, bool),
+        told: bool,
+    ) -> Option<(&'a str, f32, bool)> {
         let (label, _, done) = self.clips.get_mut(clip)?;
         *done = done.max(f64::from(fraction));
         let label = *label;
+        if again {
+            let _ = self.again.insert(clip);
+        } else {
+            let _ = self.again.remove(&clip);
+        }
         if told {
             let _ = self.begun.insert(label);
         } else if !self.begun.contains(label) {
@@ -1484,7 +1528,12 @@ impl<'a> Steps<'a> {
         let same = || self.clips.iter().filter(|(other, ..)| *other == label);
         let done: f64 = same().map(|(_, pictures, done)| pictures * done).sum();
         let all: f64 = same().map(|(_, pictures, _)| pictures).sum();
-        Some((label, (done / all.max(1.0)) as f32))
+        let again = self.again.iter().any(|clip| {
+            self.clips
+                .get(*clip)
+                .is_some_and(|(other, ..)| *other == label)
+        });
+        Some((label, (done / all.max(1.0)) as f32, again))
     }
 }
 
@@ -1724,10 +1773,24 @@ fn pictures_of(clip: &disccraft_dvd::TrimmedClip, rate: (u32, u32)) -> u64 {
 /// are there: its access units.
 pub(crate) fn encoded(
     source: &Path,
-    (es, index, scan): (&Path, &Path, Option<&Path>),
-    (options, part): (&HdOptions, &HdPart),
+    files: (&Path, &Path, Option<&Path>),
+    with: (&HdOptions, &HdPart),
     progress: &mut dyn FnMut(f32),
 ) -> Result<Vec<AccessUnit>, BdError> {
+    encoded_told(source, files, with, &mut |fraction, _| progress(fraction)).map(|(units, _)| units)
+}
+
+/// [`encoded`], telling with how far it is what the encode does (M6.1671: [`HdStep::Again`] while it is made again to keep
+/// to its bit rate). M6.1679: and whether its video came out over its bit rate and was not made again to keep to it, as
+/// the drive had no room for it ([`HdStep::KeptOver`]): marked so beside it ([`kept_over_mark`]), it is made again by a
+/// later build once the drive has the room ([`room_to_make_again`]), and told by each build until then (it was kept in
+/// the cache as it came out, and no build made it again or told of it).
+fn encoded_told(
+    source: &Path,
+    (es, index, scan): (&Path, &Path, Option<&Path>),
+    (options, part): (&HdOptions, &HdPart),
+    progress: &mut dyn FnMut(f32, HdStep),
+) -> Result<(Vec<AccessUnit>, bool), BdError> {
     let lock = making(es);
     let _made_alone = lock
         .lock()
@@ -1742,18 +1805,66 @@ pub(crate) fn encoded(
         disccraft_project::finish_file(&index_part, index).map_err(|error| io_error(index, error))
     };
     let units = || read_h264_index(index).map_err(|error| BdError::Prepare(error.to_string()));
-    if !(es.is_file() && index.is_file()) || fills_a_larger_buffer(es, index) {
+    let mark = kept_over_mark(es);
+    let cached = es.is_file() && index.is_file();
+    // M6.1679: kept over its rate for want of room before, and the drive has the room now: made again, the one kept taken
+    // away first (as it would have been, so the drive is asked for the room of one more stream, as then).
+    // (M6.1689: as large as it came out first, where that was made again smaller and over still: so it is encoded again.)
+    let again = cached
+        && mark.is_file()
+        && read_h264_index(index).is_ok_and(|made| {
+            room_to_make_again(
+                es,
+                first_of(&mark),
+                frames_of(&made, (options.fps_num, options.fps_den)),
+                options,
+            )
+        });
+    if again {
+        let _ = std::fs::remove_file(es);
+        let _ = std::fs::remove_file(index);
+    }
+    if !cached || again || fills_a_larger_buffer(es, index) {
         if let Some(cache_dir) = es.parent() {
             std::fs::create_dir_all(cache_dir).map_err(|error| io_error(cache_dir, error))?;
         }
-        let _ = transcode_h264_part(source, out, options, part, scan, progress)
-            .map_err(|error| BdError::Prepare(error.to_string()))?;
-        in_place()?;
-        return units();
+        let _ = std::fs::remove_file(&mark);
+        // M6.1671: an encode that failed or was stopped leaves no part of its own behind (a stop in a pass made again for
+        // coming out over the bit rate left the whole first one, the size of the video, until a build a minute later).
+        // M6.1689: and how large it came out where it was first found over its rate: told as made again (or kept over)
+        // while that is the stream there.
+        let (mut kept_over, mut first) = (false, None);
+        let made =
+            transcode_h264_part_told(source, out, options, part, scan, &mut |fraction, step| {
+                if step != HdStep::Encoding && first.is_none() {
+                    first = std::fs::metadata(&es_part).ok().map(|meta| meta.len());
+                }
+                if step == HdStep::KeptOver {
+                    kept_over = true;
+                } else {
+                    progress(fraction, step);
+                }
+            })
+            .map_err(|error| BdError::Prepare(error.to_string()))
+            .and_then(|_| in_place());
+        if let Err(error) = made {
+            let _ = std::fs::remove_file(&es_part);
+            let _ = std::fs::remove_file(&index_part);
+            return Err(error);
+        }
+        // (Told by this build without the mark, if it cannot be written.) M6.1689: with how large it came out first.
+        if kept_over {
+            let _ = std::fs::write(
+                &mark,
+                first.map(|bytes| bytes.to_string()).unwrap_or_default(),
+            );
+        }
+        return Ok((units()?, kept_over));
     }
+    let kept_over = mark.is_file();
     let made = units()?;
     if file_fits_the_buffer(es, &made, options) {
-        return Ok(made);
+        return Ok((made, kept_over));
     }
     // M6.1028: an encode from before M6.1027 with pictures a player gets late: those are encoded again. Under other names
     // meanwhile: a build that ends there leaves no half of one in the cache.
@@ -1766,8 +1877,51 @@ pub(crate) fn encoded(
         Err(error) if disccraft_transcode::stop_requested() => {
             Err(BdError::Prepare(error.to_string()))
         }
-        Ok(false) => Ok(made),
-        Ok(true) | Err(_) => units(),
+        Ok(false) => Ok((made, kept_over)),
+        Ok(true) | Err(_) => Ok((units()?, kept_over)),
+    }
+}
+
+/// M6.1679: the mark beside the cache's stream `es` of a video kept over its bit rate for want of room
+/// ([`encoded_told`]): named as the stream up to its first `.`, so the cache keeps it while the stream is used and takes
+/// it away with it. M6.1689: it holds the bytes the stream came out as where it was first found over its rate
+/// ([`first_of`]).
+fn kept_over_mark(es: &Path) -> PathBuf {
+    es.with_extension("over")
+}
+
+/// M6.1689: the bytes the stream of the mark `mark` ([`kept_over_mark`]) came out as where it was first found over its rate,
+/// before a pass made it again (`disccraft_transcode::hd::room_to_make_again_bytes`); `None` without (an empty mark, of
+/// M6.1679: the stream as it is).
+fn first_of(mark: &Path) -> Option<u64> {
+    std::fs::read_to_string(mark)
+        .ok()
+        .and_then(|text| text.trim().parse().ok())
+}
+
+/// M6.1679: what is said of `clip`, of `timeline`, whose video of `units` was kept over its bit rate.
+fn kept_over_of(timeline: TimelineId, clip: &ToEncode, units: &[AccessUnit]) -> crate::KeptOver {
+    let options = &clip.encode.options;
+    let bytes = std::fs::metadata(&clip.files.0).map_or(0, |meta| meta.len());
+    let frames = frames_of(units, (options.fps_num, options.fps_den));
+    let seconds = frames as f64 * f64::from(options.fps_den) / f64::from(options.fps_num.max(1));
+    // `as` saturates.
+    let made_kbps = if seconds > 0.0 {
+        (bytes as f64 * 8.0 / seconds / 1000.0).round() as u32
+    } else {
+        0
+    };
+    crate::KeptOver {
+        timeline,
+        clip: clip.name.clone(),
+        made_kbps,
+        target_kbps: options.target_kbps,
+        room: room_to_make_again_bytes(
+            &clip.files.0,
+            first_of(&kept_over_mark(&clip.files.0)),
+            frames,
+            options,
+        ),
     }
 }
 
@@ -2161,11 +2315,12 @@ fn clip_pictures(
             followed: clip.saturating_add(1) < videos.len(),
             ..ClipPictures::default()
         };
-        let pictures_seconds = project
-            .assets
-            .get(video)
-            .and_then(|asset| disccraft_transcode::probe_video(&asset.media_file()).ok())
-            .map(|probe| probe.seconds);
+        // (M6.1650: the black a timeline of sound alone was given is as long as its black, and is not written.)
+        let pictures_seconds = project.assets.get(video).and_then(|asset| {
+            let media = asset.media_file();
+            disccraft_dvd::built_black_seconds(&media)
+                .or_else(|| Some(disccraft_transcode::probe_video(&media).ok()?.seconds))
+        });
         // M6.1393: a QuickTime movie whose sound plays on after its pictures is shown as long as its sound, its last
         // picture held (as Encore CS6's clip of it is): its encode makes as many pictures, and one that goes on the disc as
         // it is has those after its own encoded ([`Room::held`]).
@@ -2985,11 +3140,53 @@ mod pinned;
 
 #[cfg(test)]
 mod tests {
-    use super::{ClipPictures, HdSource, HdTitle, Room, coding, coding_of, kind, kind_of, options};
+    use super::{
+        ClipPictures, HdSource, HdTitle, Room, Steps, coding, coding_of, kind, kind_of, options,
+    };
     use disccraft_bdmv::StreamCoding;
     use disccraft_m2tsmux::StreamKind;
     use disccraft_project::{BdCodec, BdVideo};
     use disccraft_transcode::hd::HdCodec;
+
+    /// M6.1671: a file's step says it is encoded again while one of its clips is, and no longer once that clip is done,
+    /// how far it is counted as before (the clips' pictures).
+    #[test]
+    fn a_step_says_it_is_encoded_again_while_a_clip_of_it_is() {
+        let mut steps = Steps {
+            clips: vec![
+                ("HD: a", 300.0, 0.0),
+                ("HD: a", 100.0, 0.0),
+                ("HD: b", 50.0, 0.0),
+            ],
+            begun: std::collections::BTreeSet::new(),
+            again: std::collections::BTreeSet::new(),
+        };
+        assert_eq!(
+            steps.told(0, (0.5, false), true),
+            Some(("HD: a", 0.375, false))
+        );
+        assert_eq!(
+            steps.told(0, (0.75, true), true),
+            Some(("HD: a", 0.5625, true))
+        );
+        // The other clip of the file, and another file's, while it is.
+        assert_eq!(
+            steps.told(1, (0.5, false), true),
+            Some(("HD: a", 0.6875, true))
+        );
+        assert_eq!(
+            steps.told(2, (0.5, false), true),
+            Some(("HD: b", 0.5, false))
+        );
+        assert_eq!(
+            steps.told(0, (1.0, false), true),
+            Some(("HD: a", 0.875, false))
+        );
+        assert_eq!(
+            steps.told(1, (1.0, false), true),
+            Some(("HD: a", 1.0, false))
+        );
+    }
 
     #[test]
     fn h264_that_went_on_a_1080i_disc_as_it_is_is_declared_h264() {
@@ -3022,6 +3219,8 @@ mod tests {
             places: None,
             clips: Vec::new(),
             moved: Vec::new(),
+            black: Vec::new(),
+            kept_over: Vec::new(),
         }
     }
 
@@ -3344,6 +3543,100 @@ mod tests {
         ] {
             assert_eq!(read(sources, codec), [coded(41, 0x80), coded(41, tick)]);
         }
+    }
+
+    /// The room of the drive of the folders named so, as the test says; the others' is not told (nothing is held back there).
+    static FREE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+    fn free(folder: &std::path::Path) -> Option<u64> {
+        folder
+            .ends_with("kept-over-first")
+            .then(|| FREE.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    /// M6.1689: a video kept over its bit rate for want of room after a pass made it again smaller, over still (the drive's
+    /// room fell meanwhile: other clips converted beside it), is encoded again from its start only once the drive has the
+    /// room for it as large as it came out first, and what that is larger than the one in the cache, and that is what is
+    /// said. Before, the room of the one in the cache was said and asked for: a drive given it took that one away, encoded
+    /// it as large as it came out first, had no room to make it again, and kept it so, larger than the one taken away.
+    #[test]
+    fn video_kept_over_after_it_was_made_again_asks_for_the_room_to_encode_it_from_its_start() {
+        use disccraft_transcode::hd::{AccessUnit, HdPart, write_h264_index};
+        disccraft_transcode::hd::set_free_room(free);
+        let dir = disccraft_test_support::TempDir::new("bd-hd-kept-over-first").unwrap();
+        let cache = dir.join("kept-over-first");
+        std::fs::create_dir_all(&cache).unwrap();
+        let (es, index) = (cache.join("clip.h264"), cache.join("clip.idx"));
+        let options = super::options(BdCodec::H264, BdVideo::Hd720p59, (3_500, 24_000)).unwrap();
+        // A second of 720p 59.94 at 3.5 Mbit/s: 437,937 bytes (the cache's stream 1.3 times that, the first pass 1.6).
+        let frames = 60_u64;
+        let target = frames * 3_500_000 * 1001 / 60_000 / 8;
+        let (now, first) = (target * 13 / 10, target * 16 / 10);
+        let len = u32::try_from(now / frames).unwrap();
+        let units: Vec<AccessUnit> = (0..frames)
+            .map(|at| AccessUnit {
+                offset: at * u64::from(len),
+                len,
+                pts: 0,
+                dts: 0,
+                keyframe: at % 30 == 0,
+            })
+            .collect();
+        let cached = || {
+            std::fs::write(&es, vec![0_u8; (u64::from(len) * frames) as usize]).unwrap();
+            write_h264_index(&index, &units).unwrap();
+            std::fs::write(super::kept_over_mark(&es), first.to_string()).unwrap();
+        };
+        cached();
+        let clip = super::ToEncode {
+            part: 0,
+            name: "noise.mp4".to_owned(),
+            encode: crate::chapter_gops::Encode {
+                // (Not there: what is encoded again fails.)
+                source: dir.join("noise.mp4"),
+                from: disccraft_project::Tick(0),
+                options: options.clone(),
+                coding: (
+                    0,
+                    disccraft_transcode::Rendering::default(),
+                    disccraft_transcode::RateMode::Vbr,
+                    disccraft_transcode::hd::HdPreset::default(),
+                ),
+                label: String::new(),
+            },
+            files: (es.clone(), index.clone(), None),
+            own: HdPart::default(),
+        };
+        // As large as it came out first, and the 0.3 of the target it is larger than the one in the cache.
+        let room = super::kept_over_of(disccraft_project::TimelineId(1), &clip, &units).room;
+        assert_eq!(room, first + (first - u64::from(len) * frames), "{target}");
+        let encode = || {
+            super::encoded_told(
+                &clip.encode.source,
+                (&es, &index, None),
+                (&options, &HdPart::default()),
+                &mut |_, _| {},
+            )
+        };
+        // A byte less: used as it is, and kept over still.
+        FREE.store(room - 1, std::sync::atomic::Ordering::Relaxed);
+        let used = encode().map(|(made, over)| (made.len(), over));
+        assert_eq!(
+            used.ok(),
+            Some((units.len(), true)),
+            "encoded again with less room than it needs"
+        );
+        assert!(es.is_file() && super::kept_over_mark(&es).is_file());
+        // With it: taken away and encoded again (which fails here, the source not being there). (And a petabyte more: what
+        // the other tests' passes made again hold meanwhile is held back too.)
+        FREE.store(room + (1 << 50), std::sync::atomic::Ordering::Relaxed);
+        assert!(encode().is_err());
+        assert!(!es.exists() && !index.exists());
+        // A mark of M6.1679 (empty): the room of the stream as it is.
+        cached();
+        std::fs::write(super::kept_over_mark(&es), b"").unwrap();
+        let room = super::kept_over_of(disccraft_project::TimelineId(1), &clip, &units).room;
+        assert_eq!(room, u64::from(len) * frames);
     }
 
     /// M6.933: an encode in the cache that NVIDIA's encoder made for a buffer of 40 Mbit (its 1080p 23.976 at a constant

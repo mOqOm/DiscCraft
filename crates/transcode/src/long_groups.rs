@@ -243,7 +243,7 @@ pub fn long_groups(path: &Path) -> Arc<LongGroups> {
         /// More than the sequence header at its start.
         const HEAD: u64 = 64 << 10;
         let mut head = Vec::new();
-        if let Ok(file) = std::fs::File::open(path) {
+        if let Ok(file) = crate::read_trouble::open_file(path) {
             let _ = std::io::Read::read_to_end(&mut std::io::Read::take(file, HEAD), &mut head);
         }
         return know(path, of_groups(&groups, &head));

@@ -37,8 +37,9 @@ fn noisy(ffmpeg: &Path, name: &str, (size, rate): (&str, &str)) -> PathBuf {
     video
 }
 
-/// A project of one timeline of `video` for a disc of `kind` that holds `bytes`.
-fn project(video: &Path, kind: DiscKind, bytes: u64) -> Project {
+/// A project of one timeline of `video` for a disc of `kind` that holds `bytes`, that keeps `black` frames of black after its
+/// clip (M6.1605).
+fn project(video: &Path, kind: DiscKind, (bytes, black): (u64, u32)) -> Project {
     let mut project = Project::default();
     project.settings.kind = kind;
     if kind == DiscKind::BluRay {
@@ -46,7 +47,8 @@ fn project(video: &Path, kind: DiscKind, bytes: u64) -> Project {
     }
     project.settings.capacity = Capacity::Custom { bytes };
     let asset = project.add_asset(video).unwrap();
-    project.add_timeline(asset, None).unwrap();
+    let timeline = project.add_timeline(asset, None).unwrap();
+    project.timeline_mut(timeline).unwrap().end_gap = black;
     project
 }
 
@@ -103,7 +105,8 @@ fn nothing_is_taken_off_when_changed(project: &Project, copy: &Path, usual: (u64
     };
     let video = PathBuf::from(&project.assets[&asset].path);
     std::fs::copy(video, copy).unwrap();
-    let copied = self::project(copy, kind, capacity);
+    let black = project.timelines.values().next().unwrap().end_gap;
+    let copied = self::project(copy, kind, (capacity, black));
     for (changed, what) in [
         (&more, "another title"),
         (&larger, "a larger disc"),
@@ -124,10 +127,10 @@ fn nothing_is_taken_off_when_changed(project: &Project, copy: &Path, usual: (u64
 fn built_again_to_fit(
     video: &Path,
     kind: DiscKind,
-    capacity: u64,
+    (capacity, black): (u64, u32),
 ) -> (disccraft_build::DiscFit, [BuildReport; 4]) {
     let dir = TempDir::new("disc-fit").unwrap();
-    let project = project(video, kind, capacity);
+    let project = project(video, kind, (capacity, black));
     let (iso, cache) = (dir.join("disc.iso"), dir.join("cache"));
     let usual = estimate(&project);
     assert_eq!(usual.2, 0);
@@ -182,7 +185,7 @@ fn a_dvd_that_does_not_fit_is_built_again_to_fit() {
     };
     let video = noisy(&ffmpeg, "fit_noise_sd.mp4", ("720x480", "30000/1001"));
     // (A disc of 9 MB, whose file system and navigation take more than the estimate leaves them.)
-    let _ = built_again_to_fit(&video, DiscKind::Dvd, 9_000_000);
+    let _ = built_again_to_fit(&video, DiscKind::Dvd, (9_000_000, 0));
 }
 
 /// M6.1616: a Blu-ray in HD.
@@ -193,5 +196,70 @@ fn a_blu_ray_that_does_not_fit_is_built_again_to_fit() {
         return;
     };
     let video = noisy(&ffmpeg, "fit_noise_hd.mp4", ("1280x720", "60000/1001"));
-    let _ = built_again_to_fit(&video, DiscKind::BluRay, 12_000_000);
+    let _ = built_again_to_fit(&video, DiscKind::BluRay, (12_000_000, 0));
+}
+
+/// M6.1650: a Blu-ray in HD and a DVD whose titles go on in black after their video (50 seconds kept after the clip), which
+/// the estimate the plan is worked out of counts as the build makes it.
+#[test]
+fn a_disc_with_black_that_does_not_fit_is_built_again_to_fit() {
+    let Some(ffmpeg) = ffmpeg() else {
+        eprintln!("ffmpeg not found; skipping");
+        return;
+    };
+    let video = noisy(&ffmpeg, "fit_noise_hd.mp4", ("1280x720", "60000/1001"));
+    let _ = built_again_to_fit(&video, DiscKind::BluRay, (12_000_000, 1500));
+    let video = noisy(&ffmpeg, "fit_noise_sd.mp4", ("720x480", "30000/1001"));
+    let _ = built_again_to_fit(&video, DiscKind::Dvd, (9_000_000, 1500));
+}
+
+/// M6.1658: an SD Blu-ray whose one title is made in HD (its clip shown in 720p: M6.1321) had no plan: the SD titles'
+/// estimate converts nothing (`Estimate::transcode_seconds` 0), and the HD titles' rate, which the budget of the SD titles
+/// shares the disc with, was not looked at. It has one now, and says the HD titles' rates (of a 20 MB disc of a clip of 10
+/// seconds, which came out 0.76 MB larger, 14.5 Mbit/s and 13.5).
+#[test]
+fn an_sd_blu_ray_of_an_hd_title_that_does_not_fit_is_built_again_to_fit() {
+    let Some(ffmpeg) = ffmpeg() else {
+        eprintln!("ffmpeg not found; skipping");
+        return;
+    };
+    let video = noisy(&ffmpeg, "fit_noise_hd.mp4", ("1280x720", "60000/1001"));
+    let dir = TempDir::new("disc-fit-hd-on-sd").unwrap();
+    let mut project = project(&video, DiscKind::BluRay, (20_000_000, 0));
+    project.settings.bd_video = BdVideo::Sd;
+    for asset in project.assets.values_mut() {
+        asset.bluray_video = Some(BdVideo::Hd720p59);
+    }
+    let timeline = project.timelines.values().next().unwrap();
+    assert!(disccraft_dvd::hd_on_sd(&project, timeline));
+    let rate = |project: &Project| {
+        let budget = disccraft_dvd::hd_budget(project).unwrap().unwrap();
+        budget.target_kbps * 1000
+    };
+    let usual = rate(&project);
+    assert_eq!(estimate(&project).2, 0);
+    let (iso, cache) = (dir.join("disc.iso"), dir.join("cache"));
+    let (first, converted) = built(&project, &iso, &cache);
+    assert!(converted && too_large(&first), "{first:?}");
+    assert!(first.over_bytes > 0, "{first:?}");
+    let fit = first.fit.clone().expect("lower rates that fit");
+    assert!(fit.taken_off > first.over_bytes, "{fit:?}");
+    assert_eq!(fit.bitrate_before, usual, "{fit:?}");
+    assert!(fit.bitrate_after < fit.bitrate_before, "{fit:?}");
+
+    fit.remember();
+    assert_eq!(rate(&project), fit.bitrate_after);
+    assert_eq!(estimate(&project).2, fit.taken_off);
+    let (fitted, converted) = built(&project, &iso, &cache);
+    assert!(converted, "the video is converted at the lower rate");
+    assert!(!too_large(&fitted) && fitted.over_bytes == 0, "{fitted:?}");
+    assert!(
+        fitted.total_bytes <= 20_000_000 && fitted.fit.is_none(),
+        "{fitted:?}"
+    );
+    let (again, converted) = built(&project, &iso, &cache);
+    assert!(!converted, "converted again");
+    assert_eq!(again.total_bytes, fitted.total_bytes);
+    assert!(disccraft_dvd::forget_fit(&project));
+    assert_eq!(rate(&project), usual);
 }

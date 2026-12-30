@@ -550,22 +550,23 @@ in slideshows and in menus.
   or renamed a whole folder, show it one file: it also finds the others that stood beside it in the same arrangement
   (other assets, subtitle pictures, located transcoded files, the ROM content folder, the disc label). Files still in
   their old place are left alone. The file shown must be of the asset's kind (a video for a video, a sound for a sound,
-  a picture for a picture); another kind is refused and the asset stays as it was. A file of another length leaves the
-  timelines as they were, as in Encore: each clip of the asset keeps its place, its In point and its length, and what
-  comes after it (the next video clips, the audio clips, the chapters, the subtitles) stays where it is. Where a shorter
-  file ends, its clip plays black and silence up to the next clip, and **Shorter File** names the timelines with
-  chapters now on that black, and those with clips that have nothing left to play (their In point is past the new end:
-  the project check names such a clip and it stops the build, so undo, or show another file). A timeline's last video
-  clip keeps its length too: the title goes on in black to where the clip ended, and the clip reaches to the end of that
-  black in the Timeline Viewer (dark, with lines across it; drag the clip's out edge in to take the black off, 6.3). A
-  shorter sound keeps the length of a title it made longer than its video, or of a timeline of sound alone, the same way:
-  its audio clip reaches to where it ended, the black after its sound drawn so on the clip, and the black goes and moves
-  with the clip (6.3).
-  Of a longer file, the clip plays as much as it did (one that had nothing left to play plays again where it was, up to
-  the next clip), and the status bar says that the rest of it is not used. The last clip and a sound that a shorter file
-  left so play the file they had whole again; a clip with another after it plays as much as the shorter file did, and
-  black after it (**Edit ▸ Undo** gives it back). **Edit ▸ Undo** puts it all back at once. A sound with another number
-  of channels is taken too (Encore refuses it). **Show in Explorer** is also available.
+  a picture for a picture); another kind is refused and the asset stays as it was. As in Encore, an asset still named
+  after its file takes the name of the file shown (its timelines, slideshows and slides keep theirs), and one you
+  renamed keeps its name. A file of another length leaves the timelines as they were, as in Encore: each clip of the
+  asset keeps its place, its In point and its length, and what comes after it (the next video clips, the audio clips,
+  the chapters, the subtitles) stays where it is. Where a shorter file ends, its clip plays black and silence up to the
+  next clip, and **Shorter File** names the timelines with chapters now on that black, and those with clips that have
+  nothing left to play (their In point is past the new end: the project check names such a clip and it stops the build,
+  so undo, or show another file). A timeline's last video clip keeps its length too: the title goes on in black to where
+  the clip ended, and the clip reaches to the end of that black in the Timeline Viewer (dark, with lines across it; drag
+  the clip's out edge in to take the black off, 6.3). A shorter sound keeps the length of a title it made longer than
+  its video, or of a timeline of sound alone, the same way: its audio clip reaches to where it ended, the black after
+  its sound drawn so on the clip, and the black goes and moves with the clip (6.3). Of a longer file, the clip plays as
+  much as it did (one that had nothing left to play plays again where it was, up to the next clip), and the status bar
+  says that the rest of it is not used. The last clip and a sound that a shorter file left so play the file they had
+  whole again; a clip with another after it plays as much as the shorter file did, and black after it (**Edit ▸ Undo**
+  gives it back). **Edit ▸ Undo** puts it all back at once. A sound with another number of channels is taken too (Encore
+  refuses it). **Show in Explorer** is also available.
 - Files that go while the project is open (a USB stick pulled out, a network drive gone, a folder moved) turn offline by
   themselves, and back once they are there again. DiscCraft looks when its window comes to the front, and every five
   seconds while one is missing or another program has it open.
@@ -588,8 +589,10 @@ Conversion runs in the background, allowing you to continue editing. When finish
 > - **Revert to Original**: Discards completed conversions and returns status to **Untranscoded** (recreated by the next
 >   build or Transcode Now).
 > - **File ▸ Transcode ▸ Transcode All**: Pre-completes all conversions required for the project's build.
-> - **File ▸ Render ▸ Project / Motion Menu / Slideshow**: Pre-creates images for each in the build cache. Changing the
->   project requires recreating motion menus. HD Blu-ray motion menus are created at that HD size.
+> - **File ▸ Render ▸ Project / Motion Menu / Slideshow**: Pre-creates images for each in the build cache. A motion
+>   menu is made again only when what its video is made of changes (its pictures, how many there are, or how they are
+>   coded for the disc); after another change to the project, the next build or render draws its pictures and takes
+>   the one made of them before. HD Blu-ray motion menus are created at that HD size.
 > - **File ▸ Locate Transcoded File ▸ DVD… / Blu-ray…** (also available via right-click on video): Links files converted
 >   by other software to the video. Select the video (MPEG-2 like `.m2v` for DVD) and then audio (`.ac3`, `.wav`, etc.;
 >   cancel if none). Builds of that type use these files instead of the original assets, so the originals are not
@@ -884,6 +887,13 @@ timeline). Leaving an input field or pressing Enter writes that item immediately
   (Ctrl+D) menus (per page), timelines, slideshows, playlists, and chapter playlists. As in Encore, a duplicate is named
   **‹name› copy** (**‹name› copy 2** and so on when that name is taken) and is placed in the same folder. Links to other
   items remain unchanged; links to itself point to the duplicate.
+- **Paste** makes the copy with the Project panel in use only. With the Menu Viewer in use (click its empty area
+  first), it puts the row copied last on the menu there instead, as in Encore and as dragging it onto the menu does: a
+  timeline, menu (the menu itself too), slideshow, playlist or chapter playlist makes a button that plays it, where the
+  Library's **Place** puts one ([9.1](09-menus.md#91-how-to-create-them)), and no copy of it. **Copy** keeps an asset
+  too: there a video makes a new timeline of it and a button that plays it, a sound becomes the menu's audio, and a
+  picture is placed in the middle at its own size. In the Project panel **Paste** is grey for an asset, and with the
+  Timeline Viewer in use it is grey for a copied item. **Duplicate** makes a copy wherever you are.
 - New items are named as in Encore: an empty timeline **Untitled Timeline**, a timeline of a file the file's name, a
   slideshow **Untitled Slideshow**, a chapter playlist **‹timeline› Chapter Playlist**, a playlist **Untitled Playlist**,
   a folder **Untitled Folder**, a menu the name of the Library's default menu it is made from (**Plain Dark**; an empty one

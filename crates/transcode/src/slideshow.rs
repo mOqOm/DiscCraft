@@ -478,6 +478,254 @@ pub fn render_slideshow_hd(
     Ok(total_frames)
 }
 
+/// M6.1658: what a show's pictures are made of, for what they may take of a disc before they are coded ([`show_room`],
+/// [`show_room_hd`]): its groups of pictures, those of the black after its slides, and the frames that change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShowRoom {
+    /// The show's frames.
+    pub frames: u64,
+    /// Its frames a second.
+    pub fps: (u64, u64),
+    /// The most frames of a group of pictures (one starts on each slide's first frame).
+    pub longest: u64,
+    /// The groups of pictures of its slides: of each, its frames in groups of [`ShowRoom::longest`].
+    pub groups: u64,
+    /// The groups of the black after its last slide ([`SlideInput::black`]).
+    pub black_groups: u64,
+    /// The frames of its transitions.
+    pub turning: u64,
+    /// The frames of its slides that pan or zoom (out of the transitions), and how many such slides it has.
+    pub panning: (u64, u64),
+    /// The most bytes a group of a picture held still takes, whatever the picture and the rate; `None`: as much as the
+    /// rate gives it ([`still_group_bytes`]).
+    pub still_group: Option<u64>,
+    /// At a rate that gives a group less than [`ShowRoom::still_group`], the most a group of a held picture takes of what
+    /// the rate gives it, per mille (H.264's encoder keeps near its rate there); `None`: [`ShowRoom::still_group`] at any
+    /// rate (SD MPEG-2's took up to 2.7 times what the rate gave it at 1.17 Mbit/s, within its VBV buffer).
+    pub rate_share: Option<u64>,
+    /// The groups counted more for the start of the show (SD MPEG-2's second group came out larger than the others).
+    pub start_groups: u64,
+    /// The most bytes a group of the black takes.
+    pub black_group: u64,
+}
+
+impl ShowRoom {
+    /// The most bytes the show's video takes when it is coded at `bitrate` (bit/s) on average, as measured
+    /// ([`still_group_bytes`]): each group of a held picture as much as [`ShowRoom::still_group`] (also where the rate
+    /// gives it less: the encoder does not keep to so little with such pictures), or [`ShowRoom::rate_share`] of what the
+    /// rate gives it where that is less, or as the rate gives it without one, and [`ShowRoom::start_groups`] more of them;
+    /// each
+    /// group of the black as much as [`ShowRoom::black_group`]; each frame of a transition twice the rate's share of a
+    /// frame (the rate control lends a picture up to twice its share from those that took less: a transition of a second
+    /// between pictures of noise took 0.89 to 1.39 seconds of the rate); a slide that pans or zooms its frames' share
+    /// and two groups' more (it took the rate, and up to 5 % more after a held one); no more than the rate gives the
+    /// whole show (one that pans all through takes about that).
+    #[must_use]
+    pub fn most_bytes(&self, bitrate: u32) -> u64 {
+        let (num, den) = (self.fps.0.max(1) as f64, self.fps.1.max(1) as f64);
+        let frame = f64::from(bitrate) / 8.0 * den / num;
+        let group = frame * self.longest as f64;
+        let still = match (self.still_group, self.rate_share) {
+            (Some(most), Some(per_mille)) => (most as f64).min(group * per_mille as f64 / 1000.0),
+            (Some(most), None) => most as f64,
+            (None, _) => group,
+        };
+        let black = group.min(self.black_group as f64);
+        let groups = self.groups.saturating_add(self.start_groups) as f64;
+        let (panning, pans) = self.panning;
+        let bytes = still * groups
+            + black * self.black_groups as f64
+            + 2.0 * frame * self.turning as f64
+            + frame * panning as f64
+            + 2.0 * group * pans as f64;
+        let whole = frame * self.frames as f64;
+        // `as` saturates; bytes of a disc.
+        bytes.min(whole).max(0.0) as u64
+    }
+}
+
+/// M6.1658: [`ShowRoom`] of a show rendered as [`render_slideshow`] renders it with `options`, whose fields are drawn as two
+/// moments when `fields` (a DVD's, or an SD Blu-ray's MPEG-2).
+///
+/// # Errors
+///
+/// When the slides' lengths are out of range.
+pub fn show_room(
+    slides: &[SlideInput],
+    transition: Transition,
+    (options, fields): (&TranscodeOptions, bool),
+) -> Result<ShowRoom, TranscodeError> {
+    let canvas = disc_canvas(options.standard, options.wide, fields);
+    let max_bitrate = if options.max_bitrate == 0 {
+        options.video_bitrate
+    } else {
+        options.max_bitrate.max(options.video_bitrate)
+    };
+    let longest = u64::from(crate::picture::gop_size(options, max_bitrate));
+    let pixels = u64::from(canvas.width).saturating_mul(u64::from(canvas.height));
+    let coding = Coding::Mpeg2 { hd: false };
+    room_of(
+        slides,
+        transition,
+        canvas,
+        longest,
+        still_group_bytes(coding, pixels),
+    )
+}
+
+/// M6.1658: [`ShowRoom`] of a show rendered as [`render_slideshow_hd`] renders it with `options`.
+///
+/// # Errors
+///
+/// When the slides' lengths are out of range.
+pub fn show_room_hd(
+    slides: &[SlideInput],
+    transition: Transition,
+    options: &crate::hd::HdOptions,
+) -> Result<ShowRoom, TranscodeError> {
+    let canvas = hd_canvas(options);
+    let longest = u64::from(crate::hd::longest_gop(options));
+    let pixels = u64::from(options.width).saturating_mul(u64::from(options.height));
+    let coding = match options.codec {
+        crate::hd::HdCodec::Mpeg2 => Coding::Mpeg2 { hd: true },
+        crate::hd::HdCodec::H264 => Coding::H264,
+        crate::hd::HdCodec::Hevc => Coding::Hevc,
+    };
+    room_of(
+        slides,
+        transition,
+        canvas,
+        longest,
+        still_group_bytes(coding, pixels),
+    )
+}
+
+/// How a show's pictures are coded, for [`still_group_bytes`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Coding {
+    /// DiscCraft's MPEG-2: an SD format's (MP@ML), or an HD one's (MP@HL, MP@H-14).
+    Mpeg2 { hd: bool },
+    /// H.264.
+    H264,
+    /// HEVC.
+    Hevc,
+}
+
+/// M6.1658: the most bytes a group of pictures of a picture held still takes in `coding` with `pixels` a frame (`None`: as
+/// much as the rate gives it) and of what a rate gives it, the most a group of black takes, and the groups counted more
+/// for the start of a show.
+/// Measured with the costliest of pictures, noise over the whole frame (six 1920 x 1080 pictures of it, in slides of 10, 6
+/// and 2 seconds, at 1.17 to 8 Mbit/s on a DVD and an SD Blu-ray and 3.5 to 32 Mbit/s on a Blu-ray):
+///
+/// - SD MPEG-2 (a DVD's, an SD Blu-ray's): the I picture takes no more than nine tenths of the VBV buffer, and the P and B
+///   pictures after it little: a group of a still came out 233,899 to 265,305 bytes (NTSC and PAL, frames and fields; the
+///   second of a show up to 373,130 after a first of about 190,000), whatever the rate above 3.4 Mbit/s; below, about the
+///   rate's share at 1.98 to 2.37 Mbit/s and more than it at less (at 1.17 Mbit/s, 144,369 to 236,333 bytes, of a share of
+///   88,000): no more than above. Here 1.25 VBV buffers (286,720 bytes), and a group more for the start of a show. A
+///   group of black:
+///   10,667 to 13,659 bytes; here 0.06 bytes a pixel (20,736 bytes on NTSC).
+/// - H.264: a group of a still came out the same at 4.5 Mbit/s as at 25 (it is coded as finely as it is coded): 0.99 bytes
+///   a pixel of an SD Blu-ray's (341,444 bytes), 0.83 of 720p, 0.74 of 1080i, 0.90 of 1080p, the first of a show less:
+///   here 1.1. M6.1662: but a noise of the frame's own size takes more of an SD Blu-ray's, whose groups after the first
+///   came out 1.53 to 1.60 bytes a pixel (552,236 bytes of 720 x 480 of ffmpeg's noise at 853 x 480, NTSC 16:9; 528,763
+///   at 720 x 480, 4:3; 635,188 of 720 x 576 at 768 x 576, PAL 4:3; the 1920 x 1080 noise above, scaled down to it, 1.27),
+///   and the estimate of a slide of it held 4 seconds was 0.81 of the disc; of HD no more (0.83 of 720p, 0.72 to 0.74 of
+///   1080 of noise of their size): here 1.8 of SD, 1.1 of HD. Where the rate gives a group less, about what it gives
+///   (720p's at 4.5 Mbit/s), and more at its least rates (1.19 times at 3.5 Mbit/s, 1.25 at 3.0): here no more than 1.5
+///   times. A group of black:
+///   2,825 to 4,870 bytes (SD to 1080i); here a hundredth of a byte a pixel and 4 KiB.
+/// - HD MPEG-2 took more the more rate it had (1080i: 1.0 to 2.0 MB a group at 24 Mbit/s, two thirds of its rate): as the
+///   rate gives it. A group of black: 41,334 to 66,977 bytes (720p, 1080i); here 0.06 bytes a pixel.
+/// - HEVC is not measured: as the rate gives it, its black too.
+fn still_group_bytes(coding: Coding, pixels: u64) -> Measured {
+    let share = |per_mille: u64| pixels.saturating_mul(per_mille) / 1000;
+    let measured = |still_group, rate_share, black_group, start_groups| Measured {
+        still_group,
+        rate_share,
+        black_group,
+        start_groups,
+    };
+    match coding {
+        Coding::Mpeg2 { hd: false } => {
+            let vbv = disccraft_mpeg2venc::encoder::Format::Sd.vbv_bits() / 8;
+            measured(Some(vbv.saturating_mul(5) / 4), None, share(60), 1)
+        }
+        Coding::Mpeg2 { hd: true } => measured(None, None, share(60), 0),
+        Coding::H264 => {
+            let most = if pixels <= SD_PIXELS {
+                share(1800)
+            } else {
+                share(1100)
+            };
+            measured(Some(most), Some(1500), share(10).saturating_add(4096), 0)
+        }
+        Coding::Hevc => measured(None, None, u64::MAX, 0),
+    }
+}
+
+/// M6.1662: the most pixels of an SD frame (PAL's), whose H.264 takes more a pixel ([`still_group_bytes`]).
+const SD_PIXELS: u64 = 720 * 576;
+
+/// What [`still_group_bytes`] found of a coding ([`ShowRoom`]'s fields of the same names).
+#[derive(Debug, Clone, Copy)]
+struct Measured {
+    still_group: Option<u64>,
+    rate_share: Option<u64>,
+    black_group: u64,
+    start_groups: u64,
+}
+
+/// [`ShowRoom`] of `slides` on `canvas`, in groups of `longest` frames at most, its groups taking what was `measured`.
+fn room_of(
+    slides: &[SlideInput],
+    transition: Transition,
+    canvas: Canvas,
+    longest: u64,
+    measured: Measured,
+) -> Result<ShowRoom, TranscodeError> {
+    let (frame_counts, frames, _) = validate_slides(slides, canvas.fps)?;
+    let longest = longest.max(1);
+    let mut room = ShowRoom {
+        frames,
+        fps: canvas.fps,
+        longest,
+        groups: 0,
+        black_groups: 0,
+        turning: 0,
+        panning: (0, 0),
+        still_group: measured.still_group,
+        rate_share: measured.rate_share,
+        black_group: measured.black_group,
+        start_groups: measured.start_groups,
+    };
+    for (slide, count) in slides.iter().zip(&frame_counts) {
+        let groups = count.div_ceil(longest);
+        if slide.is_black() {
+            room.black_groups = room.black_groups.saturating_add(groups);
+        } else {
+            room.groups = room.groups.saturating_add(groups);
+        }
+    }
+    let plan = Plan::new(slides, &frame_counts, transition, canvas);
+    let pans = |slide: usize| {
+        slides
+            .get(slide)
+            .and_then(|slide| slide.motion)
+            .is_some_and(Motion::moves)
+    };
+    room.panning.1 = (0..slides.len()).filter(|slide| pans(*slide)).count() as u64;
+    for frame in 0..frames {
+        match plan.recipe(frame) {
+            Some(Recipe::Cut { .. }) => room.turning = room.turning.saturating_add(1),
+            Some(Recipe::Own { slide, .. }) if pans(slide) => {
+                room.panning.0 = room.panning.0.saturating_add(1);
+            }
+            _ => {}
+        }
+    }
+    Ok(room)
+}
+
 /// M6.1588: where the black after the last slide starts ([`SlideInput::black`]), and its picture on `canvas` (as the slide
 /// draws it); `None` without it.
 fn black_after(
@@ -3612,5 +3860,63 @@ mod tests {
         assert_eq!(at(360, 240), Some(vec![0, 255, 0]));
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
+    }
+
+    /// M6.1658: what a show's pictures may take is counted as they were measured: each group of a held picture as much as
+    /// one of noise took, also at a rate that gives a group less (an SD Blu-ray's show of noise at 1.17 Mbit/s came out
+    /// 144 to 236 KB a group, of a share of 88 KB), and one group more for the start; H.264's no more than one and a half
+    /// times what a low rate gives a group (it kept near its rate there); the black's groups next to nothing; the whole no
+    /// more than the rate gives it, as the budget gives it (a show that pans all through takes about that).
+    #[test]
+    fn a_shows_room_is_counted_as_its_pictures_were_measured() {
+        let room = super::ShowRoom {
+            frames: 1800,
+            fps: (30_000, 1001),
+            longest: 18,
+            groups: 17,
+            black_groups: 84,
+            turning: 0,
+            panning: (0, 0),
+            still_group: Some(286_720),
+            rate_share: None,
+            start_groups: 1,
+            black_group: 20_736,
+        };
+        let held = 18 * 286_720 + 84 * 20_736;
+        assert_eq!(room.most_bytes(8_000_000), held);
+        assert_eq!(room.most_bytes(1_173_525), held);
+        // (A minute at 0.5 Mbit/s: 3,753,750 bytes.)
+        assert!(room.most_bytes(500_000).abs_diff(3_753_750) <= 1);
+        let panning = super::ShowRoom {
+            groups: 100,
+            black_groups: 0,
+            panning: (1800, 1),
+            ..room
+        };
+        assert!(panning.most_bytes(8_000_000).abs_diff(60_060_000) <= 1);
+        let hd_mpeg2 = super::ShowRoom {
+            still_group: None,
+            start_groups: 0,
+            ..room
+        };
+        let group = 1_000_000.0 * 1001.0 / 30_000.0 * 18.0;
+        let expected = (17.0 * group) as u64 + 84 * 20_736;
+        assert!(hd_mpeg2.most_bytes(8_000_000).abs_diff(expected) <= 1);
+        // (H.264's: where the rate gives a group less than a held picture of noise takes, one and a half times that.)
+        let h264 = super::ShowRoom {
+            longest: 30,
+            groups: 10,
+            black_groups: 50,
+            still_group: Some(1_013_760),
+            rate_share: Some(1500),
+            start_groups: 0,
+            black_group: 13_312,
+            ..room
+        };
+        let black = 50 * 13_312;
+        assert_eq!(h264.most_bytes(25_000_000), 10 * 1_013_760 + black);
+        let share = 375_000.0 * 1001.0 / 30_000.0 * 30.0 * 1.5;
+        let expected = (10.0 * share) as u64 + black;
+        assert!(h264.most_bytes(3_000_000).abs_diff(expected) <= 1);
     }
 }

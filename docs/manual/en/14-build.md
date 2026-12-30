@@ -62,6 +62,12 @@ field (the **Custom size** field in the disc's Properties).
 > - Menus and subtitles count too. A moving menu takes about 0.8 MB a second on DVDs and SD Blu-rays, and about 2 MB on HD
 >   Blu-rays (3 MB in MPEG-2). A still menu takes about 0.2 MB a page, or 1.4 MB in HD. What they take beyond 0.5% of the
 >   disc comes off the video converted at the automatic bit rate
+> - Slideshows count as much as their pictures may take: a slide held still at most about 0.48 MB a second on DVDs and
+>   SD Blu-rays in MPEG-2, 0.62 to 0.75 MB on SD Blu-rays in H.264, 1 MB in 720p and 2.3 MB in 1080 (H.264, less at low
+>   bit rates; in HD MPEG-2, as the bit rate gives it), the black after the last slide next to nothing, transitions and
+>   Pan & Zoom about as video, and a slideshow no more than video at the bit rate as long. A slideshow rendered into the
+>   build's cache (**File ▸ Render ▸ Slideshow**, or a build) counts as large as it came out. The bit rate of the
+>   converted video is worked out counting the slideshows' seconds as video's
 > - For DVD9 with a manual Layer Break, rows appear for each layer. Layer 0 goes up to the break, with a maximum of
 >   2,086,912 sectors (4,076 MiB); Layer 1 must be less than or equal to Layer 0. If it does not fit, the project check
 >   warns
@@ -139,7 +145,9 @@ until the build finishes (including key operations and file drops).
 >   but a player may not play it right here:** it names what the build found as it made the titles' video: a clip that
 >   DiscCraft converted at a bit rate it worked out itself and that a Blu-ray player may not have in time beside the sound
 >   ([12.1](12-check.md#121-problems-and-what-to-do)). Under it, that the disc came out larger than the one chosen, with
->   both sizes (**The disc was made, but does not fit on the disc chosen: …**, see below), and a disc of the other kind made
+>   both sizes (**The disc was made, but does not fit on the disc chosen: …**, see below), that video came out over its
+>   bit rate and was not converted again, the cache's drive having no room for it (**The video of ‹names› came out over
+>   its bit rate …**, [12.1](12-check.md#121-problems-and-what-to-do)), and a disc of the other kind made
 >   before that the folder still holds (see below). **Open Folder** shows the disc in the file manager, **OK** closes the dialog. Writing a disc
 >   ends the same way
 > - A sound tells that the build or the disc is done, or has failed, also while the window is minimized: the one Windows
@@ -158,6 +166,8 @@ until the build finishes (including key operations and file drops).
   in `disccraft-cache` at the destination and moves them beside the project file when it is first saved (also when a
   command-line script, MCP or the control channel saves it with `file.save` / `file.saveAs`). **Save As**
   under another name or in another folder takes the cache along (not to another drive: the next build converts again).
+  Once a build has ended, DiscCraft keeps no file of the cache open (nor those the project preview played there, once it
+  is closed): the folder, and the destination with the `disccraft-cache` of a project not saved yet, can be moved or deleted.
   A project in a folder that can only be read keeps them at the destination, too. When a build goes through, what it did not use (conversions made before a
   setting changed, conversions of assets taken out of the project) is removed from there. Use the command line
   `--cache` to place them elsewhere and share them (nothing is removed from a shared cache)
@@ -177,9 +187,12 @@ until the build finishes (including key operations and file drops).
 - The size that came out is held against the disc chosen (**Size**) at the end of the build, as the disc is written: with
   its file system and what the layer break takes, for a folder too. When it is larger, the dialog and the status bar say
   so, with both sizes ([12.1](12-check.md#121-problems-and-what-to-do)), and what was made stays. An image or a DDP image
-  larger than a dual-layer DVD cannot be made: the build stops and says the size (what was converted stays for the next
-  build). A build from a disc made before (**Source**) is not held against the project's size. When a disc is written,
-  what counts is the disc in the recorder: one too small is refused before anything is written
+  larger than a dual-layer DVD cannot be made: the build stops and says the size, with a layer break set by hand too
+  (**The disc came out larger than a dual-layer DVD holds, so no image of it can be made. Lower the video's bit rate, or
+  take something off the disc.**,
+  [23.5](23-troubleshooting.md#235-messages); what was converted stays for the next build). A build from a disc made
+  before (**Source**) is not held against the project's size. When a disc is written, what counts is the disc in the
+  recorder: one too small is refused before anything is written
 - When the disc came out larger and DiscCraft chose the bit rate of video on it (the automatic bit rate: not video that
   goes on the disc as it is, nor video given a preset in **Transcode Settings**), the dialog also says how a lower one
   makes it fit (**DiscCraft can lower the bit rate it chose for the video from ‹rate› to ‹rate› and build the disc again
@@ -190,7 +203,11 @@ until the build finishes (including key operations and file drops).
   any build: an image is put in its place once the new one is whole, and a folder is cleaned once the conversions are
   done, so the disc that does not fit stays when that build is stopped or fails before then. When the disc built again
   does not fit either, the dialog can offer to lower the rate once more. Where nothing DiscCraft chose can be lowered, or
-  lowering it is not enough, the dialog says only that the disc does not fit
+  lowering it is not enough, the dialog says only that the disc does not fit. An image or a DDP image larger than a
+  dual-layer DVD, which is not made, has the same in **Build Failed**: **DiscCraft can lower the bit rate it chose for
+  the video from ‹rate› to ‹rate› and build the disc again so that it fits.** (without the rates when they are not known:
+  **DiscCraft can lower the bit rate it chose for the video and build the disc again so that it fits.**) beside **Build
+  Again to Fit**, which lowers the rate so that the disc takes no more than the **Size** chosen and two layers hold
 - The lower rate is kept on this computer, with the media cache ([18.5](18-preferences.md#185-media)), not in the
   project's file. The estimate, Project Check and the builds after it use it, and the next build converts nothing again.
   It is not used when the project changes what the rate is worked out of (a title, clip or file more or less, a file

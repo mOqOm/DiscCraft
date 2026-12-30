@@ -15,6 +15,7 @@
 
 mod aac;
 mod answers;
+mod ask_ahead;
 pub use answers::Answers;
 mod arib_captions;
 mod arib_symbols;
@@ -53,6 +54,7 @@ mod changing_sound;
 mod chroma_between;
 mod container_fields;
 mod decoded_room;
+pub use decoded_room::conversions_now;
 mod decoders;
 mod deinterlace;
 mod dts;
@@ -151,12 +153,14 @@ mod own_video;
 mod pack_ends;
 mod parted_aac;
 pub mod temp_cache;
+pub use ask_ahead::{Ahead, ask_ahead, asked_ahead, asking_ahead};
 pub use media_cache::{
-    CarriedLook, Cleaned, NoCacheWrites, OneLook, cached_blob, clear_probe_cache, close_media,
-    enable_probe_cache, few_files_stay_open_for_tests, file_stamp, file_stats, is_a_file,
-    look_at_files, media_holds_pictures, media_open, open_again, probe_cache_dir, probe_ready,
-    remember_answer, remembered_answer, slow_opens_for_tests, store_blob, warm, warm_to_show,
-    warming,
+    CarriedLook, Cleaned, NoCacheWrites, OneLook, OpenedAgainTold, again_waits_for_tests,
+    cached_blob, clear_probe_cache, close_media, close_media_in, enable_probe_cache,
+    few_files_stay_open_for_tests, file_stamp, file_stats, is_a_file, look_at_files,
+    may_be_remembered, media_holds_pictures, media_open, open_again, open_again_when_due,
+    opened_again, probe_cache_dir, probe_ready, remember_answer, remembered_answer,
+    slow_opens_for_tests, store_blob, warm, warm_to_show, warming,
 };
 mod picture;
 mod picture_end;
@@ -176,7 +180,11 @@ mod rate;
 mod raw_ac3;
 mod raw_mpa;
 mod read_otherwise;
+mod read_trouble;
 pub use read_otherwise::{channels_read_otherwise, colours_read_otherwise};
+pub use read_trouble::{
+    reading_failed_since, reading_failures, troubled_reads_for_tests, troubled_reads_here_for_tests,
+};
 mod readers;
 pub use raw_ac3::surrounds_were_folded;
 pub use readers::let_go_of_converted_pictures;
@@ -297,7 +305,8 @@ pub fn request_stop() {
     STOP.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// Lets transcodes run again: called before a build or a Transcode Now starts.
+/// Lets transcodes run again: called before a build or a Transcode Now starts, and (M6.1631) once the ones that run have
+/// ended (`disccraft_build`'s request ends with its jobs).
 pub fn clear_stop() {
     STOP.store(false, std::sync::atomic::Ordering::Relaxed);
 }
@@ -973,6 +982,18 @@ pub fn source_frame_rate(input: &Path) -> Result<(u32, u32), TranscodeError> {
 fn probe_video_as_it_is(input: &Path) -> Result<VideoProbe, TranscodeError> {
     if let Some(probe) = remembered_video(input) {
         return Ok(probe);
+    }
+    // M6.1653: a file found not to open as media ([`warm`]) is not read again by a thread that does not wait, as opening it
+    // is not: the edits of a timeline of it read its head on the window's thread (whether it is Matroska: 8 times for a
+    // chapter and a trim), seconds on a network drive that was going (the opening failed when its reading did). A thread
+    // that waits asks as before.
+    if !waits_for_answers()
+        && media_cache::FileKey::of(input).is_some_and(|file| media_cache::refused_file(&file))
+    {
+        return Err(TranscodeError::Decode(format!(
+            "{}: cannot be read as media",
+            input.display()
+        )));
     }
     let probe = probe_video_now(input)?;
     media_cache::remember(
@@ -1965,7 +1986,7 @@ fn ac3_seconds(input: &Path) -> Option<f64> {
     if metadata.len() > MAX_AC3_BYTES {
         return None;
     }
-    let data = std::fs::read(input).ok()?;
+    let data = crate::read_trouble::read_file(input).ok()?;
     let stream = disccraft_psmux::es::parse_ac3(&data, 0).ok()?;
     if stream.sample_rate == 0 || stream.frames.is_empty() {
         return None;

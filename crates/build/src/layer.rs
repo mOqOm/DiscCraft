@@ -1,7 +1,7 @@
 //! The layer break of a dual-layer DVD image (DVD-9): chosen by the build (自動) or set in the project (手動),
 //! checked against the image, and read back from it (the title, cell and time of the video at the break).
 
-use crate::{LAYER0_MAX_SECTORS, choose_layer_break, single_layer_sectors};
+use crate::{LAYER0_MAX_SECTORS, choose_layer_break, single_layer_sectors, two_layer_sectors};
 use disccraft_dvd::{BreakAt, DvdBuildReport, VobsForImage};
 use disccraft_project::{Capacity, DiscKind, Project, TimelineId, VideoStandard};
 use disccraft_udf::image::{DvdLayout, ImageFile, dvd_iso_layout_making};
@@ -10,6 +10,17 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
 pub use disccraft_project::{LayerBreak, LayerBreakPlace};
+
+thread_local! {
+    /// M6.1633: the bytes of the DVD image larger than two layers that this thread's build could not make.
+    static TOO_LARGE: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// M6.1633: the bytes of the DVD image larger than two layers that this thread's build last could not make (see
+/// [`layer_break`]), forgotten as it is said.
+pub(crate) fn too_large_image() -> Option<u64> {
+    TOO_LARGE.take()
+}
 
 /// 90 kHz ticks of one frame at the disc's rate.
 #[must_use]
@@ -110,6 +121,12 @@ pub(crate) fn layer_break(
 ) -> Result<Option<LayerBreak>, String> {
     let video_ts = dvd.video_ts.as_path();
     let total_sectors = image.sectors();
+    // M6.1569: no break makes an image larger than two layers, set by hand or not (one set by hand was said to be in the
+    // wrong place); M6.1633: its size is kept for the lower rates that would make the disc fit.
+    if u64::from(total_sectors) > two_layer_sectors() {
+        TOO_LARGE.set(Some(u64::from(total_sectors) * 2048));
+        return Err(no_break_words(total_sectors));
+    }
     let manual = manual_target(project, dvd)?;
     let sector = match manual {
         Some((vts, cell, requested)) => {
@@ -150,7 +167,7 @@ pub(crate) fn layer_break(
 /// Why an image of `total` sectors that needs two layers has no layer break. M6.1569: of one larger than two layers no
 /// break is any good (it was told to set one by hand).
 fn no_break_words(total: u32) -> String {
-    let most = u64::from(LAYER0_MAX_SECTORS) * 2;
+    let most = two_layer_sectors();
     if u64::from(total) > most {
         return format!(
             "the disc came out at {} bytes, more than a dual-layer DVD holds ({} bytes), so no image of it can be made: \

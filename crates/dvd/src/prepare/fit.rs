@@ -236,7 +236,13 @@ pub(super) fn hd_sources(
             let Ok(path) = super::asset_path(project, video) else {
                 continue;
             };
-            if kept(&path).is_none() && super::fixed_video_bitrate(project, video).is_none() {
+            // (M6.1650: not the black a timeline of sound alone was given: the project's own has no file there, and the
+            // black of a title the Blu-ray build encodes is not written.)
+            let black = super::is_built_black(&path);
+            if !black
+                && kept(&path).is_none()
+                && super::fixed_video_bitrate(project, video).is_none()
+            {
                 mark = with_file(mark, &path);
             }
         }
@@ -327,27 +333,51 @@ pub fn disc_fit(project: &Project, over_bytes: u64) -> Option<DiscFit> {
     let needed = over_bytes.saturating_add(capacity / 200);
     // (Each file is asked about once for all the estimates: no file changes in the middle of them.)
     let _look = disccraft_transcode::OneLook::new();
+    // (M6.1658: each slideshow counted as much as its pictures may take at each rate, rendered at the build's or not.)
+    let _shows = super::ShowsIn::new(None);
     let watch = Watch::new();
     // (The keys of the rates are the same whatever is taken off: they are seen once, with the rates of the build.)
-    let first = {
+    let (first, counted) = {
         let _trial = Trial::new(before);
         look_at_rates(project)?
     };
-    // (Nothing is converted at a rate DiscCraft works out.)
-    if first.transcode_seconds <= 0.0 {
+    // (Nothing is converted at a rate DiscCraft works out. M6.1658: but the HD titles of an SD Blu-ray, which the SD
+    // titles' budget shares the disc with: one of them alone had no plan, as its seconds are not the SD titles'.)
+    let hd_titles = |taken: u64| {
+        let _trial = Trial::new(taken);
+        hd_on_sd_rate(&counted)
+    };
+    let own = first.transcode_seconds > 0.0;
+    let hd_before = (!own).then(|| hd_titles(before)).flatten();
+    if !own && hd_before.is_none() {
         return None;
     }
-    let (taken, now) = lowered(project, (before, needed), &first)?;
+    let (taken, now) = lowered(&counted, (before, needed), &first)?;
+    // (Of HD titles alone, their rates: the SD budget's says nothing of them.)
+    let (bitrate_before, bitrate_after) = match hd_before {
+        Some(rate) => (rate, hd_titles(taken).unwrap_or(rate)),
+        None => (first.video_bitrate, now.video_bitrate),
+    };
     let mut keys: BTreeSet<String> = built.into_iter().collect();
     keys.extend(Watch::keys());
     drop(watch);
     Some(DiscFit {
         over_bytes,
         taken_off: taken,
-        bitrate_before: first.video_bitrate,
-        bitrate_after: now.video_bitrate,
+        bitrate_before,
+        bitrate_after,
         keys: keys.into_iter().collect(),
     })
+}
+
+/// M6.1658: the rate (bit/s) the HD titles of an SD Blu-ray `project` are encoded at, when they encode video (one whose clips
+/// go on the disc as they are has no rate worked out): `None` without.
+fn hd_on_sd_rate(project: &Project) -> Option<u32> {
+    if !crate::has_hd_on_sd(project) {
+        return None;
+    }
+    let budget = super::hd_budget::hd_budget(project).ok().flatten()?;
+    (budget.video_seconds > 0.0).then(|| budget.target_kbps.saturating_mul(1000))
 }
 
 /// What [`disc_fit`] takes off the room of the titles of `project`, more than the `before` the build took, so that the
@@ -356,7 +386,11 @@ pub fn disc_fit(project: &Project, over_bytes: u64) -> Option<DiscFit> {
 /// room raises it to, and its highest) do not fall until the room is less than the titles take at them: where an
 /// estimate does not fall, twice as much is taken off next (it gave up there, and a disc that came out too large at its
 /// highest rate had no Build Again to Fit). What falls by more than a step of the room (half a percent of the capacity)
-/// more than is needed is brought nearer ([`nearer`]).
+/// more than is needed is brought nearer ([`nearer`]). M6.1636: where the estimate fails (what is taken off leaves the
+/// titles less room than they take at their least rate) or the capacity is reached, what is tried next is halfway between
+/// the most that did not make it fall by as much as is needed and that, and nothing past it: it gave up there, and twice
+/// as much taken off could go from too little to too much at once (a disc whose capacity is about twice what is on it,
+/// larger than two layers). Where nothing falls, the tries run out.
 fn lowered(
     project: &Project,
     (before, needed): (u64, u64),
@@ -368,12 +402,19 @@ fn lowered(
     let mut last = first.estimated_bytes;
     // (The most taken off that did not make it fall by as much as is needed, and how much it fell.)
     let mut short = (before, 0);
+    // (M6.1636: the least taken off at which the estimate failed, or the capacity.)
+    let mut failed: Option<u64> = None;
     let mut doubled = false;
     for tries in 1..=MOST_TRIES {
-        if taken >= capacity {
-            return None;
-        }
-        let now = estimate_at(project, taken)?;
+        let found = (taken < capacity)
+            .then(|| estimate_at(project, taken))
+            .flatten();
+        let Some(now) = found else {
+            let high = taken.min(capacity);
+            failed = Some(high);
+            taken = halfway(short.0, high)?;
+            continue;
+        };
         let fallen = fell(&now);
         if fallen >= needed {
             // (Brought nearer only after twice as much was taken off: else each try took off what the one before
@@ -392,8 +433,19 @@ fn lowered(
         };
         last = now.estimated_bytes;
         taken = taken.saturating_add(more);
+        if let Some(failed) = failed
+            && taken >= failed
+        {
+            taken = halfway(short.0, failed)?;
+        }
     }
     None
+}
+
+/// M6.1636: what is halfway between `low` and `high` (`low` below it), `None` when nothing is.
+fn halfway(low: u64, high: u64) -> Option<u64> {
+    let half = low.checked_add(high.checked_sub(low)? / 2)?;
+    (half > low).then_some(half)
 }
 
 /// M6.1622: `over` (what is taken off, and the estimate then), which makes the estimate fall by `needed` or more
@@ -441,17 +493,27 @@ fn estimate_at(project: &Project, bytes: u64) -> Option<super::Estimate> {
     super::estimate(project).ok()
 }
 
-/// The estimate of `project`, after the rates of the project and of the one the check estimates (without what is left off
-/// the disc, [`crate::of_the_disc`]), so that their keys are seen.
-fn look_at_rates(project: &Project) -> Option<super::Estimate> {
+/// The estimate of `project` as the estimate and the project's check count it ([`crate::counted_on_the_disc`]: without what is
+/// left off the disc, with the hidden titles the build adds), and that project, after the rates of the project as it is and
+/// of the one the build starts from ([`crate::of_the_disc`]), so that their keys are seen. M6.1633: the plan's estimates
+/// were of the project as it is, which counted no hidden title: of a Blu-ray with a video in place of a parental chapter
+/// they took what is taken off from fewer seconds than the build does, and the rate before was not the estimate's.
+fn look_at_rates(project: &Project) -> Option<(super::Estimate, Project)> {
     let _ = super::budget(project);
     let _ = super::hd_budget::hd_budget(project);
-    if let Ok((disc, _)) = crate::of_the_disc(project) {
-        let _ = super::budget(&disc);
-        let _ = super::hd_budget::hd_budget(&disc);
-        let _ = super::estimate(&disc);
-    }
-    super::estimate(project).ok()
+    let counted = match crate::of_the_disc(project) {
+        Ok((disc, _)) => {
+            let _ = super::budget(&disc);
+            let _ = super::hd_budget::hd_budget(&disc);
+            let _ = super::estimate(&disc);
+            crate::with_parental_titles(disc).ok()
+        }
+        Err(_) => None,
+    };
+    let counted = counted.unwrap_or_else(|| project.clone());
+    let _ = super::budget(&counted);
+    let _ = super::hd_budget::hd_budget(&counted);
+    Some((super::estimate(&counted).ok()?, counted))
 }
 
 /// M6.1616: takes back the lower rate a plan ([`DiscFit::remember`]) gave `project` as it is now: the next estimate, check
@@ -655,6 +717,101 @@ mod tests {
                     4_000_000
                 };
             assert!((needed..most_fell).contains(&fell), "{fell}: {fit:?}");
+        }
+        Ok(())
+    }
+
+    /// M6.1633: the plan of a Blu-ray whose title has a video in place of a chapter is worked out of the estimate as the
+    /// window's has it ([`crate::counted_on_the_disc`]: with the hidden title the build adds and shares the disc's room
+    /// with): its rate before is that estimate's, and what it takes off makes that estimate fall by what is needed. It was
+    /// worked out of the project as it is, whose title alone had the room: its rate before was twice the build's.
+    #[test]
+    fn a_plan_counts_the_titles_the_build_adds() -> Result<(), Box<dyn Error>> {
+        let dir = disccraft_test_support::TempDir::new("fit-parental")?;
+        let (film, other) = (dir.join("film.m2v"), dir.join("other.m2v"));
+        disccraft_test_support::made::video(&film)?;
+        disccraft_test_support::made::video(&other)?;
+        let capacity = 6_000_000;
+        let mut project = project(&film, DiscKind::BluRay, capacity)?;
+        let alternative = project.add_asset(&other)?;
+        let timeline = *project.timelines.keys().next().ok_or("no timeline")?;
+        project.add_chapter(timeline, disccraft_project::Tick(254_016_000_000 * 3), None)?;
+        let found = project.timelines.get_mut(&timeline).ok_or("no timeline")?;
+        found.parental_chapters = vec![disccraft_project::ParentalChapter {
+            chapter: 1,
+            level: 4,
+            alternative,
+        }];
+        let (counted, _) = crate::counted_on_the_disc(&project)?;
+        assert_eq!(counted.timelines.len(), 2);
+        let usual = super::super::estimate(&counted)?;
+        let alone = super::super::estimate(&project)?;
+        assert!(
+            alone.video_bitrate > usual.video_bitrate,
+            "{alone:?} {usual:?}"
+        );
+        let over = 300_000;
+        let fit = super::disc_fit(&project, over).ok_or("no plan")?;
+        assert_eq!(fit.bitrate_before, usual.video_bitrate, "{fit:?}");
+        fit.remember();
+        let lower = super::super::estimate(&counted)?;
+        assert_eq!(lower.video_bitrate, fit.bitrate_after, "{fit:?}");
+        let fell = usual.estimated_bytes - lower.estimated_bytes;
+        assert!(fell >= over + capacity / 200, "{fell}: {fit:?}");
+        assert!(super::forget_fit(&project));
+        Ok(())
+    }
+
+    /// M6.1636: a plan is found where twice as much taken off goes at once from what leaves the rate at its most to what
+    /// leaves the titles too little room for their least rate (the estimate fails), or past the capacity: it tries between
+    /// the two. It gave up there: a minute of slides at 8 Mbit/s on a DVD of about twice the room it takes (as a disc larger
+    /// than two layers may have), by what is needed that goes from just below where the estimate falls to past where it
+    /// fails (on 124 MB), or past the capacity (on 140 MB), in one doubling.
+    #[test]
+    fn a_plan_is_found_between_too_little_and_too_much() -> Result<(), Box<dyn Error>> {
+        let dir = disccraft_test_support::TempDir::new("fit-between")?;
+        let picture = dir.join("slide.png");
+        let png = disccraft_test_support::pictures::stored_png(16, 16, [10, 20, 30]);
+        std::fs::write(&picture, png)?;
+        let mut project = Project::default();
+        let show = project.add_slideshow(None)?;
+        let asset = project.add_asset(&picture)?;
+        project.add_slide(show, asset, disccraft_project::Tick(254_016_000_000 * 60))?;
+        for capacity in [124_000_000, 140_000_000] {
+            project.settings.capacity = Capacity::Custom { bytes: capacity };
+            let usual = super::super::estimate(&project)?;
+            assert_eq!(usual.video_bitrate, 8_000_000);
+            // The least taken off for which `found` is so, by halves (it is so of all that is more).
+            let least = |found: &dyn Fn(Option<super::super::Estimate>) -> bool| {
+                let (mut low, mut high) = (0, capacity);
+                while high - low > 1_000 {
+                    let half = low + (high - low) / 2;
+                    if found(super::estimate_at(&project, half)) {
+                        high = half;
+                    } else {
+                        low = half;
+                    }
+                }
+                high
+            };
+            let falls =
+                least(&|now| now.is_none_or(|now| now.estimated_bytes < usual.estimated_bytes));
+            let fails = least(&|now| now.is_none());
+            let needed = (falls - 1_000) / 64;
+            let past = (2 * 64 * needed).min(capacity + 1);
+            assert!(
+                falls < fails && past >= fails.min(capacity) && needed > capacity / 200,
+                "falls at {falls}, fails at {fails}"
+            );
+            let over = needed - capacity / 200;
+            let fit = super::disc_fit(&project, over).ok_or("no plan")?;
+            assert!(fit.bitrate_after < 8_000_000, "{fit:?}");
+            fit.remember();
+            let lower = super::super::estimate(&project)?;
+            assert_eq!(lower.video_bitrate, fit.bitrate_after, "{fit:?}");
+            let fell = usual.estimated_bytes - lower.estimated_bytes;
+            assert!(fell >= needed, "{fell}: {fit:?}");
+            assert!(super::forget_fit(&project));
         }
         Ok(())
     }

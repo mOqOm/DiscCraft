@@ -166,10 +166,19 @@ mod tests {
 
     /// A second of 16-bit stereo silence, a WAV.
     fn silence() -> Vec<u8> {
-        let mut wav =
-            b"RIFF\x24\xEE\x02\0WAVEfmt \x10\0\0\0\x01\0\x02\0\x80\xBB\0\0\0\xEE\x02\0".to_vec();
-        wav.extend_from_slice(b"\x04\0\x10\0data\0\xEE\x02\0");
-        wav.resize(44 + 192_000, 0);
+        silence_of(48_000)
+    }
+
+    /// `samples` of 48 kHz 16-bit stereo silence, as a WAV file.
+    fn silence_of(samples: u32) -> Vec<u8> {
+        let bytes = samples * 4;
+        let mut wav = b"RIFF".to_vec();
+        wav.extend((36 + bytes).to_le_bytes());
+        wav.extend_from_slice(
+            b"WAVEfmt \x10\0\0\0\x01\0\x02\0\x80\xBB\0\0\0\xEE\x02\0\x04\0\x10\0data",
+        );
+        wav.extend(bytes.to_le_bytes());
+        wav.resize(44 + bytes as usize, 0);
         wav
     }
 
@@ -266,21 +275,22 @@ mod tests {
         Ok(())
     }
 
-    /// M6.1368: with Reject Blu-ray Audio Truncation, a timeline of sound alone that does not end on a frame stops the build
-    /// too, as one with video does (M6.1161). It was told of only by the build.
+    /// M6.1368: with Reject Blu-ray Audio Truncation, a timeline of sound alone that does not end on a frame stops the
+    /// build too, as one with video does (M6.1161). It was told of only by the build. (M6.1661: the sound of 0.55 s, as
+    /// a second's 29.97 frames now have their 30th in the title, as Encore CS6 counts a sound's frames.)
     #[test]
     fn the_end_of_sound_alone_is_looked_at_too() -> Result<(), Box<dyn Error>> {
         let dir = disccraft_test_support::TempDir::new("stops-sound-end")?;
-        std::fs::write(dir.path().join("a.wav"), silence())?;
+        std::fs::write(dir.path().join("a.wav"), silence_of(26_400))?;
         let mut project = made(&Project::default(), (DiscKind::BluRay, true));
         project.settings.bd_reject_audio_tail = true;
         let sound = project.add_asset(&dir.path().join("a.wav"))?;
         let id = project.add_empty_timeline(None)?;
         let mut track = AudioTrack::of(sound);
         project.timeline_mut(id).ok_or("timeline")?.audio = vec![track.clone()];
-        // (A second is 29.97 frames.)
+        // (0.55 s is 16.48 frames.)
         assert_eq!(codes(&project), ["soundPastEnd"]);
-        track.trim_end = Some(29);
+        track.trim_end = Some(16);
         project.timeline_mut(id).ok_or("timeline")?.audio = vec![track];
         assert!(codes(&project).is_empty(), "{:?}", refusal(&project));
         Ok(())

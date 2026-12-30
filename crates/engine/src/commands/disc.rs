@@ -106,7 +106,7 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
         label: "Set Disc Kind",
         menu: &["Disc"],
         shortcut: None,
-        params: r#"{"kind": "dvd"|"bluRay" (a DVD made a Blu-ray takes Encore's Blu-ray video, 1080i59.94 or 1080i50 in H.264, when its own is SD with the automatic codec and it never was a Blu-ray; one it had stays)}"#,
+        params: r#"{"kind": "dvd"|"bluRay" (a DVD made a Blu-ray takes Encore's Blu-ray video, 1080i59.94 or 1080i50 in H.264, when its own is SD with the automatic codec and it never was a Blu-ray; one it had stays), "video"?: as disc.setBlurayVideo's (with "bluRay": the Blu-ray video taken in place of that, as the Project Settings dialog gives it; the menus move once, onto its frame)}"#,
         enabled: always_enabled,
         run: run_set_kind,
         journal: true,
@@ -405,6 +405,16 @@ fn run_set_kind(session: &mut Session, params: &Value) -> CommandResult {
     let value = req_value(params, "kind")?;
     let kind: DiscKind = serde_json::from_value(value.clone())
         .map_err(|error| format!("parameter \"kind\" must be \"dvd\" or \"bluRay\": {error}"))?;
+    // M6.1644: the Blu-ray video asked for with the kind (the Project Settings dialog's). The menus move once, from the
+    // frame they had onto that video's: a DVD made an SD Blu-ray went onto Encore's HD format first and back, and its
+    // 4:3 menus came back 16:9.
+    let video = match params.get("video") {
+        None | Some(Value::Null) => None,
+        Some(_) if kind != DiscKind::BluRay => {
+            return Err("parameter \"video\" goes with \"kind\": \"bluRay\"".to_string());
+        }
+        Some(_) => Some(bd_video_param(params)?),
+    };
 
     let before = session.project.settings.clone();
     if session.project.settings.kind != kind {
@@ -424,6 +434,9 @@ fn run_set_kind(session: &mut Session, params: &Value) -> CommandResult {
         }
     } else {
         session.project.settings.kind = kind;
+    }
+    if let Some(video) = video {
+        session.project.settings.bd_video = video;
     }
     // Blu-ray with HD titles has HD menus.
     session.project.retarget_menus(&before);
@@ -459,8 +472,15 @@ fn run_set_aspect(session: &mut Session, params: &Value) -> CommandResult {
 
 /// The video of a Blu-ray disc's titles: SD MPEG-2, or an HD H.264 format.
 fn run_set_bluray_video(session: &mut Session, params: &Value) -> CommandResult {
+    let video = bd_video_param(params)?;
+    set_bluray_video(session, video);
+    Ok(empty_object())
+}
+
+/// The Blu-ray video named by the `"video"` parameter.
+fn bd_video_param(params: &Value) -> Result<disccraft_project::BdVideo, String> {
     let id = crate::params::req_str(params, "video")?;
-    let video = disccraft_project::BdVideo::from_id(&id).ok_or_else(|| {
+    disccraft_project::BdVideo::from_id(&id).ok_or_else(|| {
         format!(
             "parameter \"video\" must be one of {}",
             disccraft_project::BdVideo::ALL
@@ -469,9 +489,7 @@ fn run_set_bluray_video(session: &mut Session, params: &Value) -> CommandResult 
                 .collect::<Vec<_>>()
                 .join(", ")
         )
-    })?;
-    set_bluray_video(session, video);
-    Ok(empty_object())
+    })
 }
 
 fn run_match_source_frame_rate(session: &mut Session, params: &Value) -> CommandResult {
@@ -926,6 +944,80 @@ mod tests {
         }
         session.execute("edit.undo", &json!({}))?;
         assert_eq!(session.project.settings.bd_codec, BdCodec::Auto);
+        Ok(())
+    }
+
+    /// M6.1644: a DVD made a Blu-ray in the format asked for with it (the Project Settings dialog's) moves its menus
+    /// once: made an SD Blu-ray, a 4:3 menu and its button stay as they were (made one through Encore's HD format, it
+    /// came back 16:9, its button in the middle three quarters), and made an HD one, it is on the HD frame as with
+    /// Encore's. One Edit ▸ Undo gives the DVD back; a DVD is not given a Blu-ray video.
+    #[test]
+    fn a_dvd_made_a_blu_ray_in_a_format_moves_its_menus_once() -> Result<(), Box<dyn Error>> {
+        use disccraft_project::{BdVideo, DiscKind, MenuId};
+        let mut session = Session::new();
+        session.execute("file.new", &json!({"kind": "dvd", "standard": "ntsc"}))?;
+        let menu = session.execute("menu.create", &json!({"name": "Main"}))?;
+        let menu = menu
+            .get("menu")
+            .and_then(serde_json::Value::as_u64)
+            .ok_or("menu")?;
+        session.execute("menu.setAspect", &json!({"menu": menu, "aspect": "4:3"}))?;
+        let rect = json!({"x": 100, "y": 100, "w": 200, "h": 60});
+        session.execute(
+            "menu.addButton",
+            &json!({"menu": menu, "label": "Play", "target": "stop", "rect": rect}),
+        )?;
+        let dvd = serde_json::to_value(&session.project)?;
+        let shape = |session: &Session| -> Result<(bool, serde_json::Value), Box<dyn Error>> {
+            let found = session.project.menu(MenuId(menu)).ok_or("menu")?;
+            let button = found.buttons.first().ok_or("button")?;
+            Ok((found.widescreen, serde_json::to_value(button.rect)?))
+        };
+        assert_eq!(shape(&session)?, (false, rect.clone()));
+
+        session.execute("disc.setKind", &json!({"kind": "bluRay", "video": "sd"}))?;
+        let settings = &session.project.settings;
+        assert_eq!(
+            (settings.kind, settings.bd_video),
+            (DiscKind::BluRay, BdVideo::Sd)
+        );
+        assert_eq!(
+            shape(&session)?,
+            (false, rect.clone()),
+            "made an SD Blu-ray"
+        );
+        session.execute("edit.undo", &json!({}))?;
+        assert_eq!(serde_json::to_value(&session.project)?, dvd);
+
+        // Through Encore's format, as before: 16:9, the button in the middle three quarters.
+        session.execute("disc.setKind", &json!({"kind": "bluRay"}))?;
+        session.execute("disc.setBlurayVideo", &json!({"video": "sd"}))?;
+        let through = json!({"x": 165, "y": 100, "w": 150, "h": 60});
+        assert_eq!(shape(&session)?, (true, through));
+        session.execute("edit.undo", &json!({"steps": 2}))?;
+        assert_eq!(serde_json::to_value(&session.project)?, dvd);
+
+        // An HD format asked for: on the HD frame, as with Encore's.
+        session.execute(
+            "disc.setKind",
+            &json!({"kind": "bluRay", "video": "720p59.94"}),
+        )?;
+        let hd = shape(&session)?;
+        session.execute("edit.undo", &json!({}))?;
+        session.execute("disc.setKind", &json!({"kind": "bluRay"}))?;
+        session.execute("disc.setBlurayVideo", &json!({"video": "720p59.94"}))?;
+        assert_eq!(shape(&session)?, hd);
+        assert!(disccraft_project::hd_frame(&session.project.settings));
+        session.execute("edit.undo", &json!({"steps": 2}))?;
+
+        let refused = session.execute("disc.setKind", &json!({"kind": "dvd", "video": "sd"}));
+        assert!(refused.is_err(), "{refused:?}");
+        assert!(
+            session
+                .execute("disc.setKind", &json!({"kind": "bluRay", "video": "1080i"}))
+                .is_err()
+        );
+        assert_eq!(serde_json::to_value(&session.project)?, dvd);
         Ok(())
     }
 

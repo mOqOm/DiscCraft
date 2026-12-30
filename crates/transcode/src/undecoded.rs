@@ -16,7 +16,7 @@ use std::path::Path;
 
 use craft_media::isobmff;
 use craft_media::mpegts::{Codec, File, Kind, StreamId};
-use filmcraft_media::reader::{FileReader, SharedReader};
+use filmcraft_media::reader::SharedReader;
 use filmcraft_media::{MediaError, MediaSource};
 use std::sync::Arc;
 
@@ -90,7 +90,7 @@ pub fn undecoded_file(path: &Path) -> Option<&'static str> {
         return Some(DTS);
     }
     let mut head = Vec::new();
-    let _ = std::fs::File::open(path)
+    let _ = crate::read_trouble::open_file(path)
         .ok()?
         .take(HEAD)
         .read_to_end(&mut head)
@@ -104,7 +104,7 @@ pub fn undecoded_file(path: &Path) -> Option<&'static str> {
     if crate::coded_words::in_wave(path).is_some_and(|coded| coded.is_dts()) {
         return Some(DTS);
     }
-    let reader: SharedReader = Arc::new(FileReader::open(path).ok()?);
+    let reader: SharedReader = Arc::new(crate::read_trouble::file_reader(path).ok()?);
     let wave = crate::sound_containers::wave(&reader, &head)?;
     // (DTS's tag is 0x2001.)
     (wave.format.get(..2) == Some(&[0x01, 0x20])).then_some(DTS)
@@ -310,7 +310,7 @@ fn name_of_format(format: [u8; 4]) -> String {
 /// The kind of the sound `stream` of an MP4 or QuickTime file by its first sample: DTS there is often described as AAC
 /// (an `mp4a` entry whose object type says otherwise). And the four characters it is described by.
 fn in_mp4(path: &Path, stream: usize) -> Option<(Option<&'static str>, [u8; 4])> {
-    let source = std::fs::File::open(path).ok()?;
+    let source = crate::read_trouble::open_file(path).ok()?;
     let file = isobmff::open(&source).ok()?;
     let (track, found) = file
         .tracks

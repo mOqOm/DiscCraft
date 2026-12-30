@@ -47,6 +47,33 @@ pub fn encode_h264_black(
     Ok(frames)
 }
 
+/// M6.1650: the bytes of each of `frames` black pictures of `options`' size and rate as [`encode_h264_black`] codes them
+/// (every picture encoded), in the stream's order, and whether each is a key picture; nothing is written. The disc's estimate
+/// counts the black of its titles by them: their size is the same at every bit rate (the encoder spends next to nothing on
+/// black), but for a few bytes of the stream's headers.
+///
+/// # Errors
+///
+/// When there are no or too many frames, or the stream cannot be encoded.
+pub fn black_picture_sizes(
+    frames: u64,
+    options: &HdOptions,
+) -> Result<Vec<(u32, bool)>, TranscodeError> {
+    validate_options(options, false)?;
+    if frames == 0 || frames > MOST {
+        return Err(TranscodeError::Unsupported(
+            "a gap must be between one frame and ten hours".to_string(),
+        ));
+    }
+    let mut sizes = Vec::new();
+    pictures(frames, options, &mut |picture| {
+        let bytes = u32::try_from(picture.data.len()).unwrap_or(u32::MAX);
+        sizes.push((bytes, picture.keyframe));
+        Ok(())
+    })?;
+    Ok(sizes)
+}
+
 /// [`encode_h264_black`]; without `again`, every picture encoded. Whether groups were written again.
 fn encode(
     frames: u64,
@@ -323,5 +350,35 @@ mod tests {
         let shown = units.iter().map(|unit| unit.pts).max().unwrap();
         assert_eq!(shown, i64::try_from(frames - 1).unwrap() * 3_750);
         assert!(super::encode_h264_black(super::MOST + 1, &es, &index, &options).is_err());
+    }
+
+    /// M6.1650: the sizes the estimate counts the black by are those of the pictures of the stream: H.264 frames and fields,
+    /// and MPEG-2, a group cut short at the end.
+    #[test]
+    fn the_sizes_of_the_black_are_those_written() {
+        let dir = TempDir::new("transcode-black-sizes").unwrap();
+        let (es, index) = (dir.join("black.es"), dir.join("black.idx"));
+        let film = options(HdCodec::H264, (320, 192), (24_000, 1001));
+        let fields = HdOptions {
+            interlaced: true,
+            ..options(HdCodec::H264, (320, 192), (25, 1))
+        };
+        let hd = options(HdCodec::Mpeg2, (1280, 720), (24_000, 1001));
+        for (number, (options, frames)) in [(film, 24 * 2 + 7), (fields, 25 * 3), (hd, 22 * 2 + 5)]
+            .into_iter()
+            .enumerate()
+        {
+            assert!(!encode(frames, (&es, &index), &options, false).unwrap());
+            let written: Vec<(u32, bool)> = read_h264_index(&index)
+                .unwrap()
+                .iter()
+                .map(|unit| (unit.len, unit.keyframe))
+                .collect();
+            let sizes = super::black_picture_sizes(frames, &options).unwrap();
+            assert_eq!(sizes, written, "format {number}");
+            assert_eq!(sizes.len() as u64, frames);
+        }
+        let film = options(HdCodec::H264, (320, 192), (24_000, 1001));
+        assert!(super::black_picture_sizes(0, &film).is_err());
     }
 }

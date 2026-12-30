@@ -6,7 +6,9 @@
 //! project is closed or DiscCraft quits: what is beside the project by then, and what a project let go unsaved no
 //! longer needs. What another app saved there and the project does not have stays (M6.1015: the subtitles and sound
 //! too). The folder's list is locked while its DiscCraft runs, so no other one takes it for a left-over; one left
-//! behind by a crash goes at a later start ([`clean_up`]), unless an autosaved copy still names it.
+//! behind by a crash goes at a later start ([`clean_up`]), unless an autosaved copy still names it. M6.1685: a start of a
+//! run with the same settings (whose copies it looks at), and of one with the user's usual settings for a folder of the
+//! versions before, whose list names none.
 //!
 //! M6.1222: what is cleared away is taken only from folders of this user's, and no link is followed: not to a folder of
 //! the temporary folder, nor to its list, nor to its `subtitles` and `menus`. (Before, on Linux, the temporary folder
@@ -33,6 +35,11 @@ const LIST: &str = "files.txt";
 const MADE: &str = "made";
 const MAKING: &str = "making";
 const KEPT: &str = "kept";
+/// M6.1685: and, first, whose settings the session's are: `profile` and the whole path of their config folder
+/// ([`own_profile`]), or `profile` alone when that cannot be written so. A start clears away only the folders of its own
+/// settings: its autosaved copies are the ones it looks at, and those of a run with settings of their own (the manual's
+/// captures, the GUI checks) are elsewhere.
+const PROFILE: &str = "profile";
 /// What the name of a file that is being written ends in.
 const PART: &str = ".part";
 /// The most of a list that is read.
@@ -172,7 +179,9 @@ impl RunFolder {
                 .open(folder.join(LIST))
                 .ok()
                 .filter(|list| list.try_lock().is_ok());
-            return Self { folder, list };
+            let made = Self { folder, list };
+            made.write(&profile_line(own_profile().as_deref()));
+            return made;
         }
     }
 
@@ -250,7 +259,9 @@ impl RunFolder {
         let Some(text) = self.read_list() else {
             return;
         };
-        let Listed { made, making, kept } = listed(&text);
+        let Listed {
+            made, making, kept, ..
+        } = listed(&text);
         let mut in_use = false;
         for kind in [SUBTITLES, MENUS] {
             let folder = self.folder.join(kind);
@@ -311,6 +322,8 @@ struct Listed<'a> {
     making: BTreeSet<&'a str>,
     /// Those a project uses.
     kept: BTreeSet<&'a str>,
+    /// M6.1685: the settings it names ([`PROFILE`]): their config folder, `None` for one that cannot be told.
+    profiles: Vec<Option<&'a str>>,
 }
 
 fn listed(text: &str) -> Listed<'_> {
@@ -329,6 +342,12 @@ fn listed(text: &str) -> Listed<'_> {
             (Some(KEPT), Some(name), ..) => {
                 let _ = found.kept.insert(name);
             }
+            (Some(PROFILE), profile, None, None) => {
+                found
+                    .profiles
+                    .push(profile.filter(|profile| !profile.is_empty()));
+            }
+            (Some(PROFILE), ..) => found.profiles.push(None),
             _ => {}
         }
     }
@@ -688,12 +707,57 @@ fn files_of(project: &Project) -> impl Iterator<Item = &str> {
 }
 
 /// Removes what a DiscCraft that did not end as it should left in the temporary folder a day ago or earlier, except
-/// the folders whose name is `needed` (an autosaved copy of a project uses them).
+/// the folders whose name is `needed` (an autosaved copy of a project uses them). M6.1685: only those of a run with the
+/// settings of this one ([`PROFILE`]), whose copies `needed` looks at; and those of the versions before, whose lists name
+/// no settings, only when this run's are the user's usual ones ([`crate::own_folders::config_dir_is_usual`]).
 pub fn clean_up(needed: &dyn Fn(&str) -> bool) {
-    clean_up_before(SystemTime::now().checked_sub(LEFT_ALONE), needed);
+    let settings = Settings {
+        profile: own_profile(),
+        before_too: crate::own_folders::config_dir_is_usual(),
+    };
+    clean_up_before(SystemTime::now().checked_sub(LEFT_ALONE), &settings, needed);
 }
 
-fn clean_up_before(time: Option<SystemTime>, needed: &dyn Fn(&str) -> bool) {
+/// M6.1685: the settings of the run that clears left-over folders away ([`clean_up`]).
+struct Settings {
+    /// Their config folder, as a list names it ([`own_profile`]).
+    profile: Option<String>,
+    /// Whether they are the user's usual ones: the folders of the versions before M6.1685 are cleared away too.
+    before_too: bool,
+}
+
+impl Settings {
+    /// Whether the left-over folder whose list names `profiles` is one of a run with these settings. When the list names
+    /// none, it was made by a version before M6.1685, and is taken for one when these are the user's usual settings. One
+    /// that names other settings, its settings twice, or settings that cannot be told is left as it is.
+    fn own(&self, profiles: &[Option<&str>]) -> bool {
+        match profiles {
+            [] => self.before_too,
+            [Some(profile)] => self.profile.as_deref() == Some(*profile),
+            _ => false,
+        }
+    }
+}
+
+/// M6.1685: the config folder of this run's settings, as a list names it ([`PROFILE`]): the whole path, `None` when there
+/// is none, or it cannot be written in a line of the list.
+fn own_profile() -> Option<String> {
+    let dir = crate::own_folders::config_dir()?;
+    let dir = std::path::absolute(&dir).ok()?;
+    dir.to_str()
+        .filter(|dir| !dir.is_empty() && !dir.contains(['\n', '\r', '\t']))
+        .map(str::to_owned)
+}
+
+/// M6.1685: the line of a list that names the settings `profile` ([`PROFILE`]).
+fn profile_line(profile: Option<&str>) -> String {
+    profile.map_or_else(
+        || PROFILE.to_owned(),
+        |profile| format!("{PROFILE}\t{profile}"),
+    )
+}
+
+fn clean_up_before(time: Option<SystemTime>, settings: &Settings, needed: &dyn Fn(&str) -> bool) {
     // M6.1222: only in a folder of this user's that nobody else can change. One an older DiscCraft left open to the
     // others is closed first; none is made.
     let root = temporary_root();
@@ -714,10 +778,17 @@ fn clean_up_before(time: Option<SystemTime>, needed: &dyn Fn(&str) -> bool) {
         let old = std::fs::symlink_metadata(folder.join(LIST))
             .and_then(|list| list.modified())
             .is_ok_and(|modified| modified < time);
-        if old
-            && !needed(name)
-            && let Some(left) = RunFolder::take(&folder)
-        {
+        if !old {
+            continue;
+        }
+        let Some(left) = RunFolder::take(&folder) else {
+            continue;
+        };
+        // M6.1685: a list that cannot be read is left as it is.
+        let own = left
+            .read_list()
+            .is_some_and(|text| settings.own(&listed(&text).profiles));
+        if own && !needed(name) {
             left.clear(&[]);
         }
     }
@@ -745,8 +816,8 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
     use super::{
-        LIST, MAKING, RUN, RunFolder, SUBTITLES, clean_up_before, in_json, menu_folder_of,
-        subtitle_folder_of, temporary_root,
+        LIST, MAKING, PROFILE, RUN, RunFolder, SUBTITLES, Settings, clean_up_before, in_json,
+        menu_folder_of, own_profile, subtitle_folder_of, temporary_root,
     };
     use crate::Session;
     use disccraft_test_support::TempDir;
@@ -772,6 +843,14 @@ mod tests {
     fn paths(session: &Session) -> Vec<PathBuf> {
         let assets = session.project.assets.values();
         assets.map(|asset| PathBuf::from(&asset.path)).collect()
+    }
+
+    /// The settings of this run, which clear away the folders of the versions before too (M6.1685).
+    fn this_run() -> Settings {
+        Settings {
+            profile: own_profile(),
+            before_too: true,
+        }
     }
 
     /// The session's temporary folder.
@@ -977,7 +1056,7 @@ mod tests {
         let running = Session::new();
         let run = run_of(&running);
         let file = made(&running, running.subtitle_folder(), "film.dts", "sound");
-        clean_up_before(later, &ours(&run));
+        clean_up_before(later, &this_run(), &ours(&run));
         assert!(file.is_file());
         drop(running);
         assert!(!run.exists());
@@ -985,10 +1064,11 @@ mod tests {
         let (file, run) = crashed("film.dts");
         clean_up_before(
             SystemTime::now().checked_sub(Duration::from_secs(60)),
+            &this_run(),
             &ours(&run),
         );
         assert!(file.is_file(), "another app may still have it open");
-        clean_up_before(later, &|_| true);
+        clean_up_before(later, &this_run(), &|_| true);
         assert!(file.is_file(), "an autosaved copy needs it");
 
         // Recovered: it is this session's now, comes along at the save, and goes when DiscCraft quits.
@@ -997,7 +1077,7 @@ mod tests {
         let _ = project.add_asset(&file).unwrap();
         let mut recovered = Session::of(project, None);
         recovered.adopt_files();
-        clean_up_before(later, &ours(&run));
+        clean_up_before(later, &this_run(), &ours(&run));
         assert!(file.is_file());
         recovered.save(Some(&dir.join("disc.dcproj"))).unwrap();
         let own = paths(&recovered);
@@ -1010,7 +1090,7 @@ mod tests {
         RunFolder::take(&run).unwrap().kept(&file);
         let (_, other) = crashed("left.dts");
         for run in [&run, &other] {
-            clean_up_before(later, &ours(run));
+            clean_up_before(later, &this_run(), &ours(run));
         }
         assert!(file.is_file());
         assert!(!other.exists());
@@ -1067,12 +1147,116 @@ mod tests {
             return;
         }
         let later = SystemTime::now().checked_add(Duration::from_secs(60));
-        clean_up_before(later, &|other| other != name);
+        clean_up_before(later, &this_run(), &|other| other != name);
         let left = (file.is_file(), outside.join(LIST).is_file());
         // (A link to a folder is removed as a file on Linux and macOS, as a folder on Windows.)
         let _ = std::fs::remove_file(&link).or_else(|_| std::fs::remove_dir(&link));
         assert_eq!(left, (true, true));
         assert!(!link.exists());
+    }
+
+    /// M6.1685: a session's folder names its settings first in its list, the whole path of their config folder (where
+    /// their autosaved copies are).
+    #[test]
+    fn a_sessions_folder_names_its_settings() {
+        let session = Session::new();
+        let run = run_of(&session);
+        // As a crash leaves it: the lock is gone, and the list can be read.
+        std::mem::forget(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+            move || {
+                let _session = session;
+                std::panic::resume_unwind(Box::new("crash"));
+            },
+        )));
+        let list = std::fs::read_to_string(run.join(LIST)).unwrap();
+        std::fs::remove_dir_all(&run).unwrap();
+        let profile = own_profile();
+        // (A whole path, so that a run started in another folder does not take it for its own.)
+        assert!(
+            profile
+                .as_deref()
+                .is_none_or(|profile| Path::new(profile).is_absolute())
+        );
+        assert_eq!(
+            list.lines().next(),
+            Some(super::profile_line(profile.as_deref()).as_str()),
+            "{list}"
+        );
+    }
+
+    /// M6.1685: a start clears away only the left-over folders of a run with its own settings: one of other settings (a
+    /// run with a settings folder of its own, whose autosaved copies this one does not look at), one whose list names its
+    /// settings twice, or in a way that cannot be told, or the same folder written otherwise (its case, a short name, a
+    /// slash), stays; one of a version before M6.1685, whose list names no settings, goes only with the user's usual
+    /// settings. Every start cleared away each left-over folder its own copies did not name.
+    #[test]
+    fn a_start_clears_away_only_the_folders_of_its_own_settings() {
+        let root = temporary_root();
+        assert!(disccraft_project::private_folder(&root));
+        let mark = format!("{RUN}m1685-{}-", std::process::id());
+        let own = r"C:\Users\a\AppData\Roaming";
+        let lists = [
+            ("own", format!("{PROFILE}\t{own}\n")),
+            (
+                "own-then-made",
+                format!("{PROFILE}\t{own}\nmade\t1\t1\tsubtitles/x.srt\n"),
+            ),
+            ("other", format!("{PROFILE}\tC:\\work\\captures\\appdata\n")),
+            (
+                "cased",
+                format!("{PROFILE}\tc:\\users\\a\\appdata\\roaming\n"),
+            ),
+            (
+                "short",
+                format!("{PROFILE}\tC:\\Users\\A~1\\AppData\\Roaming\n"),
+            ),
+            (
+                "slashed",
+                format!("{PROFILE}\tC:/Users/a/AppData/Roaming\n"),
+            ),
+            ("twice", format!("{PROFILE}\t{own}\n{PROFILE}\t{own}\n")),
+            ("untold", format!("{PROFILE}\n")),
+            ("broken", format!("{PROFILE}\t{own}\tmore\n")),
+            ("empty", format!("{PROFILE}\t\n")),
+            ("before", String::new()),
+        ];
+        let folders: Vec<(&str, PathBuf)> = lists
+            .iter()
+            .map(|(name, list)| {
+                let folder = root.join(format!("{mark}{name}"));
+                disccraft_project::create_private_dir(&folder).unwrap();
+                std::fs::write(folder.join(LIST), list).unwrap();
+                (*name, folder)
+            })
+            .collect();
+        let later = SystemTime::now().checked_add(Duration::from_secs(60));
+        // Only this test's own folders may go.
+        let others = |name: &str| !name.starts_with(&mark);
+        let left = || -> Vec<&str> {
+            folders
+                .iter()
+                .filter(|(_, folder)| folder.exists())
+                .map(|(name, _)| *name)
+                .collect()
+        };
+        let settings = |before_too| Settings {
+            profile: Some(own.to_owned()),
+            before_too,
+        };
+        clean_up_before(later, &settings(false), &others);
+        let with_others = left();
+        clean_up_before(later, &settings(true), &others);
+        let with_usual = left();
+        for (_, folder) in &folders {
+            let _ = std::fs::remove_dir_all(folder);
+        }
+        let kept = [
+            "other", "cased", "short", "slashed", "twice", "untold", "broken", "empty",
+        ];
+        let mut before = kept.to_vec();
+        before.push("before");
+        assert_eq!(with_others, before, "settings of its own");
+        assert_eq!(with_usual, kept, "the user's usual settings");
     }
 
     /// M6.968: a file that cannot be put beside the project is told, and stays where the project uses it.

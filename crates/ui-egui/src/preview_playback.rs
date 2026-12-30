@@ -34,6 +34,9 @@ thread_local! {
     /// M6.1621: how many times a title the preview played has ended by itself on this thread (the VM told, its end action
     /// runs): for a test to tell what closed a Blu-ray's pop-up menu (a new play of the title begins with it closed).
     pub(crate) static ENDED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// M6.1635: nothing is made ready ahead in the preview on this thread (a test's): what comes after a title starts when the
+    /// title has ended, as on a computer that did not get to it in time.
+    pub(crate) static NOTHING_READY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// プレビューで再生しているタイトル。
@@ -127,6 +130,13 @@ impl NextUp {
         }
     }
 
+    /// M6.1684: says whether the sound of the motion menu in it was given to follow on the output of what plays before it.
+    pub(crate) fn given(&mut self, given: bool) {
+        if let Some(menu) = self.menu.as_mut() {
+            menu.given_as(given);
+        }
+    }
+
     /// The player that was made ready, and how long it plays.
     pub(crate) fn player(&self) -> Option<(&Player, f64)> {
         let clip = self.clip.as_ref();
@@ -140,17 +150,39 @@ impl NextUp {
 pub(crate) struct Before {
     pub(crate) ended: Ended,
     pub(crate) next: NextUp,
-    /// A pass went by: what comes next has started, or plays nothing.
-    seen: bool,
+    /// Since when a pass went by: what comes next has started, or plays nothing.
+    seen: Option<Instant>,
 }
+
+/// M6.1628: how long at most the output of what played is kept after that, for the end of its sound to be heard, when nothing comes
+/// after it: far longer than an output says it takes to play what it takes (a second at most), for one that stopped taking.
+pub(crate) const HEARD_OUT_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
 impl Before {
     pub(crate) fn new(ended: Ended, next: NextUp) -> Self {
         Self {
             ended,
             next,
-            seen: false,
+            seen: None,
         }
+    }
+
+    /// Whether nothing comes after it, a pass having gone by (M6.1528), and its sound is heard to its end (M6.1628: its output was
+    /// let go of then, and what that had not taken and played of it by then was not heard: the end of a title's sound, on a
+    /// busy computer).
+    fn is_over(&mut self) -> bool {
+        let Some(seen) = self.seen else {
+            self.seen = Some(Instant::now());
+            return false;
+        };
+        let next = &self.next;
+        let made_ready = next.clip.is_some() || next.show.is_some() || next.menu.is_some();
+        let left = self
+            .ended
+            .out
+            .as_ref()
+            .is_some_and(crate::audio_out::AudioOut::sound_left);
+        made_ready || !left || seen.elapsed() >= HEARD_OUT_WAIT
     }
 
     /// After a playback that was broken off: only its output is left, silent.
@@ -263,6 +295,13 @@ impl DiscCraftApp {
 
 #[cfg(test)]
 impl PreviewPlayback {
+    /// M6.1635: whether it is a slideshow whose sound plays.
+    pub(crate) fn plays_show_sound(&self) -> bool {
+        self.slides
+            .as_ref()
+            .is_some_and(|slides| slides.sound.is_some())
+    }
+
     /// Whether what comes next is ready: nothing (`None`) before it was looked at.
     pub(crate) fn has_ready(&self) -> Option<bool> {
         self.next.as_ref().map(|next| next.player().is_some())
@@ -1522,7 +1561,7 @@ impl DiscCraftApp {
             }
             let _ = self
                 .preview_before
-                .take_if(|before| !open || std::mem::replace(&mut before.seen, true));
+                .take_if(|before| !open || before.is_over());
             if self.preview_before.is_some() {
                 ctx.request_repaint();
             }
@@ -1799,6 +1838,7 @@ impl DiscCraftApp {
         match status {
             PlayerStatus::Playing => {
                 self.make_preview_next_ready(ctx);
+                self.make_menu_plays_ready(ctx);
                 ctx.request_repaint();
             }
             PlayerStatus::Ended => {}
@@ -1871,6 +1911,10 @@ impl DiscCraftApp {
     /// M6.1528: makes what comes after the stretch that plays ready, once that comes within [`READY_AHEAD`] of its end, as the
     /// Monitor does the next clip (M6.1495): where the title goes on by itself. What the viewer chooses is not known before.
     fn make_preview_next_ready(&mut self, ctx: &egui::Context) {
+        #[cfg(test)]
+        if NOTHING_READY.with(std::cell::Cell::get) {
+            return;
+        }
         let revision = self.session.revision;
         // (Edited: what comes next may be another.)
         if self
@@ -1898,14 +1942,47 @@ impl DiscCraftApp {
             }
         }
         let rate = player.and_then(Player::audio).map(|feed| feed.rate());
-        let next = self.preview_next(ctx, rate);
+        let mut next = self.preview_next(ctx, rate);
         if let Some(playback) = self.preview_playback.as_mut() {
-            if let Some(ready) = next.player() {
-                sound_follows(playback.sound().0, length, ready);
-            }
+            let given = next
+                .player()
+                .is_some_and(|ready| sound_follows(playback.sound().0, length, ready));
+            next.given(given);
             playback.next = Some(next);
             playback.revision = revision;
         }
+    }
+
+    /// M6.1684: where the plays of menus made ready after the title that plays begin ([`Self::make_menu_plays_ready`]): the
+    /// step of the navigation to what comes after it (`"end"`, or the chapter it plays into), how long it plays on by the
+    /// clock, seconds, and the rate of its sound. Not for a title that goes on in its timeline or playlist, a slideshow, or one
+    /// whose end or picture is not there yet.
+    pub(crate) fn title_steps_on(&self) -> Option<(serde_json::Value, f64, Option<u32>)> {
+        let playback = self.preview_playback.as_ref()?;
+        if playback.slides.is_some() || playback.alternative.is_some() {
+            return None;
+        }
+        let step = match playback.follows {
+            Follows::End => serde_json::json!("end"),
+            Follows::Chapter(chapter) => serde_json::json!(chapter),
+            Follows::Clip(_) | Follows::Entry(_) => return None,
+        };
+        let end = playback.clip.1?;
+        let shown = playback.frame.as_ref().map(|(_, seconds)| *seconds)?;
+        let rate = playback.player.as_ref().and_then(Player::audio);
+        Some((step, (end - shown).max(0.0), rate.map(|feed| feed.rate())))
+    }
+
+    /// M6.1684: the first play of a menu made ready after the title that plays, and the output of the title's sound.
+    pub(crate) fn title_menu_next(
+        &mut self,
+    ) -> Option<(&mut MotionPlay, Option<&crate::audio_out::AudioOut>)> {
+        let playback = self.preview_playback.as_mut()?;
+        if playback.slides.is_some() {
+            return None;
+        }
+        let menu = playback.next.as_mut()?.menu.as_deref_mut()?;
+        Some((menu, playback.out.as_ref()))
     }
 
     /// What comes after the stretch of a title that plays, made ready for an output of `rate`.
@@ -1969,6 +2046,8 @@ impl DiscCraftApp {
             let menu = found.map(|found| {
                 let mut play = self.next_motion_play(menu.pgcn, &found);
                 play.ready_from(state.menu_play.map_or(0.0, |told| told.from), rate);
+                // (M6.1684: whether the navigation tells of its plays: what comes after it is asked of it.)
+                play.told_as(state.menu_play.map(|told| told.number));
                 play
             });
             return menu.map_or_else(NextUp::default, NextUp::of_menu);
@@ -2120,8 +2199,10 @@ impl DiscCraftApp {
         ];
         for (name, now, track) in chosen {
             if let Some(track) = track.filter(|track| now != Some(*track))
-                && let Some(state) =
-                    self.run_query("preview.streams", serde_json::json!({ name: track }))
+                && let Some(state) = self.run_query(
+                    "preview.streams",
+                    serde_json::json!({ name: track, "player": true }),
+                )
             {
                 self.preview = crate::monitor::parse_preview_state(&state);
                 playback.streams = (self.preview.audio, self.preview.subtitle);
@@ -2160,7 +2241,14 @@ impl DiscCraftApp {
             playback.was_ready = ready.is_some();
         }
         let mut before = before.map(|before| before.ended);
-        let out = Ended::output(&mut before, ready.is_some());
+        // M6.1632: after a playback that ended (not one broken off: its output is silent already), what is left of its sound is
+        // heard before that of this one, which was not made ready. It was cut off where the output was: on a busy computer, the
+        // last 96 frames of a clip whose length was not known when it started, when its sound went on past its pictures.
+        let after = ready.is_none()
+            && before
+                .as_ref()
+                .is_some_and(|before| before.player.is_some());
+        let out = Ended::output(&mut before, ready.is_some() || after);
         let player = match ready {
             Some(ready) => ready.player,
             None => {
@@ -2178,8 +2266,15 @@ impl DiscCraftApp {
         if let Some(note) = playback.disc_picture.note() {
             self.status = left_off.unwrap_or_else(|| note.to_owned());
         }
+        let played = |device: crate::audio_out::AudioDevice, feed| {
+            if after {
+                device.play_after(feed, out)
+            } else {
+                device.play_on(feed, out)
+            }
+        };
         playback.out = match (device, player.audio()) {
-            (Some(device), Some(feed)) => match device.play_on(feed, out) {
+            (Some(device), Some(feed)) => match played(device, feed) {
                 Ok(out) => Some(out),
                 Err(message) => {
                     self.status = tlf!("Playing without sound: {message}", message = message);
@@ -2665,9 +2760,10 @@ impl DiscCraftApp {
 
     /// Tells the VM the title is at `chapter` now (an entry or a slide ended and the next began).
     fn preview_chapter(&mut self, chapter: u16) {
-        if let Some(state) =
-            self.run_query("preview.chapter", serde_json::json!({ "chapter": chapter }))
-        {
+        if let Some(state) = self.run_query(
+            "preview.chapter",
+            serde_json::json!({ "chapter": chapter, "player": true }),
+        ) {
             self.preview = crate::monitor::parse_preview_state(&state);
         }
     }
@@ -2846,14 +2942,17 @@ impl DiscCraftApp {
             (Some(before.ended), before.next.show)
         });
         let ready = show.filter(|(_, ready)| *ready == audio);
-        let out = Ended::output(&mut ended, ready.is_some());
+        // M6.1635: after a title that ended, what is left of its sound is heard before that of the slideshow, which was not made
+        // ready (as after a clip, M6.1632). It was cut off where the output was.
+        let after = ready.is_none() && ended.as_ref().is_some_and(|ended| ended.player.is_some());
+        let out = Ended::output(&mut ended, ready.is_some() || after);
         let player = ready.map_or_else(
             || show_player(audio, (from, end), self.preview_fps()),
             |(player, _)| player,
         );
         let out = player
             .audio()
-            .and_then(|feed| match device.play_on(feed, out) {
+            .and_then(|feed| match device.play_on_as(feed, out, after) {
                 Ok(out) => Some(out),
                 Err(message) => {
                     self.status = tlf!("Playing without sound: {message}", message = message);

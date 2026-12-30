@@ -99,6 +99,8 @@ pub(crate) struct Window {
     pub(crate) chosen_rows: Vec<crate::menu_model::MenuCommand>,
     /// The pictures a renderer would have ([`Window::keep_pictures`]).
     renderer: Option<crate::graphics::tests::Renderer>,
+    /// M6.1667: how soon the last pass asked to be drawn again (`Duration::MAX`: not until something happens).
+    pub(crate) drawn_again: std::time::Duration,
     _sandbox: Sandbox,
 }
 
@@ -135,6 +137,7 @@ impl Window {
             runtime_keys: false,
             chosen_rows: Vec::new(),
             renderer: None,
+            drawn_again: std::time::Duration::MAX,
             _sandbox: sandbox,
         }
     }
@@ -244,6 +247,8 @@ impl Window {
             self.chosen_rows.extend(chosen);
         }
         let mut output = self.ctx.run_ui(input, |ui| app.ui(ui));
+        let root = output.viewport_output.get(&egui::ViewportId::ROOT);
+        self.drawn_again = root.map_or(std::time::Duration::MAX, |root| root.repaint_delay);
         app.dialogs.show_pending(None::<&eframe::Frame>);
         if let Some(renderer) = &mut self.renderer {
             renderer.paint(&mut output);

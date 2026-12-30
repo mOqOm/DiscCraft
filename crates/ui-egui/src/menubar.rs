@@ -529,10 +529,17 @@ impl DiscCraftApp {
         let selected = menu && !self.selected_buttons.is_empty();
         // With no menu buttons chosen, Copy / Paste / Duplicate act on the item chosen in the Project panel. M6.1516: not
         // on the timeline in the Timeline Viewer in use (Encore CS6 greys them there with nothing chosen).
-        let item =
+        // M6.1687: Copy keeps an asset too (Encore CS6, docs/encore-behavior.md 9.157), which only Paste in the Menu
+        // Viewer uses ([`Self::menu_paste_target`]); Duplicate does not make one.
+        let item = !selected && !self.in_timeline_viewer() && self.copies(self.selection);
+        let duplicate_item =
             !selected && !self.in_timeline_viewer() && self.copyable_item(self.selection).is_some();
         let paste_buttons = menu && !self.button_clipboard.buttons.is_empty();
-        let paste_item = self.copyable_item(self.project_clipboard).is_some();
+        // M6.1687: grey in the Timeline Viewer in use (Encore CS6, after a timeline was copied); in the Menu Viewer in
+        // use, the copied row goes on its menu.
+        let paste_item = (!self.in_timeline_viewer()
+            && self.copyable_item(self.project_clipboard).is_some())
+            || self.menu_paste_target().is_some();
         // A graphic layer chosen in the menu is cut or copied for Paste as Subpicture (Encore); M6.1386: a layer of
         // the menu's PSD chosen with the Direct Selection tool is copied (Encore's).
         let graphic = self
@@ -583,7 +590,7 @@ impl DiscCraftApp {
         );
         m.action(
             Action::Duplicate,
-            open && (selected || objects || item || track_copy),
+            open && (selected || objects || duplicate_item || track_copy),
         );
     }
 
@@ -1132,6 +1139,36 @@ impl DiscCraftApp {
     /// Edit ▸ Cut, Copy, Paste and Duplicate: of a graphic layer, menu buttons, the subtitle clip chosen in the
     /// Timeline Viewer (M6.1230; Duplicate there copies the subtitle track, M6.1268) or the item chosen in the Project
     /// panel.
+    /// Edit ▸ Paste (M6.1687: split from [`Self::run_clipboard_action`]).
+    fn paste_clipboard(&mut self, ui: &Ui) {
+        // Buttons copied here or in another DiscCraft (the system clipboard's text) go into the menu.
+        let from_system = self
+            .pasted_text
+            .as_deref()
+            .is_some_and(|text| crate::button_edit::parse_clipboard(text).is_some());
+        let item = self.copies(self.project_clipboard);
+        let buttons = self.edit_menu_target().is_some()
+            && (!self.button_clipboard.buttons.is_empty() || (from_system && !item));
+        // M6.1498: what was chosen together and copied last (buttons copied in another DiscCraft after it
+        // are on the system's clipboard, and pasted).
+        let objects =
+            self.edit_menu_target().is_some() && self.choice_clipboard.is_some() && !from_system;
+        if objects {
+            let _ = self.paste_menu_choice();
+        } else if buttons {
+            self.paste_buttons();
+        } else if self.subtitle_paste_track().is_some() {
+            // M6.1230: a copied subtitle clip, at the playhead of the timeline in the viewer.
+            self.paste_subtitle_clip(ui.ctx());
+        } else if let Some(menu) = self.menu_paste_target() {
+            // M6.1687: the Project panel row copied last goes on the menu (Encore CS6).
+            self.paste_on_menu(menu);
+        } else if !self.in_timeline_viewer() {
+            // M6.1687: not in the Timeline Viewer in use, where Encore CS6 greys it.
+            self.duplicate_item(self.project_clipboard);
+        }
+    }
+
     fn run_clipboard_action(&mut self, ui: &Ui, action: Action) {
         match action {
             Action::Cut => {
@@ -1188,36 +1225,11 @@ impl DiscCraftApp {
                 } else if let Some(chosen) = self.chosen_subtitle_clip() {
                     // M6.1230: the subtitle clip chosen in the Timeline Viewer.
                     let _ = self.copy_subtitle_clip(ui.ctx(), chosen);
-                } else if !self.in_timeline_viewer() && self.copyable_item(self.selection).is_some()
-                {
+                } else if !self.in_timeline_viewer() && self.copies(self.selection) {
                     self.copy_item(ui.ctx(), self.selection);
                 }
             }
-            Action::Paste => {
-                // Buttons copied here or in another DiscCraft (the system clipboard's text) go into the menu.
-                let from_system = self
-                    .pasted_text
-                    .as_deref()
-                    .is_some_and(|text| crate::button_edit::parse_clipboard(text).is_some());
-                let item = self.copyable_item(self.project_clipboard).is_some();
-                let buttons = self.edit_menu_target().is_some()
-                    && (!self.button_clipboard.buttons.is_empty() || (from_system && !item));
-                // M6.1498: what was chosen together and copied last (buttons copied in another DiscCraft after it
-                // are on the system's clipboard, and pasted).
-                let objects = self.edit_menu_target().is_some()
-                    && self.choice_clipboard.is_some()
-                    && !from_system;
-                if objects {
-                    let _ = self.paste_menu_choice();
-                } else if buttons {
-                    self.paste_buttons();
-                } else if self.subtitle_paste_track().is_some() {
-                    // M6.1230: a copied subtitle clip, at the playhead of the timeline in the viewer.
-                    self.paste_subtitle_clip(ui.ctx());
-                } else {
-                    self.duplicate_item(self.project_clipboard);
-                }
-            }
+            Action::Paste => self.paste_clipboard(ui),
             Action::Duplicate => {
                 let buttons =
                     self.edit_menu_target().is_some() && !self.selected_buttons.is_empty();

@@ -14,7 +14,7 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
         label: "Build",
         menu: &["File"],
         shortcut: None,
-        params: r#"{"output": "folder" | "iso" | "ddp" (DVD only), "path": string, "cache"?: string, "projectCache"?: bool (false: the transcodes of a saved project are kept beside the output, not beside the project), "audioLanguage"?: "ja", "fit"?: bool (true: a disc that comes out larger than the capacity is built again, at most twice, with lower rates for the video DiscCraft converts at a rate of its own, when they make it fit; the lower rates stay for the project as it is, see disc.usage's fittedBytes and disc.forgetFit)} → {"output": string, "titles": n, "chapters": n, "totalBytes": n, "seconds": n, "layerBreak": sector or null, "leftOff": [{"kind", "id", "name"}] (what is not on the disc, as nothing leads to it and it would stop the build), "otherDiscs": [string] (a folder's: the other kind's disc made before in the same folder, left as it is: a Blu-ray's BDMV and CERTIFICATE beside a DVD, a DVD's VIDEO_TS and AUDIO_TS beside a Blu-ray), "problems": [{"code", "message"}] (the errors of project.check the disc was built with all the same: a link that leads to nothing, say; ask project.check before a build to have them first; then what the build found making the titles' video that a player may not play right: timelineBitrateTooHigh, a clip DiscCraft converted at a bit rate of its own that a Blu-ray player may not have in time; and discTooLarge: the disc was made, but takes more bytes as it is written, its file system too, than the capacity the project has), "fit": {"overBytes", "takenOffBytes", "bitrateBefore", "bitrateAfter"} or null (with discTooLarge: lower rates that would make it fit, what is taken off the room the titles have and the rate of the video DiscCraft converts at a rate of its own before and after, in bit/s; build again with "fit": true to have them; null for a disc that fits, and where lower rates would not make it fit: no video converted at a rate DiscCraft works out, the rates at their least), "fittedBytes": n (what the rates were lowered to take off the disc after a build that came out too large; 0: the usual rates), "rebuilt": n (with "fit": how many times the disc was built again at lower rates)}"#,
+        params: r#"{"output": "folder" | "iso" | "ddp" (DVD only), "path": string, "cache"?: string, "projectCache"?: bool (false: the transcodes of a saved project are kept beside the output, not beside the project), "audioLanguage"?: "ja", "fit"?: bool (true: a disc that comes out larger than the capacity is built again, at most twice, with lower rates for the video DiscCraft converts at a rate of its own, when they make it fit; the lower rates stay for the project as it is, see disc.usage's fittedBytes and disc.forgetFit)} → {"output": string, "titles": n, "chapters": n, "totalBytes": n, "seconds": n, "layerBreak": sector or null, "leftOff": [{"kind", "id", "name"}] (what is not on the disc, as nothing leads to it and it would stop the build), "otherDiscs": [string] (a folder's: the other kind's disc made before in the same folder, left as it is: a Blu-ray's BDMV and CERTIFICATE beside a DVD, a DVD's VIDEO_TS and AUDIO_TS beside a Blu-ray), "problems": [{"code", "message"}] (the errors of project.check the disc was built with all the same: a link that leads to nothing, say; ask project.check before a build to have them first; then what the build found making the titles' video that a player may not play right: timelineBitrateTooHigh, a clip DiscCraft converted at a bit rate of its own that a Blu-ray player may not have in time; and discTooLarge: the disc was made, but takes more bytes as it is written, its file system too, than the capacity the project has; and videoKeptOver: a clip's video came out over its bit rate and was not converted again to keep to it, as the cache's drive had no room for another copy of it, so the disc may be larger than estimated (its message says the bytes the drive needs free for that); a later build converts it again once the drive has the room), "fit": {"overBytes", "takenOffBytes", "bitrateBefore", "bitrateAfter"} or null (with discTooLarge: lower rates that would make it fit, what is taken off the room the titles have and the rate of the video DiscCraft converts at a rate of its own before and after, in bit/s; build again with "fit": true to have them; null for a disc that fits, and where lower rates would not make it fit: no video converted at a rate DiscCraft works out, the rates at their least; a DVD image or DDP image larger than a dual-layer DVD is not made: the build ends with an error that says its size, and "fit": true builds it again at lower rates as well when they make it fit), "fittedBytes": n (what the rates were lowered to take off the disc after a build that came out too large; 0: the usual rates), "rebuilt": n (with "fit": how many times the disc was built again at lower rates)}"#,
         enabled: always_enabled,
         run: run_build,
         journal: false,
@@ -217,6 +217,16 @@ fn project_cache(session: &Session, params: &Value) -> Result<Option<PathBuf>, S
         .map(|file| disccraft_build::project_cache_dir(file, session.project.settings.kind)))
 }
 
+/// M6.1658: while it is kept, the estimates count a slideshow rendered into the session's cache (the project's, beside its
+/// file; one not saved yet, beside the output it was built to) as large as its pictures came out.
+pub(super) fn shows_in(session: &Session) -> disccraft_dvd::ShowsIn {
+    let cache = project_cache(session, &Value::Null)
+        .ok()
+        .flatten()
+        .or_else(|| session.unsaved_cache.clone());
+    disccraft_dvd::ShowsIn::new(cache.as_deref())
+}
+
 /// M6.1356: a project not saved yet keeps its transcodes beside the output, which its first save takes along
 /// ([`Session::unsaved_cache`]); not a cache named for builds to share.
 fn note_unsaved_cache(session: &mut Session, options: &BuildOptions) {
@@ -282,19 +292,15 @@ fn run_build(session: &mut Session, params: &Value) -> CommandResult {
     };
     note_unsaved_cache(session, &options);
 
-    let mut report = disccraft_build::build(&session.project, &options)?;
     // M6.1616: a disc that does not fit, built again at lower rates when they make it fit (the window's Build Again to
-    // Fit), at most twice.
-    let mut rebuilt = 0_u64;
-    if crate::params::opt_bool(params, "fit")? == Some(true) {
-        while rebuilt < 2
-            && let Some(fit) = report.fit.take()
-        {
-            fit.remember();
-            report = disccraft_build::build(&session.project, &options)?;
-            rebuilt += 1;
-        }
-    }
+    // Fit), at most twice; M6.1633: and a DVD image larger than two layers, which is not made.
+    let most = if crate::params::opt_bool(params, "fit")? == Some(true) {
+        2
+    } else {
+        0
+    };
+    let (report, rebuilt) =
+        disccraft_build::build_to_fit(&session.project, &options, most, &mut |_, _| {})?;
     // M6.515: a DVD image's layer break goes into the project (saved with it).
     if output == OutputKind::Iso
         && session.project.settings.kind == disccraft_project::DiscKind::Dvd
@@ -371,7 +377,8 @@ fn fit_json(fit: &disccraft_dvd::DiscFit) -> Value {
 /// builds it (a link that leads to nothing, a button outside the frame), as `project.check` has them. M6.1398: then what
 /// the build found when it made the titles' video, which `project.check` cannot tell before (a clip DiscCraft converted at
 /// a bit rate it worked out itself that a player may not have in time: `timelineBitrateTooHigh`). M6.1569: and that the disc
-/// came out larger than the project's holds (`discTooLarge`).
+/// came out larger than the project's holds (`discTooLarge`). M6.1679: and a clip's video kept over its bit rate for want
+/// of room (`videoKeptOver`).
 fn built_with(
     project: &disccraft_project::Project,
     report: &disccraft_build::BuildReport,

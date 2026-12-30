@@ -24,13 +24,28 @@ const RATES: [(u32, u32); 8] = [
 /// The video of the Matroska file `path` from its header; `None` for another kind of file, one without H.264
 /// video or with one of fields, or a header that leaves out the length, the size or the frame duration (it is then
 /// opened as media).
+///
+/// M6.1660: kept while the file stays as it is ([`crate::Answers::of_read`]). Whether a file's facts can be had at once
+/// asks it ([`crate::probe_ready`]) of every video and sound of a project, in each pass of the window while a file is
+/// opened, and each read the head of the file: on the window's thread, a second each on a network drive.
 pub(crate) fn quick(path: &Path) -> Option<VideoProbe> {
-    let mut file = std::fs::File::open(path).ok()?;
+    static KNOWN: crate::Answers<(), Option<VideoProbe>> = crate::Answers::new();
+    KNOWN.of_read(path, (), || quick_now(path)).flatten()
+}
+
+/// [`quick`] from the file: `None` when its first bytes cannot be read, `Some(None)` when it is none to answer for.
+fn quick_now(path: &Path) -> Option<Option<VideoProbe>> {
+    let mut file = crate::read_trouble::open_file(path).ok()?;
     let mut magic = [0u8; 4];
     std::io::Read::read_exact(&mut file, &mut magic).ok()?;
     if magic != [0x1A, 0x45, 0xDF, 0xA3] {
-        return None;
+        return Some(None);
     }
+    Some(matroska_quick(path, file))
+}
+
+/// [`quick`] of the Matroska file `path`, read from `file`.
+fn matroska_quick(path: &Path, mut file: crate::read_trouble::ReadFile) -> Option<VideoProbe> {
     std::io::Seek::seek(&mut file, std::io::SeekFrom::Start(0)).ok()?;
     let source = file;
     let options = OpenOptions {
@@ -58,7 +73,7 @@ pub(crate) fn quick(path: &Path) -> Option<VideoProbe> {
     // runs on, less the time of the file's first block when its times do not start at 0 (M6.666).
     let whole = mkv.duration_ns()?;
     let index = mkv.track_of_kind(TrackKind::Video)?;
-    let mut file = std::fs::File::open(path).ok();
+    let mut file = crate::read_trouble::open_file(path).ok();
     let end = file
         .as_mut()
         .and_then(|file| video_end_ns(file, &mkv, index))
@@ -87,13 +102,13 @@ pub(crate) fn quick(path: &Path) -> Option<VideoProbe> {
 /// ([`video_end_ns`]; M6.734: the sound's of a file without video); `None` for another kind of file, a file without
 /// video or sound, or one whose end cannot be found from its tail.
 pub(crate) fn picture_length_ns(path: &Path) -> Option<u64> {
-    let mut file = std::fs::File::open(path).ok()?;
+    let mut file = crate::read_trouble::open_file(path).ok()?;
     let mut magic = [0u8; 4];
     std::io::Read::read_exact(&mut file, &mut magic).ok()?;
     if magic != [0x1A, 0x45, 0xDF, 0xA3] {
         return None;
     }
-    let header = std::fs::File::open(path).ok()?;
+    let header = crate::read_trouble::open_file(path).ok()?;
     let options = OpenOptions {
         index: false,
         verify_crc: false,
@@ -135,7 +150,11 @@ const MOST_ELEMENTS: usize = 100_000;
 /// ([`from_the_back`], M6.731: it kept the length its header gives, the picture held and the sound silent to it).
 /// `None` when no cluster of the track can be read, a cluster has no known size, or the tail is longer than
 /// [`MOST_TAIL`]: the caller keeps the segment's Duration then.
-pub(crate) fn video_end_ns(file: &mut std::fs::File, mkv: &MkvFile, track: usize) -> Option<u64> {
+pub(crate) fn video_end_ns(
+    file: &mut crate::read_trouble::ReadFile,
+    mkv: &MkvFile,
+    track: usize,
+) -> Option<u64> {
     let number = mkv.tracks.get(track)?.number;
     let from = mkv.cues.iter().rev().find_map(|point| {
         point
@@ -166,7 +185,11 @@ pub(crate) fn video_end_ns(file: &mut std::fs::File, mkv: &MkvFile, track: usize
 /// that starts after the sound shows its first frame until then). A file whose times do not start at 0 (a camera's
 /// second file, a recording cut out of a longer one) has the segment's Duration counted from 0 but starts later
 /// (M6.666). `None` when no cluster can be read.
-pub(crate) fn first_block_ns(file: &mut std::fs::File, mkv: &MkvFile, track: usize) -> Option<u64> {
+pub(crate) fn first_block_ns(
+    file: &mut crate::read_trouble::ReadFile,
+    mkv: &MkvFile,
+    track: usize,
+) -> Option<u64> {
     let blocks = scan(file, mkv, track, mkv.first_cluster?, true)?;
     u64::try_from(blocks.first?)
         .ok()?
@@ -178,7 +201,7 @@ pub(crate) fn first_block_ns(file: &mut std::fs::File, mkv: &MkvFile, track: usi
 /// known size or is larger than [`MOST_CLUSTER`], or more than [`MOST_TAIL`] bytes or [`MOST_ELEMENTS`] elements
 /// would be read.
 fn scan(
-    file: &mut std::fs::File,
+    file: &mut crate::read_trouble::ReadFile,
     mkv: &MkvFile,
     track: usize,
     from: u64,
@@ -219,7 +242,11 @@ fn scan(
 /// segment or of the file (at most [`MOST_ELEMENTS`]), then the clusters are read from the last one back until two
 /// that have a block of the track (the last one's frames may all be shown before the last frame of the one before),
 /// at most [`MOST_TAIL`] bytes. `None` as [`scan`] gives it.
-fn from_the_back(file: &mut std::fs::File, mkv: &MkvFile, track: usize) -> Option<LastBlocks> {
+fn from_the_back(
+    file: &mut crate::read_trouble::ReadFile,
+    mkv: &MkvFile,
+    track: usize,
+) -> Option<LastBlocks> {
     let (number, frame) = track_blocks(mkv, track)?;
     let file_end = file.metadata().ok()?.len();
     let mut clusters = Vec::new();
@@ -258,7 +285,7 @@ fn from_the_back(file: &mut std::fs::File, mkv: &MkvFile, track: usize) -> Optio
 /// Whether the Matroska file `file` is shorter than its Segment says (M6.731): the Segment's size, read from its head
 /// after the EBML header (RFC 8794: an ID and a size before each body), runs past the end of the file. A Segment of
 /// unknown size (a file written live) is not taken for cut short, nor a file that does not start as a Matroska file.
-fn cut_short(file: &mut std::fs::File) -> bool {
+fn cut_short(file: &mut crate::read_trouble::ReadFile) -> bool {
     let Some(file_end) = file.metadata().ok().map(|metadata| metadata.len()) else {
         return false;
     };
@@ -273,7 +300,7 @@ fn cut_short(file: &mut std::fs::File) -> bool {
 /// Whether the file `path` is a Matroska file cut short ([`cut_short`]): a copy or a download that stopped (M6.732:
 /// its pictures are not taken as they are, read one after another to the cut).
 pub(crate) fn is_cut_short(path: &Path) -> bool {
-    std::fs::File::open(path).is_ok_and(|mut file| cut_short(&mut file))
+    crate::read_trouble::open_file(path).is_ok_and(|mut file| cut_short(&mut file))
 }
 
 /// The EBML header's ID and the Segment's (RFC 8794, RFC 9559).
@@ -289,7 +316,10 @@ fn track_blocks(mkv: &MkvFile, track: usize) -> Option<(u64, Option<u64>)> {
 
 /// The head of the element at offset `at`: its ID, where its body starts and its size; `None` when it cannot be read
 /// or its size is unknown.
-pub(crate) fn head_at(file: &mut std::fs::File, at: u64) -> Option<(u32, u64, u64)> {
+pub(crate) fn head_at(
+    file: &mut crate::read_trouble::ReadFile,
+    at: u64,
+) -> Option<(u32, u64, u64)> {
     let mut head = [0u8; MOST_HEADER];
     let read = read_at(file, at, &mut head)?;
     let head = head.get(..read)?;
@@ -303,7 +333,7 @@ pub(crate) fn head_at(file: &mut std::fs::File, at: u64) -> Option<(u32, u64, u6
 /// the end of the file (`file_end`, a file cut short, M6.731), the blocks up to there. `None` when the cluster is
 /// larger than [`MOST_CLUSTER`] (M6.672: its buffer is not made then) or cannot be read.
 fn read_cluster_at(
-    file: &mut std::fs::File,
+    file: &mut crate::read_trouble::ReadFile,
     (body, size): (u64, u64),
     file_end: u64,
     blocks: &mut LastBlocks,
@@ -322,7 +352,11 @@ fn read_cluster_at(
 }
 
 /// Reads `buffer.len()` bytes (fewer at the end of the file) at `offset`; how many were read.
-pub(crate) fn read_at(file: &mut std::fs::File, offset: u64, buffer: &mut [u8]) -> Option<usize> {
+pub(crate) fn read_at(
+    file: &mut crate::read_trouble::ReadFile,
+    offset: u64,
+    buffer: &mut [u8],
+) -> Option<usize> {
     use std::io::{Read, Seek, SeekFrom};
     file.seek(SeekFrom::Start(offset)).ok()?;
     let mut filled = 0;

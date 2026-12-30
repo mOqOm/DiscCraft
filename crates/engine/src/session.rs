@@ -21,6 +21,10 @@ const EDITS_MAY_MAKE: &[&str] = &["buttonsOverlap", "tooManyButtons"];
 /// moved on a Blu-ray of two files (20 ms; 1 ms now). M6.1613: and another file put in the place of an asset's (Replace
 /// Asset), which reads how long each timeline of the file is before and after (M6.1605): some 12,700 times for the six
 /// timelines of 60 clips of 60 files (0.3 seconds; 40 ms now).
+/// M6.1641: and a DVD or a Blu-ray quality preset given to an asset or taken from it, after which how long each
+/// timeline that plays the asset and holds a poster frame is read (M6.1606): 167 times for a timeline of 24 clips of 24
+/// files with a poster frame (24 now), and for six timelines of 60 clips of 60 files with poster frames 0.12 to 0.15
+/// seconds (7 to 10 ms now).
 const LOOKED_AT_ONCE: &[&str] = &[
     "timeline.trimVideo",
     "timeline.moveVideo",
@@ -33,6 +37,8 @@ const LOOKED_AT_ONCE: &[&str] = &[
     "timeline.moveAudio",
     "subtitle.setCue",
     "asset.setPath",
+    "asset.setTranscode",
+    "asset.setBlurayTranscode",
 ];
 
 /// Maximum number of undo snapshots retained.
@@ -1058,11 +1064,16 @@ mod tests {
         let dir = disccraft_test_support::TempDir::new("session-closed-media")?;
         let (used, kept) = (dir.join("used.png"), dir.join("kept.png"));
         let picture = disccraft_test_support::pictures::stored_png(64, 48, [9, 99, 199]);
+        // M6.1684: opened, and asked for again while it is waited for: the tests running alongside can push it out of the
+        // files kept open (more than 64 of them, or their tables more than 256 MB), and nothing opens one let go of again
+        // unless it is asked for. It was asked for once: in a run of all the tests, the second kept.png was waited for as
+        // long as a test waits.
         let opened = |path: &Path| {
             let began = std::time::Instant::now();
             while !disccraft_transcode::media_open(path)
                 && began.elapsed() < disccraft_test_support::LONGEST_WAIT
             {
+                disccraft_transcode::warm(path);
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
             disccraft_transcode::media_open(path)
@@ -1071,7 +1082,6 @@ mod tests {
         for path in [&used, &kept] {
             std::fs::write(path, &picture)?;
             let _ = session.execute("asset.import", &serde_json::json!({ "path": path }))?;
-            disccraft_transcode::warm(path);
             assert!(opened(path), "{}", path.display());
         }
         // Another project, which uses one of them. (Whether the one it uses stays open is asked of the list, not of the
@@ -1092,7 +1102,6 @@ mod tests {
         let one = asset(session.execute("asset.import", &serde_json::json!({ "path": &used }))?);
         let two = asset(session.execute("asset.import", &serde_json::json!({ "path": &kept }))?);
         for path in [&used, &kept] {
-            disccraft_transcode::warm(path);
             assert!(opened(path), "{}", path.display());
         }
         let _ = session.execute(
@@ -1101,7 +1110,6 @@ mod tests {
         )?;
         assert!(!disccraft_transcode::media_open(&used));
         session.undo()?;
-        disccraft_transcode::warm(&used);
         assert!(opened(&used));
         session.redo()?;
         assert!(!disccraft_transcode::media_open(&used));

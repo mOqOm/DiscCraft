@@ -50,6 +50,17 @@ so it comes back in 1080i: choose **SD (MPEG-2)** again.
   >   frame leaves empty) and what the hardware encoder ([18.7](18-preferences.md#187-memory)) makes of its video beyond
   >   the target are counted as they come out. Only on a full disc where they would not fit is the bitrate lowered further, to
   >   the step at which they do (at a low bitrate, with many sound tracks, or with the hardware encoder).
+  > - At a low bitrate, video of very busy pictures (noise that changes every picture, heavy grain) can take more than
+  >   its bitrate with the encoder's usual decisions, however low the bitrate. When the processor's H.264 comes out more
+  >   than 1 % larger than its bitrate between its first and last seconds, it is encoded again with finer decisions, and
+  >   lower while it is still larger, so that it keeps to its bitrate (its conversion takes 2 to 9 times as long).
+  >   Other video, also video that takes a little more only at its start or end, is encoded once, as before.
+  >   Meanwhile the progress says **Transcoding ‹name› again to keep to its bit rate**: the first pass takes nine tenths
+  >   of the bar, and video that is not encoded again goes from there to its end at once. It is encoded again only when
+  >   the cache's drive has room for the video once more (the room a build asks for before it begins counts it once);
+  >   without that room it is kept as it was first made, larger than its bitrate, and the build goes on and says so at
+  >   its end (**The video of ‹names› came out over its bit rate …**, [12.1](12-check.md#121-problems-and-what-to-do)).
+  >   Each later build says so too, and the first one after the drive has the room encodes it again.
   > - `.m2ts` / `.mkv` / `.mp4` / `.mov` files containing H.264 that can be placed directly on Blu-ray, at exactly the
   >   frame rate of its title's format, are recorded without conversion (see [5.1](05-assets.md#51-how-to-import)): 1080p
   >   24 fps on a 23.976 disc makes a 24p title of its own, and 30 or 60 fps, which no Blu-ray format has, is converted.
@@ -123,8 +134,8 @@ for an HD Blu-ray.
   before the build ([12.1](12-check.md#121-problems-and-what-to-do))
 - **Reject audio truncation**: stops the build when sound that starts at or after the end of a title's video would be
   left off (when it is off, that sound does not go on). A title whose sound goes on past its video lasts, as in Encore,
-  to the sound's last whole frame, black after the video ([Timelines](06-timelines.md)): only the sound inside the frame
-  after that is left off. Its tip: **Stop if the
+  to the sound's last frame as Encore counts them, black after the video ([Timelines](06-timelines.md)): only sound
+  that fills less than three quarters of the frame after that is left off. Its tip: **Stop if the
   build would drop audio units at or beyond the end of the video.** Project Check names the audio tracks that go on
   past the end before the build ([12.1](12-check.md#121-problems-and-what-to-do)). It does not add sound formats,
   prevent re-encoding, or check that all of the source's sound survived editing

@@ -8,7 +8,6 @@
 //! further programs are left out. A disc never gets it as it is: a DVD cannot carry it, so it is converted to Dolby
 //! Digital like the other sound files.
 
-use std::fs::File;
 use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 
@@ -54,7 +53,7 @@ pub(crate) fn seconds(path: &Path) -> Option<f64> {
 /// and interleave dependent substreams, a recording's may change their channels and their rate, M6.853) the headers of
 /// all are walked.
 pub(crate) fn told(path: &Path) -> Option<Told> {
-    let file = File::open(path).ok()?;
+    let file = crate::read_trouble::open_file(path).ok()?;
     let bytes = file.metadata().ok()?.len();
     told_in(file, bytes)
 }

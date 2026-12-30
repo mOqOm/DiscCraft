@@ -14,7 +14,7 @@ use crate::app::DiscCraftApp;
 use crate::i18n::tlf;
 use disccraft_project::AssetId;
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::time::{Duration, SystemTime};
 
@@ -100,6 +100,8 @@ pub(crate) struct FileWatch {
     /// The assets read again since then, and their names: files saved one after the other are read as each is done, and the
     /// status bar tells of all of them (M6.1169).
     read_again: Vec<(AssetId, String)>,
+    /// M6.1667: how far the window was told of the media files opened again ([`DiscCraftApp::take_in_opened_again`]).
+    pub(crate) opened_again: disccraft_engine::MediaOpenedAgainTold,
     /// M6.1558, for tests: how many more passes the answer of the look going on is not taken (a window that long busy).
     #[cfg(test)]
     pub(crate) held: usize,
@@ -167,10 +169,43 @@ impl DiscCraftApp {
         if let Some(again) = again {
             ctx.request_repaint_after(Duration::from_secs_f64(again));
         }
+        self.take_in_opened_again(ctx);
         if let Some(seen) = self.file_watch.answer() {
             let before = std::mem::replace(&mut self.file_watch.seen, seen);
             self.note_files(&before);
             self.note_saved(&before);
+        }
+    }
+
+    /// M6.1660: the files that could not be opened as media, as they could not be read then (a network drive that went, a
+    /// disk with a place it could not read), are opened again in a while, and what is shown of them is found anew once they
+    /// open: they stayed ones that cannot be read until DiscCraft was started anew (Replace Asset with the same file did not
+    /// help either).
+    fn take_in_opened_again(&mut self, ctx: &egui::Context) {
+        let whole = |path: &str| std::path::absolute(path).unwrap_or_else(|_| PathBuf::from(path));
+        // M6.1666: those of this project only (another project's were opened again for as long as DiscCraft ran).
+        let assets = &self.session.project.assets;
+        let wanted = |path: &Path| assets.values().any(|asset| whole(&asset.path) == path);
+        if let Some(due) = disccraft_engine::open_media_again_when_due(&wanted) {
+            ctx.request_repaint_after(due);
+        }
+        let opened = disccraft_engine::media_opened_again(&mut self.file_watch.opened_again);
+        if opened.is_empty() {
+            return;
+        }
+        let again: Vec<AssetId> = self
+            .session
+            .project
+            .assets
+            .values()
+            .filter(|asset| opened.contains(&whole(&asset.path)))
+            .map(|asset| asset.id)
+            .collect();
+        for id in &again {
+            self.forget_pictures(Some(*id));
+        }
+        if !again.is_empty() {
+            self.mark_dirty();
         }
     }
 
@@ -211,7 +246,9 @@ impl DiscCraftApp {
             asset.offline = found == Found::Gone;
             noted |= changed;
             let let_go = found == Found::There && was == Some(Found::Held);
-            if let_go {
+            // (M6.1660: and one that came back with its drive: one that went while it was read was not opened again.)
+            let found_again = changed && found == Found::There;
+            if let_go || found_again {
                 disccraft_engine::open_media_again(Path::new(&asset.path));
             }
             if let_go || (changed && found != Found::Gone) {

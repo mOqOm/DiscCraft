@@ -48,7 +48,7 @@ fn is_between_in(path: &Path, codec: &str) -> bool {
 /// holds a sequence header (ISO/IEC 11172-2 2.4.2.3, the start code `00 00 01 B3`) that is not followed by a sequence
 /// extension (ISO/IEC 13818-2 6.2.2.3, the extension start code `00 00 01 B5`, which MPEG-2 puts straight after it).
 fn is_mpeg_1_in_mp4(path: &Path) -> bool {
-    let Ok(source) = std::fs::File::open(path) else {
+    let Ok(source) = crate::read_trouble::open_file(path) else {
         return false;
     };
     let Ok(file) = isobmff::open(&source) else {

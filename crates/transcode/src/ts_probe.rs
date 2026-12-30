@@ -61,7 +61,7 @@ pub(crate) fn quick(path: &Path) -> Option<VideoProbe> {
     if !looks_like_ts(path) {
         return None;
     }
-    let (source, file) = crate::ts_index::open(path)?;
+    let (source, file) = crate::ts_index::opened(path)?;
     let index = file.find(Kind::Video, |codec| *codec == Codec::H264)?;
     let units = &file.streams.get(index)?.units;
     let times = || units.iter().filter_map(|unit| unit.pts);

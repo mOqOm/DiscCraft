@@ -90,7 +90,8 @@ fn a_96_khz_24_bit_wav_is_lpcm_on_a_dvd() {
         "{text}"
     );
 
-    // The decoded samples are the file's (the title is as long as its two seconds of video).
+    // The decoded samples are the file's: the title is as long as its sound (M6.1344), 90 frames as Encore counts its
+    // 89.91 (M6.1661), so all of it, and silence after.
     let raw = |input: &PathBuf| {
         let output = Command::new(&ffmpeg)
             .args(["-v", "error", "-xerror", "-i"])
@@ -106,9 +107,17 @@ fn a_96_khz_24_bit_wav_is_lpcm_on_a_dvd() {
         output.stdout
     };
     let (decoded, source) = (raw(&vob), raw(&wav));
-    assert!(decoded.len() > 96_000 * 2 * 3, "{}", decoded.len());
-    assert!(decoded.len() < source.len());
-    assert!(decoded == source[..decoded.len()], "the samples differ");
+    assert!(
+        decoded.len() >= source.len(),
+        "{} of {}",
+        decoded.len(),
+        source.len()
+    );
+    assert!(decoded[..source.len()] == source, "the samples differ");
+    assert!(
+        decoded[source.len()..].iter().all(|byte| *byte == 0),
+        "not silence after the file"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 

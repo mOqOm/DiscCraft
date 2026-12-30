@@ -15,6 +15,9 @@ use std::time::Duration;
 use disccraft_transcode::hd::{HdCodec, HdOptions, transcode_h264};
 use disccraft_transcode::{RateMode, TranscodeError};
 
+/// M6.1671: the share of the work an H.264 encode that may be made again tells its first pass in.
+const FIRST: f32 = 0.9;
+
 #[test]
 fn a_stopped_hd_encode_returns_instead_of_hanging() {
     let Some(ffmpeg) = ffmpeg() else {
@@ -27,14 +30,17 @@ fn a_stopped_hd_encode_returns_instead_of_hanging() {
     // 30 pictures a second, four seconds of them; and 12 a second for 40, which are four stretches.
     let few = made(&ffmpeg, &dir, ("1280x720", "30000/1001", 4));
     let many = made(&ffmpeg, &dir, ("320x256", "12", 40));
+    // (M6.1671: the encode is told in the first nine tenths of the work, the rest being for making it again when it comes
+    // out over its target, which these do not.)
+    let first = |fraction: f32| fraction * FIRST;
     let results: Vec<_> = [0.0, 0.99]
-        .map(|fraction| stopped(&few, (1280, 720), (60_000, 1001), fraction))
+        .map(|fraction| stopped(&few, (1280, 720), (60_000, 1001), first(fraction)))
         .into_iter()
         // At the first picture that is looked at, near the end of that and at it, in the middle of the encoding and at its end.
         // On a computer of many cores the stretches have all ended by the time it asks; it is stopped all the same.
         .chain(
             [0.0, 0.19, 0.2, 0.4, 0.99]
-                .map(|fraction| stopped(&many, (320, 256), (12, 1), fraction)),
+                .map(|fraction| stopped(&many, (320, 256), (12, 1), first(fraction))),
         )
         .collect();
     let _ = std::fs::remove_dir_all(&dir);

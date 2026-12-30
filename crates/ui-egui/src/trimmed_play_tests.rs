@@ -18,6 +18,17 @@ type Stretch = (i64, i64);
 
 /// `seconds` seconds of moving picture, with a tone when `sound`.
 pub(crate) fn video(ffmpeg: &Path, path: &Path, seconds: u32, sound: bool) -> PathBuf {
+    video_of_gops(ffmpeg, path, seconds, sound, 15)
+}
+
+/// [`video`] with a GOP every `gop` pictures.
+pub(crate) fn video_of_gops(
+    ffmpeg: &Path,
+    path: &Path,
+    seconds: u32,
+    sound: bool,
+    gop: u32,
+) -> PathBuf {
     let mut command = std::process::Command::new(ffmpeg);
     command.args(["-v", "error", "-nostdin", "-y", "-f", "lavfi", "-i"]);
     command.arg(format!(
@@ -31,7 +42,8 @@ pub(crate) fn video(ffmpeg: &Path, path: &Path, seconds: u32, sound: bool) -> Pa
         command.args(["-f", "mpeg2video"]);
     }
     let made = command
-        .args(["-c:v", "mpeg2video", "-b:v", "3M", "-g", "15"])
+        .args(["-c:v", "mpeg2video", "-b:v", "3M", "-g"])
+        .arg(gop.to_string())
         .arg(path)
         .status();
     assert!(made.unwrap().success());
@@ -240,8 +252,9 @@ fn a_trimmed_clip_plays_up_to_its_out_point() {
         // The next clip right after it, with its own sound alone; both ends trimmed, and a gap after it.
         check(((0, 30), 30), None, &[30, 60]);
         check(((15, 30), 45), None, &[15, 30, 45, 75]);
-        // With a track that goes on past the video, and one that ends before the cut.
-        check(((0, 30), 40), Some(&much), &[30, 40, 70, 104]);
+        // With a track that goes on past the video (its 104.9 frames 105 as Encore counts them: M6.1661), and one that
+        // ends before the cut.
+        check(((0, 30), 40), Some(&much), &[30, 40, 70, 105]);
         check(((0, 30), 30), Some(&little), &[30, 60]);
     }
 }

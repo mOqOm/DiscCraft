@@ -74,6 +74,13 @@ pub use disccraft_transcode::look_at_files;
 /// Reads a media file again that could not be opened while another program held it (M6.1062).
 pub use disccraft_transcode::open_again as open_media_again;
 pub use disccraft_transcode::slideshow::{SlidePlace, ViewedShow};
+/// M6.1660: opens again, each on a thread of its own, the media files that could not be opened because they could not be
+/// read then, once their time is up (M6.1666: those the caller wants, the window's project's); and those that opened since it
+/// was last asked (the window finds their pictures anew). M6.1667: since the window that asks was last told (each its own).
+pub use disccraft_transcode::{
+    OpenedAgainTold as MediaOpenedAgainTold, open_again_when_due as open_media_again_when_due,
+    opened_again as media_opened_again,
+};
 pub use player::{
     AudioFeed, AudioOutlet, FrameLoader, FrameOf, FrameRequest, FrameSource, MAX_HEARD_SPEED,
     OutputTime, Player, PlayerAudio, PlayerAudioPart, PlayerFrame, PlayerStatus, StillClip,
@@ -114,8 +121,10 @@ pub struct CommandSpec {
 pub const STILL_READING: &str = "still reading what the edit needs of a video";
 
 pub use commands::{
-    FrameAnswer, FrameAsked, FrameMaking, FramePicture, NO_DOLBY_DIGITAL, NOT_IN_CLIP,
-    NOT_MENU_SOUND, POPUP_NOT_MADE, commands, find_command, frames_in_json, frames_made_here,
-    subtitle_language_from_name, subtitles_in_file, take_bluray_subtitle,
+    CHAPTER_GOP_TAKEN, FrameAnswer, FrameAsked, FrameMaking, FramePicture, NO_DOLBY_DIGITAL,
+    NOT_IN_CLIP, NOT_MENU_SOUND, POPUP_NOT_MADE, commands, find_command, frames_in_json,
+    frames_made_here, subtitle_language_from_name, subtitles_in_file, take_bluray_subtitle,
 };
+/// M6.1678: the program's caches in the temporary folder, tidied at a start.
+pub use disccraft_transcode::temp_cache::tidy_temporary_caches;
 pub use own_files::{clean_up as clean_up_left_files, subtitle_folder_of};

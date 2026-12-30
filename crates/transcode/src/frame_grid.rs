@@ -6,7 +6,6 @@
 //! a file are really shown, and which of them is asked for. M6.814: [`Moved`] does so for a
 //! file of film with 3:2 pulldown on a disc of film's rate, and (M6.1109) for one whose times waver ([`crate::steady`]).
 
-use std::fs;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -206,7 +205,7 @@ fn is_counted(stored: &[Tick], rate: FrameRate) -> bool {
 
 /// When all the pictures of the MP4 or QuickTime file at `path` are shown by its own times, in order.
 fn stored_of_mp4(path: &Path) -> Option<Vec<Tick>> {
-    let source = fs::File::open(path).ok()?;
+    let source = crate::read_trouble::open_file(path).ok()?;
     let file = isobmff::open(&source).ok()?;
     let number = file.track_of_kind(isobmff::TrackKind::Video)?;
     let times = times_of_mp4(&file, number, usize::MAX)?;
@@ -257,7 +256,7 @@ fn stored_of_matroska(path: &Path) -> Option<Vec<Tick>> {
         verify_crc: false,
         index_limit: None,
     };
-    let file = open_with(fs::File::open(path).ok()?, &options).ok()?;
+    let file = open_with(crate::read_trouble::open_file(path).ok()?, &options).ok()?;
     let number = file.track_of_kind(matroska::TrackKind::Video)?;
     let start = crate::file_start::of_matroska(&file, number)?;
     let track = file.tracks.get(number)?;
@@ -420,7 +419,7 @@ struct Head {
 /// Whether the file at `path` is a Matroska file; `None` when it is neither that nor an MP4 or QuickTime file.
 fn is_matroska(path: &Path) -> Option<bool> {
     let mut head = [0u8; 8];
-    std::io::Read::read_exact(&mut fs::File::open(path).ok()?, &mut head).ok()?;
+    std::io::Read::read_exact(&mut crate::read_trouble::open_file(path).ok()?, &mut head).ok()?;
     if head.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]) {
         return Some(true);
     }
@@ -437,7 +436,7 @@ fn head(path: &Path) -> Option<Head> {
     if is_matroska(path)? {
         return head_of_matroska(path);
     }
-    let source = fs::File::open(path).ok()?;
+    let source = crate::read_trouble::open_file(path).ok()?;
     let file = isobmff::open(&source).ok()?;
     let number = file.track_of_kind(isobmff::TrackKind::Video)?;
     let _ = file
@@ -477,7 +476,7 @@ fn in_order(mut times: Vec<i64>) -> Vec<i64> {
 
 /// [`head`] of a Matroska file.
 fn head_of_matroska(path: &Path) -> Option<Head> {
-    let source = fs::File::open(path).ok()?;
+    let source = crate::read_trouble::open_file(path).ok()?;
     let options = OpenOptions {
         index: false,
         verify_crc: false,
@@ -493,8 +492,11 @@ fn head_of_matroska(path: &Path) -> Option<Head> {
         .tracks
         .get(track)
         .is_some_and(|track| track.codec_id == "V_MPEG2");
-    let start =
-        crate::mkv_probe::first_block_ns(&mut fs::File::open(path).ok()?, demuxer.file(), track)?;
+    let start = crate::mkv_probe::first_block_ns(
+        &mut crate::read_trouble::open_file(path).ok()?,
+        demuxer.file(),
+        track,
+    )?;
     let start = i64::try_from(start).ok()?;
     let mut times = Vec::with_capacity(PICTURES);
     while times.len() < PICTURES

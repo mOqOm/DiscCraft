@@ -53,7 +53,7 @@ fn late_streams(path: &Path) -> Option<Vec<usize>> {
 
 /// [`late_streams`] by the index of `path`.
 fn late_by_the_index(path: &Path) -> Option<Vec<usize>> {
-    let (source, file) = crate::ts_index::open(path)?;
+    let (source, file) = crate::ts_index::opened(path)?;
     // (Where reading each begins: a stream's units are in the file's order.)
     let place = |stream: usize, unit: usize| crate::ts_clock::place(&source, &file, (stream, unit));
     let Some(last_picture) = video(&file).and_then(|video| {

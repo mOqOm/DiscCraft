@@ -17,7 +17,6 @@
 //! linear between two samples, as the media reader's), each output sample placed exactly (its position in the file a
 //! fraction of whole numbers).
 
-use std::fs::File;
 use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -519,7 +518,8 @@ fn decoded_length(held: &Held, frames: u64) -> Option<u64> {
 }
 
 pub(crate) fn open_decoder(path: &Path, ext: Option<&str>) -> Result<Decoder<'static>, MediaError> {
-    let file = File::open(path).map_err(|error| MediaError::Io(error.to_string()))?;
+    let file =
+        crate::read_trouble::open_file(path).map_err(|error| MediaError::Io(error.to_string()))?;
     let source = ReadSeekSource::new(file).map_err(|error| MediaError::Io(error.to_string()))?;
     Decoder::open(source, ext, &DecodeOptions::default()).map_err(decode_error)
 }

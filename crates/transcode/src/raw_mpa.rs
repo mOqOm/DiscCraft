@@ -131,7 +131,7 @@ pub(crate) fn file_has_both(path: &Path) -> bool {
     if let Some(known) = crate::media_cache::fact(FACT, path) {
         return known == "1";
     }
-    let Ok(file) = std::fs::File::open(path) else {
+    let Ok(file) = crate::read_trouble::open_file(path) else {
         return false;
     };
     let length = file.metadata().map_or(0, |metadata| metadata.len());
@@ -141,8 +141,9 @@ pub(crate) fn file_has_both(path: &Path) -> bool {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
-    use super::{has_both, header};
+    use super::{file_has_both, has_both, header};
     use std::io::Cursor;
 
     /// A frame of nothing after its header.
@@ -191,5 +192,37 @@ mod tests {
         let tag = [&b"ID3\x04\x00\x00\x00\x00\x07\x76"[..], &[0xFF; 1014]].concat();
         assert!(both(&[(&tag, 1), (&mono, 300), (&stereo, 300)]));
         assert!(!both(&[(b"nothing at all", 1000)]) && !both(&[]));
+    }
+
+    /// M6.1640: MPEG audio read while reading it failed on the way (the network went) had no frames of the other kind,
+    /// remembered as such: for as long as the file stayed, in the next runs too, its mono was heard from the left alone. The
+    /// answer is not written to the media cache's file, and is found again; a damaged file's is remembered as before.
+    #[test]
+    fn an_answer_found_while_reading_failed_is_found_again() {
+        const FACT: &str = "mono and stereo";
+        let stereo = frame([0xFF, 0xFD, 0xA4, 0x00], 576);
+        let mono = frame([0xFF, 0xFD, 0x64, 0xC0], 288);
+        let bytes = [stereo.repeat(500), mono.repeat(40), stereo.repeat(1500)].concat();
+        let dir = disccraft_test_support::TempDir::new("m1640-raw").unwrap();
+        let path = dir.join("m1640-mpa.mp2");
+        std::fs::write(&path, &bytes).unwrap();
+        crate::media_cache::failed_waits_for_tests("m1640-mpa", std::time::Duration::ZERO);
+        crate::read_trouble::fail_reads_for_tests("m1640-mpa", Some(100_000));
+        assert!(!file_has_both(&path));
+        let doubt = || crate::media_cache::doubt_for_tests(FACT, &path).map(|(how, _)| how);
+        assert_eq!(doubt(), Some("failed"), "remembered");
+        crate::read_trouble::fail_reads_for_tests("m1640-mpa", None);
+        assert!(file_has_both(&path));
+        assert_eq!(doubt(), Some("kept"));
+        // A damaged file (its mono frames are gone, nothing in their place): its answer is remembered.
+        let damaged = dir.join("m1640-damaged.mp2");
+        let cut = [stereo.repeat(500), vec![0; 11_520], stereo.repeat(1500)].concat();
+        std::fs::write(&damaged, &cut).unwrap();
+        assert!(!file_has_both(&damaged));
+        assert_eq!(
+            crate::media_cache::fact(FACT, &damaged).as_deref(),
+            Some("0")
+        );
+        assert_eq!(crate::media_cache::doubt_for_tests(FACT, &damaged), None);
     }
 }

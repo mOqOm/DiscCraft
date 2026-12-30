@@ -1831,7 +1831,7 @@ impl DiscCraftApp {
             let (length, kept) = audio_clip_extent(
                 lengths.get(index).copied().flatten(),
                 &track.first_clip(),
-                frame,
+                (num, den),
             );
             TrackRow {
                 label: tlf!("Audio {n}:", n = index.saturating_add(1)),
@@ -1861,7 +1861,7 @@ impl DiscCraftApp {
                             .and_then(|lengths| lengths.get(at))
                             .copied()
                             .flatten();
-                        let (length, kept) = audio_clip_extent(file, clip, frame);
+                        let (length, kept) = audio_clip_extent(file, clip, (num, den));
                         MoreClip {
                             number: at.saturating_add(1),
                             name: heard(
@@ -1921,10 +1921,10 @@ impl DiscCraftApp {
                 .iter()
                 .any(|row| !row.subtitle && !row.is_empty_sound())
         {
-            let fps = f64::from(snapshot.fps_num) / f64::from(snapshot.fps_den.max(1));
             // (M6.1605: and the black it keeps after it.)
             let kept = kept_black_seconds(snapshot);
-            return sound_only_seconds(&snapshot.tracks, fps).map(|sound| sound.max(kept));
+            let rate = (snapshot.fps_num, snapshot.fps_den);
+            return sound_only_seconds(&snapshot.tracks, rate).map(|sound| sound.max(kept));
         }
         let videos: Vec<u64> = std::iter::once(snapshot.video)
             .chain(snapshot.more_video.iter().map(|(asset, _)| *asset))
@@ -2032,7 +2032,7 @@ impl DiscCraftApp {
         // left past those, as the disc's title ([`title_seconds`]).
         let fps = f64::from(snapshot.fps_num) / f64::from(snapshot.fps_den.max(1));
         let ready = probe.seconds > 0.0;
-        let sound = sound_only_seconds(&snapshot.tracks, fps)
+        let sound = sound_only_seconds(&snapshot.tracks, (snapshot.fps_num, snapshot.fps_den))
             .filter(|_| ready && snapshot.tracks.iter().any(|row| !row.subtitle));
         // (The clips' own end: what was measured with them may have counted a sound edited since.)
         let video_end = snapshot.spans.last().map_or(video, |(_, end)| *end);
@@ -3062,8 +3062,9 @@ impl DiscCraftApp {
         ui: &Ui,
         frame: &TimelineFrame<'_>,
         response: &Response,
-        marker_drag: bool,
+        interaction: &mut TimelineInteraction,
     ) -> bool {
+        let marker_drag = interaction.drag.is_some();
         let pointer = ui.input(|input| input.pointer.interact_pos());
         // A subtitle clip being dragged (Encore: moving a subtitle clip along its track, or trimming it by an edge).
         // On release it goes where the outline is, through `subtitle.setCue` (one undo step).
@@ -3085,15 +3086,20 @@ impl DiscCraftApp {
                         .and_then(|row| row.cues.as_ref()?.get(cue))
                         .map(|cue| cue.number)
                 {
-                    let _ = self.run_track_command(
+                    let id = TimelineId(frame.snapshot.id);
+                    let moved = self.run_track_command(
                         "subtitle.setCue",
-                        (TimelineId(frame.snapshot.id), track),
+                        (id, track),
                         &json!({
                             "cue": number,
                             "start": seconds_to_ticks(start),
                             "end": seconds_to_ticks(end),
                         }),
                     );
+                    // M6.1677: moved while it plays, the playback goes on from its new start (Encore).
+                    if moved.is_some() && CueGrip::of(grip) == CueGrip::Body {
+                        self.moved_while_playing(id, false, Some(start), interaction);
+                    }
                 }
             } else {
                 ui.ctx()
@@ -3170,7 +3176,7 @@ impl DiscCraftApp {
                     // M6.1358: it snaps as Encore's does ([`snapped_group_shift`]).
                     let shift =
                         self.snapped_shift(frame, &BTreeSet::from([ClipPick::Video(clip)]), shift);
-                    let _ = self.run_command(
+                    let moved = self.run_command(
                         "timeline.moveVideo",
                         json!({
                             "timeline": frame.snapshot.id,
@@ -3178,6 +3184,10 @@ impl DiscCraftApp {
                             "time": seconds_to_ticks((start + shift).max(0.0)),
                         }),
                     );
+                    // M6.1677: moved while it plays, the playback stops (Encore).
+                    if moved.is_some() && self.plays_timeline(TimelineId(frame.snapshot.id)) {
+                        self.stop_playback();
+                    }
                 }
             } else {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
@@ -3227,7 +3237,7 @@ impl DiscCraftApp {
         if self.handle_video_move(ui, frame, pointer) {
             return;
         }
-        if self.handle_cue_drag(ui, frame, response, interaction.drag.is_some()) {
+        if self.handle_cue_drag(ui, frame, response, interaction) {
             return;
         }
         // An audio clip's edge being dragged (M6.254: trimming its in or out point). On release the engine trims
@@ -3302,15 +3312,21 @@ impl DiscCraftApp {
                         &BTreeSet::from([ClipPick::Audio(track, clip)]),
                         shift,
                     );
-                    let _ = self.run_command(
+                    let time = (start + shift).max(0.0);
+                    let moved = self.run_command(
                         "timeline.moveAudio",
                         json!({
                             "timeline": frame.snapshot.id,
                             "track": track,
                             "clip": clip,
-                            "time": seconds_to_ticks((start + shift).max(0.0)),
+                            "time": seconds_to_ticks(time),
                         }),
                     );
+                    // M6.1677: moved while it plays, the playback goes on from its new start (Encore).
+                    if moved.is_some() {
+                        let id = TimelineId(frame.snapshot.id);
+                        self.moved_while_playing(id, false, Some(time), interaction);
+                    }
                 }
             } else {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
@@ -3392,12 +3408,16 @@ impl DiscCraftApp {
             return;
         }
 
-        // 何もないところをドラッグすると、再生ヘッドがついてくる（スクラブ）。
+        // 何もないところをドラッグすると、再生ヘッドがついてくる（スクラブ）。M6.1677: as the pointer moves: held still, a
+        // playback goes on from there as in Encore (docs/encore-behavior.md 9.155; the playhead was put back under the
+        // pointer every pass, and the playback waited for the button to be let go).
         if response.dragged_by(egui::PointerButton::Primary)
             && !ui.input(|input| input.pointer.button_pressed(egui::PointerButton::Primary))
         {
-            interaction.playhead =
-                x_to_time(point.x, frame.origin_x, frame.zoom).clamp(0.0, frame.duration);
+            if response.drag_delta().x.abs() > 0.0 {
+                interaction.playhead =
+                    x_to_time(point.x, frame.origin_x, frame.zoom).clamp(0.0, frame.duration);
+            }
             return;
         }
 
@@ -3511,14 +3531,11 @@ impl DiscCraftApp {
         }
 
         let ticks = seconds_to_ticks(drag.time);
-        let _ = self.run_command(
-            "timeline.moveChapter",
-            json!({
-                "timeline": frame.snapshot.id,
-                "chapter": drag.marker,
-                "time": ticks
-            }),
-        );
+        let _ = self.move_chapter(json!({
+            "timeline": frame.snapshot.id,
+            "chapter": drag.marker,
+            "time": ticks
+        }));
     }
 }
 
@@ -4458,10 +4475,13 @@ fn language_list(
         .picked
 }
 
-/// M6.1335: how long a sound-only timeline of the audio `rows` plays at `fps`: up to the end of its last audio clip, in
-/// the sound's whole frames (as the build's black and Encore's DVD: `disccraft_dvd::sound_only_frames`). M6.1344: and when
-/// the sound of a timeline with video ends. `None` while a clip's file is still being read.
-fn sound_only_seconds(rows: &[TrackRow], fps: f64) -> Option<f64> {
+/// M6.1335: how long a sound-only timeline of the audio `rows` plays at `rate` (frames a second, as a fraction): up to
+/// the end of its last audio clip, in the frames Encore counts for its sound (as the build's black and Encore's DVD:
+/// `disccraft_build::sound_frames_at`; M6.1661: they were its whole frames). M6.1344: and when the sound of a timeline
+/// with video ends. `None` while a clip's file is still being read.
+fn sound_only_seconds(rows: &[TrackRow], rate: (u32, u32)) -> Option<f64> {
+    let (num, den) = (rate.0, rate.1.max(1));
+    let fps = f64::from(num) / f64::from(den);
     let mut end = 0.0_f64;
     for row in rows.iter().filter(|row| !row.subtitle) {
         if !row.is_empty_sound() {
@@ -4474,7 +4494,7 @@ fn sound_only_seconds(rows: &[TrackRow], fps: f64) -> Option<f64> {
     if !(fps > 0.0 && end.is_finite() && end > 0.0) {
         return Some(1.0 / fps.max(1.0));
     }
-    let frames = (end * fps + 0.001).floor().max(1.0);
+    let frames = f64::from(disccraft_build::sound_frames_at(end, num, den));
     Some(frames / fps)
 }
 
@@ -4526,23 +4546,26 @@ pub(crate) fn audio_clip_length(
 }
 
 /// M6.1619: how long audio clip `clip` lies on its track, seconds (`None` until its file's length `file` is known: drawn to
-/// the end), and the black it keeps after its sound at the end of that: to the whole frame of the title it ends at, as the
-/// disc makes it ([`disccraft_dvd::audio_clip_end_frame`]). `frame`: seconds of a frame.
+/// the end), and the black it keeps after its sound at the end of that: to the frame of the title it ends at, as the disc
+/// makes it ([`disccraft_dvd::audio_clip_end_frame`]: M6.1661, in the frames Encore counts, `sound_frames_at`; before,
+/// the whole frames, a frame short of the title the black now goes to). `rate`: frames a second, as a fraction.
 pub(crate) fn audio_clip_extent(
     file: Option<f64>,
     clip: &disccraft_project::AudioClip,
-    frame: f64,
+    rate: (u32, u32),
 ) -> (Option<f64>, f64) {
+    let (num, den) = (rate.0.max(1), rate.1.max(1));
+    let frame = f64::from(den) / f64::from(num);
     let trim_end = clip.trim_end.map(|end| f64::from(end) * frame);
     let Some(sound) = audio_clip_length(file, f64::from(clip.trim_start) * frame, trim_end) else {
         return (None, 0.0);
     };
-    if clip.end_gap == 0 || frame.is_nan() || frame <= 0.0 {
+    if clip.end_gap == 0 {
         return (Some(sound), 0.0);
     }
     let start = f64::from(clip.start) * frame;
-    // (A thousandth of a frame short is the sound's rounding, not a frame less.)
-    let end = ((start + sound) / frame + f64::from(clip.end_gap) + 0.001).floor() * frame;
+    let kept = start + sound + f64::from(clip.end_gap) * frame;
+    let end = f64::from(disccraft_build::sound_frames_at(kept, num, den)) * frame;
     let length = (end - start).max(sound);
     (Some(length), length - sound)
 }
@@ -5586,6 +5609,27 @@ impl DiscCraftApp {
         self.snapped_shift(frame, &frame.picks, shift)
     }
 
+    /// M6.1677: clips of timeline `id` dropped where they were dragged to, while it plays, as Encore CS6's Monitor goes on
+    /// (docs/encore-behavior.md 9.155): with a `video` clip among them, the playback stops and the playhead stays; else the
+    /// playhead goes to where the first of them starts now (`start`), and the playback goes on from there. (Before, it went
+    /// on from where it was.)
+    fn moved_while_playing(
+        &mut self,
+        id: TimelineId,
+        video: bool,
+        start: Option<f64>,
+        interaction: &mut TimelineInteraction,
+    ) {
+        if !self.plays_timeline(id) {
+            return;
+        }
+        if video {
+            self.stop_playback();
+        } else if let Some(start) = start.filter(|start| start.is_finite()) {
+            interaction.playhead = start.max(0.0);
+        }
+    }
+
     /// M6.1358: whether chapter point `index` of `frame`'s timeline is chosen together with other chapter points or clips
     /// (a drag of its flag moves them all).
     fn on_several_chosen(&self, frame: &TimelineFrame<'_>, index: usize) -> bool {
@@ -5639,7 +5683,21 @@ impl DiscCraftApp {
                     };
                     let shift = self.group_shift(frame, edge, shift);
                     match CueGrip::of(grip) {
-                        CueGrip::Body => self.move_clips(id, shift),
+                        CueGrip::Body => {
+                            let picks = frame.picks.clone();
+                            if let Some(by) = self.move_clips(id, shift).filter(|by| by.abs() > 0.0)
+                            {
+                                // M6.1677: where the first of them starts now (Encore's for one moved alone).
+                                let first = clip_times(frame)
+                                    .into_iter()
+                                    .filter(|(pick, _, _)| picks.contains(pick))
+                                    .map(|(_, start, _)| start + by)
+                                    .reduce(f64::min);
+                                let video =
+                                    picks.iter().any(|pick| matches!(pick, ClipPick::Video(_)));
+                                self.moved_while_playing(id, video, first, interaction);
+                            }
+                        }
                         CueGrip::In => self.trim_clips(id, false, shift),
                         CueGrip::Out => self.trim_clips(id, true, shift),
                     }
@@ -6642,6 +6700,69 @@ mod tests {
             0,
             "none made on the window's thread"
         );
+    }
+
+    /// M6.1652: a chapter given a time in the In of its sheet in Properties goes to the nearest GOP of the MPEG-2 clip
+    /// (an HD file that a DVD converts), and where another chapter is on that GOP it stays where it was and the status
+    /// bar says nothing, as in Encore CS6 (docs/encore-behavior.md 9.150). The status bar said the engine's English
+    /// ("there is already a chapter at this GOP").
+    #[test]
+    fn a_chapter_typed_onto_a_gop_with_a_chapter_stays_quietly() {
+        #![allow(clippy::unwrap_used)]
+        use crate::i18n::tl;
+        use disccraft_mpeg2venc::encoder::FrameRate as Rate;
+        use egui::accesskit::{Action, Role};
+        use serde_json::json;
+        let dir = disccraft_test_support::TempDir::new("chapter-gop-taken").unwrap();
+        let file = dir.join("Clip.m2v");
+        // 60 frames with a GOP every 12: on frames 0, 12, 24, 36 and 48.
+        let video = crate::title_formats::tests::progressive_720(Rate::Fps29_97, 60);
+        std::fs::write(&file, video).unwrap();
+        let mut window = crate::ui_test::Window::new();
+        window.ctx.enable_accesskit();
+        let project = &mut window.app.session.project;
+        let asset = project.add_asset(&file).unwrap();
+        let id = project.add_timeline(asset, None).unwrap();
+        let rate = project.settings.frame_rate();
+        for frame in [12, 24] {
+            let time = rate.tick_of(frame).0;
+            let _ = window.run(
+                "timeline.addChapter",
+                json!({"timeline": id.0, "time": time}),
+            );
+        }
+        window.app.select(crate::app::Selection::Timeline(id));
+        window
+            .app
+            .show_panel(crate::workspace::Panel::TimelineViewer);
+        window.app.show_panel(crate::workspace::Panel::Properties);
+        let frames = |window: &crate::ui_test::Window| -> Vec<i64> {
+            let found = window.app.session.project.timeline(id).unwrap();
+            let times = found.chapters.iter().map(|chapter| chapter.time);
+            times.map(|time| rate.frame_at(time)).collect()
+        };
+        assert_eq!(frames(&window), [0, 12, 24]);
+        // Frame 23: the GOP of frame 24 has a chapter. Frame 35: to the GOP of frame 36.
+        for (typed, want) in [("00;00;00;23", [0, 12, 24]), ("00;00;01;05", [0, 24, 36])] {
+            window.app.chapter_focus = Some((id, 1));
+            window.app.status = "before".to_owned();
+            let _ = window.settle();
+            let field = window.told().iter().find(|(_, node)| {
+                node.role() == Role::TextInput && node.label() == Some(tl!("In:"))
+            });
+            let field = field.map(|(field, _)| *field).unwrap();
+            window.ask_of(field, Action::Focus);
+            let _ = window.press(egui::Key::A, egui::Modifiers::COMMAND);
+            let _ = window.pass(vec![egui::Event::Text(typed.to_owned())]);
+            let _ = window.press(egui::Key::Enter, egui::Modifiers::NONE);
+            let _ = window.settle();
+            assert_eq!(frames(&window), want, "{typed}");
+            assert!(
+                !window.app.status.contains("already a chapter"),
+                "{typed}: {}",
+                window.app.status
+            );
+        }
     }
 
     /// M6.1439: a time typed at a playhead (the Timeline Viewer's, the Monitor's) that is not one says how one is written,

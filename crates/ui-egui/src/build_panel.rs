@@ -164,15 +164,22 @@ impl BuildJob {
 }
 
 /// Notes in `steps` that `step` is `fraction` of the way at `now`: a new step is added at the end, a known one
-/// updated, and one that reached 1 taken off.
+/// updated, and one that reached 1 taken off. (M6.1671: a step encoded again to keep to its bit rate is the same step,
+/// told as being encoded again.)
 fn note_step(steps: &mut Vec<(String, f32, Instant)>, step: &str, fraction: f32, now: Instant) {
-    let found = steps.iter().position(|(known, _, _)| known == step);
+    let (name, _) = step_again(step);
+    let found = steps
+        .iter()
+        .position(|(known, _, _)| step_again(known).0 == name);
     match (found, fraction >= 1.0) {
         (Some(index), true) => {
             let _ = steps.remove(index);
         }
         (Some(index), false) => {
             if let Some(entry) = steps.get_mut(index) {
+                if entry.0 != step {
+                    step.clone_into(&mut entry.0);
+                }
                 entry.1 = fraction;
                 entry.2 = now;
             }
@@ -436,14 +443,30 @@ pub(crate) fn percent_text(fraction: f32) -> String {
     format!("{:.0}%", (fraction.clamp(0.0, 1.0) * 100.0).floor())
 }
 
-/// The words for a step a build reports: writing the image, or transcoding a medium (its name).
-fn step_text(step: &str) -> String {
+/// The words for a step a build reports: writing the image, or transcoding a medium (its name), or (M6.1671)
+/// transcoding it again because it came out over its bit rate.
+pub(crate) fn step_text(step: &str) -> String {
     if step == STEP_IMAGE {
         tl!("Writing the disc image").to_owned()
     } else if step == disccraft_build::STEP_FILES {
         tl!("Taking out the disc image's files").to_owned()
     } else {
-        tlf!("Transcoding {name}", name = step)
+        match step_again(step) {
+            (name, true) => tlf!(
+                "Transcoding {name} again to keep to its bit rate",
+                name = name
+            ),
+            (name, false) => tlf!("Transcoding {name}", name = name),
+        }
+    }
+}
+
+/// M6.1671: `step`'s name, and whether it says it is transcoded again to keep to its bit rate
+/// ([`disccraft_build::STEP_AGAIN`] after the name).
+fn step_again(step: &str) -> (&str, bool) {
+    match step.strip_suffix(disccraft_build::STEP_AGAIN) {
+        Some(name) => (name, true),
+        None => (step, false),
     }
 }
 
@@ -1257,12 +1280,21 @@ impl DiscCraftApp {
         }
         let time = elapsed_text(self.transcode_job.elapsed_seconds());
         self.status = match self.transcode_job.current_progress() {
-            Some((step, fraction)) => tlf!(
-                "Transcoding {step}: {percent}% ({time})",
-                step = step,
-                percent = (fraction * 100.0).round() as u32,
-                time = time
-            ),
+            Some((step, fraction)) => match step_again(&step) {
+                // M6.1671: made again because it came out over its bit rate.
+                (name, true) => tlf!(
+                    "Transcoding {step} again to keep to its bit rate: {percent}% ({time})",
+                    step = name,
+                    percent = (fraction * 100.0).round() as u32,
+                    time = time
+                ),
+                (name, false) => tlf!(
+                    "Transcoding {step}: {percent}% ({time})",
+                    step = name,
+                    percent = (fraction * 100.0).round() as u32,
+                    time = time
+                ),
+            },
             None => tlf!("Transcoding… ({time})", time = time),
         };
         ctx.request_repaint_after(std::time::Duration::from_millis(200));
@@ -1363,8 +1395,45 @@ pub(crate) fn elapsed_text(seconds: u64) -> String {
 
 #[cfg(test)]
 mod step_tests {
-    use super::note_step;
+    use super::{note_step, step_text};
+    use crate::i18n::tlf;
     use std::time::Instant;
+
+    /// M6.1671: a step that goes on to be transcoded again to keep to its bit rate stays one bar, which says so, and goes
+    /// when it reaches 1 as itself (before, a second bar named "Transcoding HD: movie\u{1f}again" came beside the first,
+    /// which stayed at the first pass's end until it had said nothing for a minute).
+    #[test]
+    fn a_step_transcoded_again_is_one_step_that_says_so() {
+        let now = Instant::now();
+        let again = format!("HD: movie{}", disccraft_build::STEP_AGAIN);
+        let mut steps = Vec::new();
+        note_step(&mut steps, "HD: movie", 0.5, now);
+        note_step(&mut steps, "HD: other", 0.2, now);
+        note_step(&mut steps, &again, 0.92, now);
+        let names = |steps: &Vec<(String, f32, Instant)>| -> Vec<(String, f32)> {
+            steps
+                .iter()
+                .map(|(name, fraction, _)| (name.clone(), *fraction))
+                .collect()
+        };
+        assert_eq!(
+            names(&steps),
+            [(again.clone(), 0.92), ("HD: other".to_owned(), 0.2)]
+        );
+        assert_eq!(
+            step_text(&again),
+            tlf!(
+                "Transcoding {name} again to keep to its bit rate",
+                name = "HD: movie"
+            )
+        );
+        assert_eq!(
+            step_text("HD: movie"),
+            tlf!("Transcoding {name}", name = "HD: movie")
+        );
+        note_step(&mut steps, "HD: movie", 1.0, now);
+        assert_eq!(names(&steps), [("HD: other".to_owned(), 0.2)]);
+    }
 
     /// M6.497: the steps that run side by side are kept in the order they began, updated as they go, and let go
     /// when they reach 1 (a step that reports its end after it is gone adds nothing).

@@ -62,7 +62,7 @@ fn kept_frames(
 /// plays. A unit's frames after its first follow it; a unit without a time follows the frame before it.
 fn clip_frames(
     file: &File,
-    source: &std::fs::File,
+    source: &crate::read_trouble::ReadFile,
     stream: usize,
     (from, to): (i64, i64),
     (kind, go_on): (&Frames, &dyn Fn() -> bool),

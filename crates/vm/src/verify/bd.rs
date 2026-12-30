@@ -437,7 +437,8 @@ fn check_playlist(out: &mut Out, playlist: &Playlist, clips: &BTreeMap<String, P
     }
 }
 
-/// First Playback, Top Menu and each title to a movie object there.
+/// First Playback, Top Menu and each title to a movie object there. First Playback and Top Menu may have none
+/// (0xFFFF, M6.1648: Encore's First Play Stop and Title Button Not Set, docs/encore-behavior.md 9.98 and 9.149).
 fn check_index(out: &mut Out, index: &IndexTable, objects: usize) {
     let file = shown("index.bdmv");
     out.count("titles", index.titles.len());
@@ -446,6 +447,7 @@ fn check_index(out: &mut Out, index: &IndexTable, objects: usize) {
         ("Top Menu".to_string(), index.top_menu),
     ]
     .into_iter()
+    .filter(|(_, movie_object)| *movie_object != 0xFFFF)
     .chain(index.titles.iter().enumerate().map(|(number, title)| {
         (
             format!("title {}", number.saturating_add(1)),
@@ -484,7 +486,7 @@ struct Targets<'a> {
 enum Target {
     /// GoTo: a command of the same list.
     Line(u32),
-    /// JumpObject: a movie object.
+    /// JumpObject / CallObject: a movie object.
     Object(u32),
     /// JumpTitle / CallTitle: a title (0 the Top Menu, 0xFFFF First Playback).
     Title(u32),
@@ -508,7 +510,7 @@ fn targets(command: &NavCommand) -> Vec<Target> {
     let found = match (group, subgroup) {
         (0, 0) if branch == 1 && immediate_dst => Some(Target::Line(dst)),
         (0, 1) if immediate_dst => match branch {
-            0 => Some(Target::Object(dst)),
+            0 | 2 => Some(Target::Object(dst)),
             1 | 3 => Some(Target::Title(dst)),
             _ => None,
         },
@@ -853,7 +855,7 @@ fn check_menu(out: &mut Out, file: &str, menu: &BdMenu, on: &Targets<'_>) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Playlist, Target, check_later_plays, numbered, targets};
+    use super::{Playlist, Target, check_index, check_later_plays, numbered, targets};
     use crate::files::DiscFiles;
     use crate::verify::Out;
     use disccraft_bdmv::mobj::{MovieObject, NavCommand};
@@ -921,6 +923,7 @@ mod tests {
         assert_eq!(targets(&NavCommand::jump_object(4)), [Target::Object(4)]);
         assert_eq!(targets(&NavCommand::jump_title(2)), [Target::Title(2)]);
         assert_eq!(targets(&NavCommand::call_title(3)), [Target::Title(3)]);
+        assert_eq!(targets(&NavCommand::call_object(5)), [Target::Object(5)]);
         assert_eq!(targets(&NavCommand::play_pl(7)), [Target::Playlist(7)]);
         assert_eq!(
             targets(&NavCommand::play_pl_mark(7, 2)),
@@ -949,5 +952,33 @@ mod tests {
         assert_eq!(numbered("00012.MPLS", "mpls"), Some(12));
         assert_eq!(numbered("0012.mpls", "mpls"), None);
         assert_eq!(numbered("00012.clpi", "mpls"), None);
+    }
+
+    /// M6.1648: First Playback and Top Menu without a movie object (0xFFFF, as Encore writes them for First Play
+    /// Stop and Title Button Not Set) are no error; a title's 0xFFFF and other numbers past the objects are.
+    #[test]
+    fn no_first_playback_or_top_menu_is_no_reference_error() {
+        use disccraft_bdmv::index::{IndexTable, IndexTitle};
+        let index = |first_playback, top_menu, title| IndexTable {
+            first_playback,
+            top_menu,
+            titles: vec![IndexTitle {
+                movie_object: title,
+                interactive: false,
+            }],
+            video_format: 0,
+            frame_rate: 0,
+        };
+        let errors = |table: &IndexTable| {
+            let mut out = Out::default();
+            check_index(&mut out, table, 3);
+            out.problems
+                .iter()
+                .map(|problem| problem.object.clone())
+                .collect::<Vec<_>>()
+        };
+        assert!(errors(&index(0xFFFF, 0xFFFF, 2)).is_empty());
+        assert_eq!(errors(&index(0xFFFF, 0xFFFF, 0xFFFF)), ["title 1"]);
+        assert_eq!(errors(&index(3, 0xFFFE, 2)), ["First Playback", "Top Menu"]);
     }
 }

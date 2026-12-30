@@ -12,7 +12,6 @@
 //! through for its index all the same (1.0 and 6.2 seconds).
 
 use std::collections::HashMap;
-use std::fs::File;
 use std::io::Read;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -21,7 +20,7 @@ use craft_media::isobmff::{self, AvcConfig, CodecConfig};
 use craft_media::matroska::{self, OpenOptions};
 use craft_media::mpegts::{Codec, File as Index, Kind as Stream, StreamId};
 use disccraft_psmux::es::mpeg2v::FrameCounter;
-use filmcraft_media::reader::{FileReader, SharedReader};
+use filmcraft_media::reader::SharedReader;
 
 use crate::h264_sps::{self, Sps};
 use crate::kinds_seen::{Of, Seen};
@@ -236,7 +235,7 @@ pub(crate) fn parts_seen(
 
 /// Those of a program or transport stream.
 fn of_stream(path: &Path) -> Option<Found> {
-    let (source, file) = crate::ts_index::open(path)?;
+    let (source, file) = crate::ts_index::opened(path)?;
     let index = video_of(&file)?;
     let stream = file.streams.get(index)?;
     let start = stream.units.iter().filter_map(|unit| unit.pts).min()?;
@@ -474,7 +473,7 @@ fn of_samples(path: &Path, is_matroska: bool) -> Option<Found> {
     const HEAD: usize = 1024;
     /// Those its first slice's header is in, behind what a broadcast puts before it.
     const TO_SLICE: usize = 8 << 10;
-    let reader: SharedReader = Arc::new(FileReader::open(path).ok()?);
+    let reader: SharedReader = Arc::new(crate::read_trouble::file_reader(path).ok()?);
     let ((config, samples), start) = if is_matroska {
         in_matroska(&reader, path)?
     } else {
@@ -522,10 +521,16 @@ fn look(path: &Path) -> Option<Found> {
         return of_stream(path);
     }
     let mut head = [0_u8; 8];
-    File::open(path).ok()?.read_exact(&mut head).ok()?;
+    crate::read_trouble::open_file(path)
+        .ok()?
+        .read_exact(&mut head)
+        .ok()?;
     match head {
         // (One without GOPs, whose reading for those told nothing.)
-        [0, 0, 1, 0xB3, ..] => Some((Changes::of(File::open(path).ok()?)?, LongGroups::default())),
+        [0, 0, 1, 0xB3, ..] => Some((
+            Changes::of(crate::read_trouble::open_file(path).ok()?)?,
+            LongGroups::default(),
+        )),
         [0x1A, 0x45, 0xDF, 0xA3, ..] => of_samples(path, true),
         [_, _, _, _, b'f', b't', b'y', b'p'] => of_samples(path, false),
         _ => None,

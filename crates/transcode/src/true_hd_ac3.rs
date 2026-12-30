@@ -188,7 +188,7 @@ fn taken_out(path: &Path, pid: u16) -> Option<TakenOut> {
 /// Writes the frames on `pid` of the transport stream at `path` into `out`, from the one that is heard with the first
 /// picture on.
 fn take_out(path: &Path, pid: u16, out: &Path) -> Option<TakenOut> {
-    let (source, file) = crate::ts_index::open(path)?;
+    let (source, file) = crate::ts_index::opened(path)?;
     let stream = file
         .streams
         .iter()

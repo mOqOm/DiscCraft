@@ -29,8 +29,7 @@
 //! These but the first change what is found out about a file (whether its colours are wide, how many channels its sound
 //! has), so what is remembered of such a file is remembered apart from what was before ([`remembered_as`]).
 
-use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::Read;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -39,7 +38,7 @@ use craft_media::matroska::{self, Codec, Demuxer, OpenOptions};
 use craft_media::mxf;
 use filmcraft_color::Range;
 use filmcraft_media::MediaSource;
-use filmcraft_media::reader::{FileReader, SharedReader};
+use filmcraft_media::reader::SharedReader;
 
 use crate::answers::Answers;
 use crate::audio::{Fold, wav_channels};
@@ -129,7 +128,7 @@ fn of_file(file: &FileKey, path: &Path) -> u8 {
 /// frame), a Matroska file and an MXF file by their ProRes; nothing of any other.
 fn look(path: &Path) -> u8 {
     let mut head = [0u8; 8];
-    let Ok(mut source) = File::open(path) else {
+    let Ok(mut source) = crate::read_trouble::open_file(path) else {
         return 0;
     };
     if source.read_exact(&mut head).is_err() {
@@ -150,7 +149,7 @@ fn look(path: &Path) -> u8 {
 }
 
 /// [`look`] of an MP4 or QuickTime file.
-fn of_mp4(source: &File) -> u8 {
+fn of_mp4(source: &crate::read_trouble::ReadFile) -> u8 {
     let Ok(file) = isobmff::open(source) else {
         return 0;
     };
@@ -204,18 +203,17 @@ fn of_mp4(source: &File) -> u8 {
 }
 
 /// Up to [`PRORES_HEADER`] of the `size` bytes at `offset` of `source`; `None` when they cannot be read.
-fn start_of(source: &File, offset: u64, size: u64) -> Option<Vec<u8>> {
+fn start_of(source: &crate::read_trouble::ReadFile, offset: u64, size: u64) -> Option<Vec<u8>> {
     bytes_of(source, offset, size.min(PRORES_HEADER))
 }
 
 /// The `size` bytes at `offset` of `source`; `None` when it does not have them, or they cannot be read.
-fn bytes_of(mut source: &File, offset: u64, size: u64) -> Option<Vec<u8>> {
+fn bytes_of(source: &crate::read_trouble::ReadFile, offset: u64, size: u64) -> Option<Vec<u8>> {
     if offset.checked_add(size)? > source.metadata().ok()?.len() {
         return None;
     }
     let mut bytes = vec![0u8; usize::try_from(size).ok()?];
-    source.seek(SeekFrom::Start(offset)).ok()?;
-    source.read_exact(&mut bytes).ok()?;
+    craft_media::ByteSource::read_at(source, offset, &mut bytes).ok()?;
     Some(bytes)
 }
 
@@ -244,7 +242,7 @@ fn listed_channels_differ(file: &isobmff::Mp4File) -> bool {
 /// primaries, or where it says HLG and names no matrix or no primaries); 0 for other video.
 ///
 /// M6.1581: and where the first frame of a format DiscCraft decodes itself is 8-bit RGB in HDR's or wide colours.
-fn of_matroska(source: File, path: &Path) -> u8 {
+fn of_matroska(source: crate::read_trouble::ReadFile, path: &Path) -> u8 {
     let options = OpenOptions {
         index: false,
         verify_crc: false,
@@ -302,7 +300,10 @@ fn of_matroska(source: File, path: &Path) -> u8 {
 }
 
 /// The first packet of the track `number`; `None` when it is not among the first [`MOST_PACKETS`].
-fn first_packet(demuxer: &mut Demuxer<File>, number: usize) -> Option<Vec<u8>> {
+fn first_packet(
+    demuxer: &mut Demuxer<crate::read_trouble::ReadFile>,
+    number: usize,
+) -> Option<Vec<u8>> {
     for _ in 0..MOST_PACKETS {
         let packet = demuxer.next_packet().ok()??;
         if packet.track == number {
@@ -314,7 +315,7 @@ fn first_packet(demuxer: &mut Demuxer<File>, number: usize) -> Option<Vec<u8>> {
 
 /// Whether no picture of the Matroska file `path` says it is longer than any can be ([`crate::sample_sizes`]).
 fn is_sound(path: &Path) -> bool {
-    FileReader::open(path).is_ok_and(|reader| {
+    crate::read_trouble::file_reader(path).is_ok_and(|reader| {
         let reader: SharedReader = Arc::new(reader);
         crate::sample_sizes::check(path, &reader, &[0x1A, 0x45, 0xDF, 0xA3]).is_ok()
     })
@@ -322,7 +323,7 @@ fn is_sound(path: &Path) -> bool {
 
 /// [`look`] of an MXF file (M6.1548): [`COLOURS`] where the header of the first frame of its ProRes names BT.2020 or
 /// Display P3 primaries, whatever its picture descriptor says; 0 for other video.
-fn of_mxf(source: &File) -> u8 {
+fn of_mxf(source: &crate::read_trouble::ReadFile) -> u8 {
     let Ok(file) = mxf::open(source) else {
         return 0;
     };
@@ -361,7 +362,7 @@ fn full_range_read(file: &FileKey, path: &Path) -> bool {
 
 /// The range that the media reader of MP4 files reads the video of `path` in; `None` when it cannot open it.
 fn read_range(path: &Path) -> Option<Range> {
-    let reader: SharedReader = Arc::new(FileReader::open(path).ok()?);
+    let reader: SharedReader = Arc::new(crate::read_trouble::file_reader(path).ok()?);
     let name = path
         .file_name()
         .and_then(|name| name.to_str())

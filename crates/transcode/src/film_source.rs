@@ -3,7 +3,6 @@
 //! fields in turn. Made into 29.97 pictures a second instead, every fourth one is there twice: the motion stops for a
 //! moment six times a second, also on a player and a television that could show the film's own pictures.
 
-use std::fs;
 use std::path::Path;
 
 use craft_media::isobmff;
@@ -120,8 +119,8 @@ fn look(input: &Path) -> bool {
 /// one that not all of their pictures have); `None` for another kind of file and for one that cannot be read.
 fn spaces(path: &Path) -> Option<Spaces> {
     let mut head = [0u8; 8];
-    std::io::Read::read_exact(&mut fs::File::open(path).ok()?, &mut head).ok()?;
-    let source = fs::File::open(path).ok()?;
+    std::io::Read::read_exact(&mut crate::read_trouble::open_file(path).ok()?, &mut head).ok()?;
+    let source = crate::read_trouble::open_file(path).ok()?;
     if head.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]) {
         let options = OpenOptions {
             index: false,
@@ -151,7 +150,7 @@ fn spaces(path: &Path) -> Option<Spaces> {
 
 /// [`spaces`] of a Matroska file, by its pictures at a few places in it: to know all of their times, the whole file
 /// would have to be read. One without cues is read at its start only (the others would be looked for through the file).
-fn matroska_spaces(mut demuxer: Demuxer<fs::File>) -> Option<Spaces> {
+fn matroska_spaces(mut demuxer: Demuxer<crate::read_trouble::ReadFile>) -> Option<Spaces> {
     let track = demuxer.file().track_of_kind(matroska::TrackKind::Video)?;
     let length = demuxer
         .duration_ns()

@@ -812,6 +812,15 @@ fn run_thumbnail(session: &mut Session, params: &Value) -> CommandResult {
         // too, but only as this build's: a newer build's decoder may read the file, so it tries again. (M6.1096: one whose
         // colours are not known yet is opened first, on a thread of its own.)
         let known = wait(params) || disccraft_transcode::colours_known(path);
+        // M6.1660: what it is kept under is asked ahead of it, off the window's thread (whether it is shown mirrored read the
+        // file's head there, 2 to 6 readings, a tenth of a second or more each on a network drive).
+        if known
+            && !disccraft_transcode::waits_for_answers()
+            && !disccraft_transcode::asked_ahead(path, disccraft_transcode::Ahead::Probe)
+        {
+            disccraft_transcode::ask_ahead(path, disccraft_transcode::Ahead::Probe);
+            return Ok(pending(id));
+        }
         let kept = || disccraft_transcode::cached_blob(thumbnail_kind(path), path);
         if let Some(blob) = known.then(kept).flatten() {
             if let Some(thumbnail) = thumbnail_from_blob(id, &blob) {
@@ -1205,6 +1214,9 @@ fn run_set_path(session: &mut Session, params: &Value) -> CommandResult {
         .get(&id)
         .is_some_and(|asset| asset.kind == AssetKind::Audio);
     let new = Path::new(&path);
+    // M6.1660: a file that could not be read, chosen again once it can be (the same file), is opened again: it stayed one
+    // that cannot be opened as media until DiscCraft was started anew.
+    disccraft_transcode::open_again(new);
     if is_sound && AssetKind::of_file(new) == AssetKind::Video && !is_sound_alone(new) {
         return Err(disccraft_project::ProjectError::Invalid(
             "the new file must be the same kind of media".to_string(),
@@ -1878,11 +1890,23 @@ fn run_probe(session: &mut Session, params: &Value) -> CommandResult {
             (asset.sound_past_pictures || asset.sound_unknown)
                 && disccraft_transcode::look_at_sound_end(path)
         };
-        if !disccraft_transcode::probe_ready(path)
-            || unindexed_stream()
-            || uncounted()
-            || sound_unread()
-        {
+        // M6.1660: and on the window's thread, which does not wait, one whose headers are not asked yet, which is asked on a
+        // thread of its own (its sound streams' languages, its subtitles: read of the file's headers each time on the window's
+        // thread, 5.6 seconds a time for a transport stream on a drive that reads in a tenth of a second).
+        let unasked = || {
+            !disccraft_transcode::waits_for_answers()
+                && !disccraft_transcode::asked_ahead(path, disccraft_transcode::Ahead::Probe)
+        };
+        // M6.1666: asked once. Whether it is ready reads the head of a Matroska file, and of one whose head cannot be read
+        // (a network drive that is going) each time: it was asked twice here, which read it twice on the window's thread
+        // (0.3 seconds a time for a drive that fails that late: 6.3 seconds for one pass of the project panel and the
+        // properties after it was imported).
+        let ready = disccraft_transcode::probe_ready(path);
+        if ready && unasked() {
+            disccraft_transcode::ask_ahead(path, disccraft_transcode::Ahead::Probe);
+            return Ok(pending(id));
+        }
+        if !ready || unindexed_stream() || uncounted() || sound_unread() {
             disccraft_transcode::warm(path);
             return Ok(pending(id));
         }
@@ -2166,7 +2190,8 @@ mod tests {
             .get(&AssetId(id))
             .ok_or("missing asset")?;
         assert!(!asset.offline);
-        assert_eq!(asset.name, "a");
+        // M6.1661: named after its file, it takes the new one's name (it kept "a" before).
+        assert_eq!(asset.name, "b");
         assert!(asset.path.ends_with("b.png"));
 
         // Another kind of media and a missing file are refused.
@@ -2215,6 +2240,102 @@ mod tests {
         session.undo()?;
         assert_eq!(std::path::Path::new(&path(&session)), second);
         let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// M6.1661: as Encore's item does (docs/encore-behavior.md 9.152), Replace Asset and Locate Asset name an asset
+    /// still named after its file after the new file, an offline one too; a renamed asset keeps its name, and the
+    /// timeline, the slideshow and the slide made of them keep theirs. Undo takes the name back. Before, every asset
+    /// kept its name.
+    #[test]
+    fn a_replaced_asset_takes_the_name_of_its_new_file_unless_it_was_renamed()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use disccraft_test_support::pictures::stored_png;
+        let dir = disccraft_test_support::TempDir::new("engine-replaced-name")?;
+        let picture = |name: &str| -> std::io::Result<std::path::PathBuf> {
+            let path = dir.join(name);
+            std::fs::write(&path, stored_png(16, 16, [200, 40, 40]))?;
+            Ok(path)
+        };
+        let (m6, n3, k5, l4, p2) = (
+            picture("M6.png")?,
+            picture("N3.png")?,
+            picture("K5.png")?,
+            picture("L4.png")?,
+            picture("P2.png")?,
+        );
+        let mut session = Session::default();
+        let mut import = |path: &std::path::Path| -> Result<u64, Box<dyn std::error::Error>> {
+            let answer =
+                session.execute("asset.import", &json!({"path": path.to_string_lossy()}))?;
+            Ok(answer
+                .get("asset")
+                .and_then(Value::as_u64)
+                .ok_or("no asset id")?)
+        };
+        let (m, k, p) = (import(&m6)?, import(&k5)?, import(&p2)?);
+        let name = |session: &Session, id: u64| {
+            let asset = session.project.assets.get(&AssetId(id));
+            asset.map(|asset| asset.name.clone()).unwrap_or_default()
+        };
+        let made = session.execute("timeline.create", &json!({"asset": m}))?;
+        let timeline = made
+            .get("timeline")
+            .and_then(Value::as_u64)
+            .ok_or("no timeline")?;
+        let shown = session.execute("slideshow.create", &json!({"assets": [m]}))?;
+        let show = shown
+            .get("slideshow")
+            .and_then(Value::as_u64)
+            .ok_or("no slideshow")?;
+        let lists = |session: &Session| {
+            let timeline = session
+                .project
+                .timelines
+                .get(&disccraft_project::TimelineId(timeline));
+            let show = session.project.slideshows.get(&show);
+            (
+                timeline.map(|timeline| timeline.name.clone()),
+                show.map(|show| show.name.clone()),
+            )
+        };
+        let made_names = lists(&session);
+        // (The slideshow is numbered after the timeline of the same name.)
+        assert_eq!(made_names, (Some("M6".to_owned()), Some("M6 2".to_owned())));
+        let replace = |session: &mut Session, id: u64, path: &std::path::Path| {
+            session.execute(
+                "asset.setPath",
+                &json!({"asset": id, "path": path.to_string_lossy()}),
+            )
+        };
+        replace(&mut session, m, &n3)?;
+        assert_eq!(name(&session, m), "N3");
+        assert_eq!(lists(&session), made_names);
+        // Its slide keeps the name it had.
+        let slide = session
+            .project
+            .slideshows
+            .get(&show)
+            .and_then(|show| show.slides.first());
+        let slide = slide.map(|slide| session.project.slide_name(slide));
+        assert_eq!(slide.as_deref(), Some("M6"));
+        session.undo()?;
+        assert_eq!(name(&session, m), "M6");
+        // Renamed, it keeps its name, its file found again too.
+        let renamed = json!({"kind": "asset", "id": k, "name": "Kay"});
+        let _ = session.execute("project.rename", &renamed)?;
+        replace(&mut session, k, &l4)?;
+        assert_eq!(name(&session, k), "Kay");
+        std::fs::rename(&l4, dir.join("L4x.png"))?;
+        replace(&mut session, k, &dir.join("L4x.png"))?;
+        assert_eq!(name(&session, k), "Kay");
+        // An offline file found again under another name.
+        std::fs::rename(&p2, dir.join("P2x.png"))?;
+        if let Some(asset) = session.project.assets.get_mut(&AssetId(p)) {
+            asset.offline = true;
+        }
+        replace(&mut session, p, &dir.join("P2x.png"))?;
+        assert_eq!(name(&session, p), "P2x");
         Ok(())
     }
 
@@ -3433,6 +3554,50 @@ mod tests {
             let first: Vec<u64> = rgb.iter().take(3).filter_map(Value::as_u64).collect();
             assert_eq!(first, colour);
         }
+        Ok(())
+    }
+
+    /// M6.1666: in the window's pass, `asset.probe` of a video whose head cannot be read (a network drive that is going)
+    /// reads it once: M6.1660 asked twice whether its facts were ready, which read it twice on the window's thread.
+    #[test]
+    fn a_probe_in_the_windows_pass_reads_a_head_that_fails_once()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mark = "probe-reads-once";
+        let dir = disccraft_test_support::TempDir::new(mark)?;
+        let path = dir.path().join(format!("{mark}.m2v"));
+        std::fs::write(&path, [0x5a_u8; 64])?;
+        let mut session = Session::new();
+        let imported = session.execute("asset.import", &json!({"path": path.to_string_lossy()}))?;
+        let id = imported
+            .get("asset")
+            .and_then(Value::as_u64)
+            .ok_or("no asset")?;
+        // Another file there now, nothing known of it, whose readings fail.
+        std::fs::write(&path, [0x5a_u8; 128])?;
+        disccraft_transcode::troubled_reads_for_tests(mark, std::time::Duration::ZERO, Some(0));
+        let (answer, once, read) = {
+            // (As the window's pass does.)
+            let _pass = disccraft_photo::NoWait::begin(true);
+            let _pass_media = disccraft_transcode::NoWait::begin(true);
+            let reads = disccraft_transcode::troubled_reads_here_for_tests;
+            // What asking whether it is ready reads each time (what is kept of the first time is kept).
+            let _ = disccraft_transcode::probe_ready(&path);
+            let before = reads();
+            let _ = disccraft_transcode::probe_ready(&path);
+            let once = reads() - before;
+            let before = reads();
+            let answer = session.execute("asset.probe", &json!({"asset": id, "wait": false}));
+            (answer, once, reads() - before)
+        };
+        disccraft_transcode::troubled_reads_for_tests(mark, std::time::Duration::ZERO, None);
+        // (Opened beside it meanwhile.)
+        let start = std::time::Instant::now();
+        while disccraft_transcode::warming(&path) {
+            assert!(start.elapsed() < disccraft_test_support::LONGEST_WAIT);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(answer?.get("pending"), Some(&json!(true)));
+        assert_eq!((once, read), (1, 1));
         Ok(())
     }
 

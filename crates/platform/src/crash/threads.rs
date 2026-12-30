@@ -98,6 +98,23 @@ pub fn other_threads() -> Vec<ThreadCalls> {
     all
 }
 
+/// M6.1683: the names of the program's threads that have one, for a test: each thread is only asked its name (none is
+/// suspended).
+#[doc(hidden)]
+#[must_use]
+pub fn thread_names_for_tests() -> Vec<String> {
+    // SAFETY: takes nothing.
+    let program = unsafe { GetCurrentProcessId() };
+    thread_ids(program)
+        .into_iter()
+        .filter_map(|id| {
+            // SAFETY: opens a thread by its number, for that right; closed when dropped.
+            let thread = unsafe { OpenThread(THREAD_QUERY_LIMITED_INFORMATION, false, id) }.ok()?;
+            name_of(&Handle(thread))
+        })
+        .collect()
+}
+
 /// Lets the thread `id` go on, which [`followed_suspended`] suspended, while its calls are followed (0: none is suspended).
 /// (Resumed when it was not suspended, nothing changes.)
 fn let_go_on(id: u32) {

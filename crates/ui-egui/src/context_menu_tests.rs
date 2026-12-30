@@ -2036,6 +2036,87 @@ fn open_brings_the_viewer_forward_also_when_chosen() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// M6.1652: Open in the right-click menu of a timeline's or a slideshow's box in the Flowchart, and of one in its tray,
+/// and their double-click open it with its viewer the panel in use, as Encore's (docs/encore-behavior.md 9.150; the
+/// Flowchart stayed in use, and the keys went on to it).
+#[test]
+fn open_in_the_flowchart_puts_its_viewer_in_use() {
+    let dir = disccraft_test_support::TempDir::new("flow-open-use").unwrap();
+    let (mut window, _) = bar::window_in(dir.path(), &STATES[0]);
+    // A timeline and a slideshow no link leads to: in the tray.
+    let _ = window.run("slideshow.create", serde_json::json!({ "name": "Tray" }));
+    let _ = window.run("timeline.create", serde_json::json!({ "name": "Loose" }));
+    let mut wrong = Vec::new();
+    let twice = |at: Pos2| {
+        let button = |pressed| egui::Event::PointerButton {
+            pos: at,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        vec![
+            egui::Event::PointerMoved(at),
+            button(true),
+            button(false),
+            button(true),
+            button(false),
+        ]
+    };
+    for (name, viewer) in [
+        ("Main, Timeline", Panel::TimelineViewer),
+        ("Photos, Slideshow", Panel::SlideshowViewer),
+        ("Tray, Slideshow", Panel::SlideshowViewer),
+        ("Loose, Timeline", Panel::TimelineViewer),
+    ] {
+        let case = Case {
+            name,
+            panel: Panel::Flowchart,
+            opener: Opener::Node(Role::ListItem, name),
+        };
+        for how in ["Open", "a double-click"] {
+            window.app.show_panel(Panel::Flowchart);
+            window.app.active_panel = Some(Panel::Flowchart);
+            // Every box in sight.
+            window.app.flow_zoom = 0.5;
+            let _ = window.settle();
+            if how == "Open" {
+                if let Err(why) = open_by_mouse(&mut window, &case) {
+                    wrong.push(format!("{name}: {why}"));
+                    continue;
+                }
+                if let Err(why) = pick_by_mouse(&mut window, &["Open".to_owned()]) {
+                    wrong.push(format!("{name}, Open: {why}"));
+                }
+            } else {
+                // (Near its top left corner: in the middle of a box may be the line of a link to it.)
+                let corner = opener_at(&window, &case).and_then(|(_, node)| {
+                    let told = window.told().iter();
+                    let bounds = told.filter(|(id, _)| Some(*id) == node);
+                    bounds.filter_map(|(_, node)| node.bounds()).next()
+                });
+                let Some(bounds) = corner else {
+                    wrong.push(format!("{name}: not in sight"));
+                    continue;
+                };
+                let at = Pos2::new(bounds.x0 as f32 + 8.0, bounds.y0 as f32 + 8.0);
+                let _ = window.pass(twice(at));
+            }
+            let _ = window.settle();
+            if !window.app.panel_front(viewer) {
+                wrong.push(format!("{name}, {how}: {viewer:?} not in front"));
+            }
+            if window.app.active_panel != Some(viewer) {
+                wrong.push(format!(
+                    "{name}, {how}: {:?} in use",
+                    window.app.active_panel
+                ));
+            }
+            close_all(&mut window);
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 /// The label of button `index` of the menu chosen.
 fn bar_menu_button(window: &Window, index: usize) -> Option<String> {
     let crate::app::Selection::Menu(menu) = window.app.selection else {

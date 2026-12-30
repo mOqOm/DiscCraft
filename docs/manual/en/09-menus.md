@@ -191,7 +191,9 @@ the arrows below the viewer.
   link and the look (effects, text format, drop shadow, subpicture, video thumbnail, PSD button set), also when pasted
   into another menu; on a DVD's menu of the other shape (16:9 from 4:3, or back) it is as wide on the screen, as in Encore:
   three quarters as wide on 16:9, four thirds on 4:3, across from the left edge of the top one pasted, which stays. Pasted
-  into another project, it keeps the look; a link that leads to nothing of the same name there is unset
+  into another project, it keeps the look; a link that leads to nothing of the same name there is unset. When a row of
+  the Project panel was copied last, **Paste** in the Menu Viewer puts a button for it (or its sound or picture) on the
+  menu instead, and makes no copy of the item ([5.3](05-assets.md#53-about-assets))
 - **Link**: right-click a button and choose where it goes from **Link**, at the top of the menu (timelines and their
   chapters, slideshows, playlists, other menus and their buttons); it sets all the selected buttons. **Specify Link…**
   below it opens the dialog. Other ways: [17.7](17-advanced.md#177-five-ways-to-link-buttons)
@@ -584,13 +586,16 @@ Set in the menu sheet of Properties (**Basic / Motion / Pop-up**).
   in an earlier version keeps its PSD background. As in Encore, the Layers panel names that bottom layer
   **Background** and shows it locked (the PSD's Background, without transparency as Photoshop keeps it, is locked
   without a video too, and a bottom layer with transparency is not, whatever its name; the name and lock are only how the
-  panel shows it, the PSD stays as it is). Editing in PhotoCraft or exporting uses
+  panel shows it, the PSD stays as it is). When the bottom layer was deleted (one with transparency can be), the video
+  takes the place of the layer left at the bottom, which the panel shows so, as in Encore; when only button sets are
+  left, the video goes under them all, a locked **Background** of its own. Editing in PhotoCraft or exporting uses
   PSD as-is; reloading keeps video
 - On a menu with pages, the background, audio, duration, loops, loop point, motion buttons, aspect ratio, rich color
   highlights and user operations set on one page also go to the pages that had the same setting as that page (in Encore
   all pages are one menu). **End Action** and **Override** are set for each page. The **Color Set** and **Automatically
   Route Buttons** always go to every page ([Menu Pages](#menu-pages))
-- **Loop** (how many seconds of the video the menu uses, up to 6 hours; at first as long as the video), **Loop #** (how many times it plays), **Loop Point**,
+- **Loop** (how many seconds of the video the menu uses, up to 6 hours; at first as long as the video; past the video's end, as after
+  **Replace Asset…** with a shorter video, the menu is black, as in Encore), **Loop #** (how many times it plays), **Loop Point**,
   and for a menu without a video the **Duration** (up to 18 hours, 64,800 seconds; 6 hours with a sound or motion buttons).
   A DVD may not hold all of a long menu ([17.6](17-advanced.md#176-adding-sound-and-motion-to-motion-menus))
 - **End Action** (destination on timeout; also via Menu ▸ Set End Action…, or the right-click menu outside the menu's
@@ -651,3 +656,6 @@ Set operations allowed/disallowed via remote during playback in **Menu ▸ Set M
 Timeline User Operations…** (the timeline open in the viewer) and **File ▸ Set Disc User Operations…** (DVD has 25 types of User Operations; Blu-ray uses UO Mask).
 As in Encore, the properties of a pop-up menu have no **User Operations:** row; operations set before stay and are
 built (on a DVD a pop-up menu is an ordinary menu).
+
+In the Project Preview too, the buttons and keys of the operations the disc prohibits (the next and previous chapter, stop,
+pause, the Title and Menu keys, selecting buttons and so on) do nothing.

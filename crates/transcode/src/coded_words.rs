@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use disccraft_psmux::es::dts::Cores;
 use filmcraft_media::MediaSource;
-use filmcraft_media::reader::{ByteReader, FileReader, SharedReader};
+use filmcraft_media::reader::{ByteReader, SharedReader};
 
 use crate::avi::read;
 use crate::dts::DtsSound;
@@ -162,7 +162,7 @@ pub(crate) fn in_wave(path: &Path) -> Option<Coded> {
     static KNOWN: Answers<(), Option<Coded>> = Answers::new();
     let look = || {
         let mut head = Vec::new();
-        let _ = File::open(path)
+        let _ = crate::read_trouble::open_file(path)
             .ok()?
             .take(4096)
             .read_to_end(&mut head)
@@ -170,7 +170,7 @@ pub(crate) fn in_wave(path: &Path) -> Option<Coded> {
         if !matches!(head.get(..4), Some(b"RIFF" | b"RF64" | b"BW64")) {
             return Some(None);
         }
-        let reader: SharedReader = Arc::new(FileReader::open(path).ok()?);
+        let reader: SharedReader = Arc::new(crate::read_trouble::file_reader(path).ok()?);
         Some(in_wave_of(&reader, &head))
     };
     KNOWN.of(path, (), look).flatten()
@@ -208,7 +208,7 @@ fn in_wave_of(reader: &SharedReader, head: &[u8]) -> Option<Coded> {
 /// The DTS in the file at `path` when it is nothing else but not the plain stream: in words with their low byte first, or
 /// of 14 bits.
 pub(crate) fn in_raw(path: &Path) -> Option<Coded> {
-    let reader: SharedReader = Arc::new(FileReader::open(path).ok()?);
+    let reader: SharedReader = Arc::new(crate::read_trouble::file_reader(path).ok()?);
     let found = find(&reader, 0, reader.len())?;
     (found.kind == Kind::Dts && found.words != Words::new(false, false)).then_some(found)
 }
@@ -324,7 +324,7 @@ pub(crate) fn taken_out(path: &Path) -> Option<Ac3Inside> {
     let coded = in_wave(path).filter(|coded| !coded.is_dts())?;
     let _held = TAKING.lock().unwrap_or_else(PoisonError::into_inner);
     let take = || {
-        let reader: SharedReader = Arc::new(FileReader::open(path).ok()?);
+        let reader: SharedReader = Arc::new(crate::read_trouble::file_reader(path).ok()?);
         let bursts = Bursts::of(&reader, coded)?;
         let out = crate::ts_audio::file_for(path, "wave", 0, "ac3")?;
         let partial = disccraft_project::part_of(&out);

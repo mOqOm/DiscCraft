@@ -201,8 +201,9 @@ fn a_short_hd_loop_is_in_its_clip_fifteen_times() {
 fn a_short_hd_loop_plays_as_often_as_it_did() {
     // (25 plays would put the sound more than a picture ahead.)
     for (loops, plays, mark, counted, play) in [
-        (MenuLoops::Times(20), 20, None, None, 96_000),
-        (MenuLoops::Times(40), 25, Some(10 * 48), Some(1), 96_096),
+        // (M6.1668: the count is the plays after the first.)
+        (MenuLoops::Times(19), 20, None, None, 96_000),
+        (MenuLoops::Times(39), 25, Some(10 * 48), Some(1), 96_096),
     ] {
         let dir = TempDir::new("bd-short-loop-times").unwrap();
         let project = project(&dir, BdVideo::Hd720p23, loops);

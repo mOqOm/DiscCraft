@@ -40,7 +40,7 @@ use disccraft_project::{
     AssetId, GraphicKind, Link, MAX_MENU_SECONDS, MAX_MOVING_MENU_SECONDS, Menu, MenuBackground,
     MenuGraphic, MenuId, MenuLoops, Rect, Subpicture, SubtitleDefault, TimelineId,
 };
-use disccraft_vm::{BdDisc, BdLocation, BdMenu, BdState, BdVm, Key};
+use disccraft_vm::{BdDisc, BdLocation, BdMenu, BdState, BdVm};
 use serde_json::Value;
 
 /// The most playlists a disc plays (warnings, logos) before its first menu is looked for.
@@ -526,7 +526,8 @@ fn press<'a>(
     // Only what the button chooses itself, not what the disc has chosen before its menu.
     state.chosen = (false, false);
     let mut probe = BdVm::restore(navigation, state);
-    let went = probe.press(Key::Enter);
+    // (M6.1662: whatever the menu's playlist prohibits the viewer.)
+    let went = probe.activate_selected();
     let now = probe.state();
     let (audio, subtitle) = (
         now.chosen.0.then_some(now.audio),
@@ -699,10 +700,11 @@ impl LeftAlone {
             }
             return;
         }
+        // M6.1668: the loop count is the plays after the first (Encore's ループ回数).
         found.loops = Some(match (still, &next) {
             (OutlineStill::Forever, _) => MenuLoops::Once,
             (_, Some(_)) if self.times <= 1 => MenuLoops::Once,
-            (_, Some(_)) => MenuLoops::Times(self.times),
+            (_, Some(_)) => MenuLoops::Times(self.times - 1),
             _ => MenuLoops::Forever,
         });
         found.end_action = next.unwrap_or_default();

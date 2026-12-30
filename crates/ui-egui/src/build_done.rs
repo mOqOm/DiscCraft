@@ -27,6 +27,8 @@ pub(crate) struct BuildDone {
     late: Vec<crate::check_window::CheckRow>,
     /// M6.1569: that the disc came out larger than the one the project is for ([`too_large_words`]).
     too_large: Option<String>,
+    /// M6.1679: that video came out over its bit rate and was not converted again for want of room ([`kept_over_words`]).
+    kept_over: Option<String>,
     /// M6.1532: what is said of the other kind's disc left in the folder ([`other_disc_words`]).
     other_disc: Option<String>,
     /// M6.1616: lower rates that make a disc that came out too large fit: Build Again to Fit ([`fit_words`]).
@@ -36,8 +38,12 @@ pub(crate) struct BuildDone {
 impl BuildDone {
     /// A disc folder, an image or a DDP image, of `project`.
     pub(crate) fn built(report: &BuildReport, project: &disccraft_project::Project) -> Self {
+        // (M6.1679: what was kept over its bit rate is said by itself, as the disc's size is.)
         let found: Vec<crate::build_panel::ProblemView> = (report.warnings.iter())
-            .filter(|problem| problem.code != disccraft_build::DISC_TOO_LARGE)
+            .filter(|problem| {
+                problem.code != disccraft_build::DISC_TOO_LARGE
+                    && problem.code != disccraft_build::VIDEO_KEPT_OVER
+            })
             .map(warning_view)
             .collect();
         Self {
@@ -53,6 +59,7 @@ impl BuildDone {
                 .collect(),
             late: crate::check_window::check_rows(project, &found.iter().collect::<Vec<_>>()),
             too_large: too_large_words(report),
+            kept_over: kept_over_words(report),
             other_disc: other_disc_words(&report.other_discs),
             fit: report.fit.clone(),
         }
@@ -83,15 +90,57 @@ pub(crate) fn too_large_words(report: &BuildReport) -> Option<String> {
     Some(crate::check_window::problem_text(&warning_view(problem)))
 }
 
+/// M6.1679: what to say, in the dialog and the status bar, of the clips whose video came out over its bit rate and was not
+/// converted again to keep to it, as the cache's drive had no room for another copy of it: their names (from the
+/// warnings' `timeline N "clip" came out at …`), that the disc may be larger than estimated, and what to do.
+pub(crate) fn kept_over_words(report: &BuildReport) -> Option<String> {
+    let kept: Vec<&str> = (report.warnings.iter())
+        .filter(|problem| problem.code == disccraft_build::VIDEO_KEPT_OVER)
+        .map(|problem| problem.message.as_str())
+        .collect();
+    if kept.is_empty() {
+        return None;
+    }
+    let names: Vec<String> = (kept.iter())
+        .map(|message| {
+            let name = message
+                .split_once('"')
+                .and_then(|(_, rest)| rest.rsplit_once("\" came out at "))
+                .map_or(*message, |(name, _)| name);
+            format!("“{name}”")
+        })
+        .collect();
+    // M6.1689: what they all need: the next build may convert them again side by side (titles, and short clips of a title),
+    // each holding its own room while it is. The most any of them needed was said: on a drive given that, the next build
+    // took them all away to convert them again, and those that found the room held by the others were kept over again.
+    let room = (kept.iter()).filter_map(|message| {
+        let (before, _) = message.rsplit_once(" bytes free needed)")?;
+        before.rsplit_once('(')?.1.parse::<u64>().ok()
+    });
+    let room = room.fold(0, u64::saturating_add);
+    Some(tlf!(
+        "The video of {names} came out over its bit rate and was not converted again to keep to it, as the cache's drive had no room for another copy of it: the disc may be larger than estimated. Free some space on that drive, so that it has {room} free, and build again.",
+        names = crate::build_panel::names_text(&names),
+        room = crate::build_panel::format_bytes(room)
+    ))
+}
+
 /// M6.1616: what is said of the lower rates of `fit`, beside Build Again to Fit: what the rate goes from and to, and that the
 /// disc made now stays until the video has been converted again (as any build leaves the disc made before: a folder is
-/// written again once the conversions are done, an image is put in the place of the one before at the end).
-pub(crate) fn fit_words(fit: &disccraft_build::DiscFit) -> String {
+/// written again once the conversions are done, an image is put in the place of the one before at the end). M6.1633: not
+/// `made` (a DVD image larger than two layers, which is not made), the rates alone.
+pub(crate) fn fit_words(fit: &disccraft_build::DiscFit, made: bool) -> String {
     let (before, after) = (fit.bitrate_before, fit.bitrate_after);
     if before == 0 || after == 0 || after >= before {
-        return tl!(
-            "DiscCraft can lower the bit rate it chose for the video and build the disc again so that it fits. The disc made now is replaced once the video has been converted again: if that build is stopped or fails before then, this one stays."
-        )
+        return if made {
+            tl!(
+                "DiscCraft can lower the bit rate it chose for the video and build the disc again so that it fits. The disc made now is replaced once the video has been converted again: if that build is stopped or fails before then, this one stays."
+            )
+        } else {
+            tl!(
+                "DiscCraft can lower the bit rate it chose for the video and build the disc again so that it fits."
+            )
+        }
         .to_owned();
     }
     let rate = |bits: u32| crate::transcode_settings::mbps_text(bits / 1000);
@@ -99,6 +148,13 @@ pub(crate) fn fit_words(fit: &disccraft_build::DiscFit) -> String {
     if from == to {
         let exact = |bits: u32| format!("{:.2} Mbps", f64::from(bits) / 1_000_000.0);
         (from, to) = (exact(before), exact(after));
+    }
+    if !made {
+        return tlf!(
+            "DiscCraft can lower the bit rate it chose for the video from {before} to {after} and build the disc again so that it fits.",
+            before = from,
+            after = to
+        );
     }
     tlf!(
         "DiscCraft can lower the bit rate it chose for the video from {before} to {after} and build the disc again so that it fits. The disc made now is replaced once the video has been converted again: if that build is stopped or fails before then, this one stays.",
@@ -237,13 +293,16 @@ impl DiscCraftApp {
                     ui.label(tl!("The disc was made, but a player may not play it right here:"));
                     crate::build_panel::warning_rows(ui, &done.late);
                 }
-                for words in done.too_large.iter().chain(&done.other_disc) {
+                for words in (done.too_large.iter())
+                    .chain(&done.kept_over)
+                    .chain(&done.other_disc)
+                {
                     ui.add_space(crate::theme::GAP);
                     crate::theme::status_label(ui, crate::theme::Status::Warning, words.as_str());
                 }
                 if let Some(fit) = &done.fit {
                     ui.add_space(crate::theme::TIGHT_GAP);
-                    ui.add(egui::Label::new(fit_words(fit)).wrap());
+                    ui.add(egui::Label::new(fit_words(fit, true)).wrap());
                 }
             });
         if open_folder && let Some(place) = &done.place {
@@ -477,6 +536,65 @@ mod tests {
         assert!(!window.shows(words), "{:?}", window.shown);
     }
 
+    /// M6.1679: the video of clips that came out over its bit rate and was not converted again to keep to it, for want of
+    /// room on the cache's drive, is said to be, by the clips' names, in the dialog under what was made and in the status
+    /// bar (not among what a player may not play right), with what to do; the build is done all the same. M6.1689: with the
+    /// room they all need (the next build converts them again side by side).
+    #[test]
+    fn video_kept_over_its_rate_for_want_of_room_is_told_of_at_the_end() {
+        let mut window = Window::new();
+        window.app.language = Language::En;
+        let _ = window.settle();
+        // (As the build says it: `disccraft_bd::KeptOver`.)
+        let kept = |clip: &str, room: u64| disccraft_project::Problem {
+            severity: disccraft_project::Severity::Warning,
+            code: disccraft_build::VIDEO_KEPT_OVER.to_owned(),
+            message: format!(
+                "timeline 1 \"{clip}\" came out at 4930 kbit/s, over the 3500 kbit/s it was converted at, and was not \
+                 converted again to keep to it: the cache's drive had no room for another copy of it ({room} bytes free \
+                 needed), and the disc may be larger than estimated; free some space on that drive and build again"
+            ),
+        };
+        let report = disccraft_build::BuildReport {
+            output: PathBuf::from("disc"),
+            titles: 1,
+            chapters: 1,
+            total_bytes: 1_000_000,
+            seconds: 0.0,
+            layer_break: None,
+            left_off: Vec::new(),
+            warnings: vec![
+                kept("noise.mp4", 3 << 20),
+                kept("a \"quoted\" (1 bytes free needed) one.mp4", 2_000_000),
+            ],
+            other_discs: Vec::new(),
+            over_bytes: 0,
+            fit: None,
+            fitted_bytes: 0,
+        };
+        window.app.handle_build_result(Ok(report.clone()));
+        for _ in 0..40 {
+            let _ = window.pass(Vec::new());
+        }
+        // (M6.1689: the room they all need, 3 MiB and 2,000,000 bytes. It was the one that needs most: 3.00 MiB.)
+        let words = "The video of “noise.mp4”, “a \"quoted\" (1 bytes free needed) one.mp4” came out over its bit rate and was not converted again to keep to it, as the cache's drive had no room for another copy of it: the disc may be larger than estimated. Free some space on that drive, so that it has 4.91 MiB free, and build again.";
+        assert!(window.shows("The build is done."), "{:?}", window.shown);
+        assert!(window.shows(words), "{:?}", window.shown);
+        assert_eq!(window.app.status, format!("Build finished: disc / {words}"));
+        assert!(!window.shows("The disc was made, but a player may not play it right here:"));
+
+        let made_again = disccraft_build::BuildReport {
+            warnings: Vec::new(),
+            ..report
+        };
+        window.app.handle_build_result(Ok(made_again));
+        for _ in 0..40 {
+            let _ = window.pass(Vec::new());
+        }
+        assert_eq!(window.app.status, "Build finished: disc");
+        assert!(!window.shows(words), "{:?}", window.shown);
+    }
+
     /// M6.1616: with lower rates that make the disc fit, the dialog says what the rate goes from and to, and that the disc
     /// made now stays until the video has been converted again, beside Build Again to Fit, which builds the disc again;
     /// without them neither is there.
@@ -520,9 +638,9 @@ mod tests {
 
         // Rates too near to tell apart in tenths are said in hundredths; without them, only what is done.
         let near = disccraft_build::DiscFit::for_tests(1, 2, 6_340_000, 6_320_000);
-        assert!(super::fit_words(&near).contains("from 6.34 Mbps to 6.32 Mbps"));
+        assert!(super::fit_words(&near, true).contains("from 6.34 Mbps to 6.32 Mbps"));
         let unknown = disccraft_build::DiscFit::for_tests(1, 2, 0, 0);
-        assert!(super::fit_words(&unknown).starts_with(
+        assert!(super::fit_words(&unknown, true).starts_with(
             "DiscCraft can lower the bit rate it chose for the video and build the disc again so that it fits."
         ));
     }
@@ -573,5 +691,86 @@ mod tests {
             "{usage}"
         );
         assert!(!disccraft_build::forget_fit(&window.app.session.project));
+    }
+
+    /// M6.1673: Save As after a build in the window takes the project's transcodes along. The build kept the black it
+    /// made for a sound alone open, Windows renames no folder with a file open in it, and Save As left the cache under
+    /// the old name without a word (the window stood still for the 3.3 seconds the move was tried again, and the next
+    /// build made everything again).
+    #[test]
+    fn save_as_after_a_build_takes_the_transcodes_along() {
+        use disccraft_project::{AudioTrack, DiscKind, Link};
+        let dir = TempDir::new("save-as-after-build").unwrap();
+        let (video, tone) = (dir.join("video.m2v"), dir.join("tone.wav"));
+        disccraft_test_support::made::video(&video).unwrap();
+        disccraft_test_support::made::tone(&tone).unwrap();
+        let mut window = Window::new();
+        window.app.language = Language::En;
+        let _ = window.settle();
+        let project = &mut window.app.session.project;
+        project.settings.kind = DiscKind::Dvd;
+        let video = project.add_asset(&video).unwrap();
+        let sound = project.add_asset(&tone).unwrap();
+        let title = project
+            .add_timeline(video, Some("Main".to_owned()))
+            .unwrap();
+        let alone = project.add_empty_timeline(Some("Tone".to_owned())).unwrap();
+        project
+            .timeline_mut(alone)
+            .unwrap()
+            .audio
+            .push(AudioTrack::of(sound));
+        project.timeline_mut(title).unwrap().end_action = Link::Timeline {
+            id: alone,
+            chapter: 0,
+        };
+        project.settings.first_play = Link::Timeline {
+            id: title,
+            chapter: 0,
+        };
+        let _ = window.run(
+            "file.saveAs",
+            serde_json::json!({ "path": dir.join("first.dcproj") }),
+        );
+        window.app.build_output = disccraft_build::OutputKind::Folder;
+        window.app.build_path = dir.join("disc").display().to_string();
+        window.app.request_build();
+        // (The check's warnings about a disc without a menu are let be.)
+        let _ = window.settle();
+        if !window.app.build_job.is_running() {
+            assert!(window.shows("Ignore and Continue"), "{}", window.app.status);
+            let _ = window.click("Ignore and Continue");
+        }
+        assert!(window.app.build_job.is_running(), "{}", window.app.status);
+        until_done(&mut window);
+        let first = dir.join("first.cache").join("DVD");
+        assert!(first.is_dir(), "{}", window.app.status);
+        let made: Vec<_> = std::fs::read_dir(&first)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert!(
+            made.iter()
+                .any(|name| name.to_string_lossy().ends_with(".black.m2v")),
+            "{made:?}"
+        );
+
+        let ctx = window.ctx.clone();
+        window
+            .app
+            .save_project_to(&ctx, &dir.join("second.dcproj"), true, None);
+        assert!(
+            window.app.status.starts_with("Saved: "),
+            "{}",
+            window.app.status
+        );
+        let second = dir.join("second.cache").join("DVD");
+        assert!(
+            second.is_dir() && !dir.join("first.cache").exists(),
+            "the transcodes stayed under the old name"
+        );
+        for name in &made {
+            assert!(second.join(name).is_file(), "{name:?}");
+        }
     }
 }

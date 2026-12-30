@@ -60,6 +60,10 @@ Settings…**; disc name and capacity via **Disc Info** in the **Build** panel; 
 video size SD (MPEG-2) / HD (H.264), and Blu-ray codecs **Automatic (MPEG-2 for SD and 1080i)**, **H.264 (every
 format)**, and **MPEG-2 (every format)**) via the **Disc** panel.
 
+A DVD made a Blu-ray in **File ▸ Project Settings…** takes the Blu-ray video format the dialog shows, and its menus
+move onto that format's frame once: on an HD one a 4:3 menu sits in the middle of the 16:9 frame, and on **SD (MPEG-2)**
+the menus stay as they were, 4:3 and 16:9 alike.
+
 ## 2.3 Saving
 
 - Choose **File ▸ Save** (Ctrl+S). The project is also saved first when building.
@@ -188,8 +192,14 @@ temporary folder is the user's own `%TEMP%` on Windows. On Linux and macOS it is
 `TMPDIR`, else `/var/tmp`; on macOS that of `TMPDIR`) when that is the user's alone, else a folder of the user's
 alone in it, `disccraft-<user number>`, or, when another user has made that one first, `~/.cache/disccraft/temporary`
 (in `XDG_CACHE_HOME` when that is set). It is never a folder shared with other users. What a DiscCraft that ended
-unexpectedly left there goes at a later start (only what is in the user's own folders, without following links). When
-you move the project to another folder or another
+unexpectedly left there goes at a start a day later or more of a DiscCraft with the same settings folder (`%APPDATA%`
+on Windows), but for what an autosaved copy still uses. What a DiscCraft with another settings folder left stays, and
+nothing goes while the recovery folder cannot be read (only what is in the user's own folders goes, without following
+links). DiscCraft keeps caches there too: `disccraft-sessions` (the
+mixdowns and renders of SoundCraft sessions and EffectCraft projects), `disccraft-ts-audio` (sound taken out of
+transport streams when no media cache is kept) and `disccraft-cut-index` (where the pictures of video files are, for
+their cut points). What has not been changed for a month goes from them at a start (a mixdown, a render or a sound: a
+month after it was last used), and so does a part of a render that ended with its DiscCraft, a day later. When you move the project to another folder or another
 PC, take `.menus` and `.subtitles` along with it, and the assets too.
 
 DiscCraft names the files it makes after the menu, the layer, the timeline or the disc they are for. A name Windows

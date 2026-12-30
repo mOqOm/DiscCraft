@@ -2671,8 +2671,11 @@ impl Project {
         Ok(id)
     }
 
-    /// Points an asset at another file (Encore's "Replace Asset" and "Locate Asset"): the links, name and
-    /// description stay; the file must be the same kind of media. An asset found again is no longer offline.
+    /// Points an asset at another file (Encore's "Replace Asset" and "Locate Asset"): the links and description stay;
+    /// the file must be the same kind of media. An asset found again is no longer offline. M6.1661: an asset still
+    /// named after its file (the name is the old file's stem) takes the new file's name, as Encore's item does; one
+    /// renamed keeps its name (the name stayed before, whatever it was). The slides of its picture keep the name they
+    /// had, as Encore's do (a slide without a name of its own is given the old one).
     pub fn relink_asset(&mut self, id: AssetId, path: &Path) -> Result<(), ProjectError> {
         if !path.is_file() {
             return Err(ProjectError::Invalid(format!(
@@ -2690,8 +2693,27 @@ impl Project {
                 "the new file must be the same kind of media".to_string(),
             ));
         }
+        let stem = |path: &Path| {
+            path.file_stem()
+                .map(|stem| stem.to_string_lossy().into_owned())
+        };
+        let mut renamed = None;
+        if stem(Path::new(&asset.path)).is_some_and(|old| old == asset.name)
+            && let Some(new) = stem(&absolute).filter(|new| *new != asset.name && !new.is_empty())
+        {
+            renamed = Some(std::mem::replace(&mut asset.name, new));
+        }
         asset.path = absolute.to_string_lossy().into_owned();
         asset.offline = false;
+        if let Some(old) = renamed {
+            let slides = self
+                .slideshows
+                .values_mut()
+                .flat_map(|show| show.slides.iter_mut());
+            for slide in slides.filter(|slide| slide.asset == id && slide.name.trim().is_empty()) {
+                slide.name.clone_from(&old);
+            }
+        }
         Ok(())
     }
 

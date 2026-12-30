@@ -3,7 +3,6 @@
 //! 7.0 and 2.1, or two programmes, one a side). It stands in the codec configuration of an MP4 or Matroska track, and in
 //! the frames of a stream, where it may change (M6.856): broadcasts go from stereo to 5.1 and to two programmes.
 
-use std::fs::File;
 use std::io::{BufReader, Read};
 use std::path::Path;
 
@@ -164,7 +163,7 @@ fn rate_of(header: &AdtsHeader) -> u32 {
 /// The parts of the ADTS file `path`: one for most files, more where its channels or its rate change. Empty when it has
 /// no frames, or parts past counting.
 pub(crate) fn parts(path: &Path) -> Vec<Part> {
-    let Ok(file) = File::open(path) else {
+    let Ok(file) = crate::read_trouble::open_file(path) else {
         return Vec::new();
     };
     let mut file = BufReader::with_capacity(1 << 16, file);

@@ -49,9 +49,9 @@ pub fn jump_ss_vtsm(vts: u8, ttn: u8, menu: u8) -> Cmd {
     [0x30, 0x06, 0x00, ttn, vts, 0x80 | (menu & 0x0F), 0x00, 0x00]
 }
 
-/// Constructs `CallSS VMGM pgcn p, rsm_cell r`.
+/// Constructs `CallSS VMGM pgcn p, rsm_cell r`: RSM goes back to the title's cell `r` (0: the cell that runs it).
 pub fn call_ss_vmgm_pgcn(p: u16, rsm_cell: u8) -> Cmd {
-    [0x30, 0x08, hi(p), lo(p), rsm_cell & 0x0F, 0xC0, 0x00, 0x00]
+    [0x30, 0x08, hi(p), lo(p), rsm_cell, 0xC0, 0x00, 0x00]
 }
 
 /// Constructs `RSM` (M6.528): back to the title at the point the menu was called from it. Menu PGCs only (a Link
@@ -179,6 +179,21 @@ pub fn mov_gprm(dst: u8, src: u8) -> Cmd {
     ]
 }
 
+/// Constructs `GPRM d = SPRM s` (M6.1670: SPRM8, the button the last menu showed, which a player keeps while a title
+/// plays).
+pub fn mov_gprm_sprm(dst: u8, sprm: u8) -> Cmd {
+    [
+        0x61,
+        0x00,
+        0x00,
+        reg_byte(dst),
+        0x00,
+        0x80 | (sprm & 0x1F),
+        0x00,
+        0x00,
+    ]
+}
+
 /// Constructs `SetHL_BTNN b`.
 pub fn set_hl_btnn(button: u8) -> Cmd {
     [
@@ -242,14 +257,14 @@ pub(crate) fn is_vmgm_only(command: &Cmd) -> bool {
     }
 }
 
-/// Constructs `if (GPRM a != GPRM b) CallSS VMGM pgcn p`.
-pub fn if_ne_regs_call_ss_vmgm_pgcn(a: u8, b: u8, p: u16) -> Cmd {
+/// Constructs `if (GPRM a != GPRM b) CallSS VMGM pgcn p, rsm_cell r` ([`call_ss_vmgm_pgcn`]).
+pub fn if_ne_regs_call_ss_vmgm_pgcn(a: u8, b: u8, p: u16, rsm_cell: u8) -> Cmd {
     [
         0x30,
         0x38,
         hi(p),
         lo(p),
-        0x00,
+        rsm_cell,
         0xC0,
         reg_byte(a),
         reg_byte(b),
@@ -350,7 +365,7 @@ mod tests {
             [0x56, 0x00, 0x00, 0x00, 0x0C, 0x00, 0x00, 0x00]
         );
         assert_eq!(
-            if_ne_regs_call_ss_vmgm_pgcn(3, 5, 7),
+            if_ne_regs_call_ss_vmgm_pgcn(3, 5, 7, 0),
             [0x30, 0x38, 0x00, 0x07, 0x00, 0xC0, 0x03, 0x05]
         );
         assert_eq!(

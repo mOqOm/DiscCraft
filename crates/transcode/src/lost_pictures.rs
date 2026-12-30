@@ -106,7 +106,7 @@ pub fn has_lost_pictures(path: &Path) -> bool {
     if let Some(known) = crate::media_cache::fact(FACT, path) {
         return known == "1";
     }
-    let lost = crate::ts_index::open(path).is_some_and(|(source, file)| {
+    let lost = crate::ts_index::opened(path).is_some_and(|(source, file)| {
         file.find(Kind::Video, |_| true)
             .and_then(|stream| {
                 let codec = &file.streams.get(stream)?.codec;
