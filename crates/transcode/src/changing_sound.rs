@@ -12,7 +12,7 @@ use craft_media::CodecId;
 use craft_media::isobmff;
 use craft_media::matroska::{self, OpenOptions};
 use filmcraft_media::MediaSource;
-use filmcraft_media::reader::{ByteReader, FileReader, SharedReader};
+use filmcraft_media::reader::{ByteReader, SharedReader};
 
 use crate::own_sound::Chunks;
 use crate::own_source::Shared;
@@ -356,7 +356,7 @@ pub(crate) fn has_changing_sound(path: &Path) -> bool {
     if let Some(known) = crate::media_cache::fact(CHANGES, path) {
         return known == "1";
     }
-    let Ok(reader) = FileReader::open(path) else {
+    let Ok(reader) = crate::read_trouble::file_reader(path) else {
         return false;
     };
     let reader: SharedReader = Arc::new(reader);

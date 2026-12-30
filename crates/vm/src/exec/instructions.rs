@@ -167,8 +167,13 @@ impl Vm<'_> {
             return Err(invalid("RSM outside a menu"));
         }
         if let Some((title, chapter)) = self.resume.take() {
+            self.remember_button();
             self.highlight = None;
             self.location = Location::Title { title, chapter };
+        } else if let Some((pgcn, button)) = self.resume_menu.take() {
+            self.highlight = None;
+            self.location = Location::Menu { pgcn, button };
+            self.menu_start = Some(MenuStart::Entered);
         }
         Ok(Exec::Stop)
     }
@@ -298,9 +303,25 @@ impl Vm<'_> {
     }
 
     /// `CallSS` (from a title): to the first play PGC, a VMGM menu, the menu of the title's own title set (byte 5's
-    /// bits 3–0) or a VMGM PGC (bytes 2–3). The resume cell (byte 4) is not kept: the MENU key keeps the resume
-    /// point, and a title whose end calls a menu is not resumed.
+    /// bits 3–0) or a VMGM PGC (bytes 2–3).
+    ///
+    /// M6.1668: RSM then goes back to the title as VLC plays a disc (docs/encore-behavior.md 9.153): to the chapter of
+    /// the resume cell (byte 4; Encore CS6 writes 1, so its title starts again), or with 0 to the chapter of the cell
+    /// whose command it is (and its end action runs again as that ends). From the title's pre and post commands 0 goes
+    /// nowhere: a title that has played to its end is not resumed. It takes the place of where the MENU key was
+    /// pressed. Before, the resume cell was not looked at, and a chapter's end action left that place as it was.
     fn call_ss(&mut self, cmd: &Cmd) -> Result<Exec, VmError> {
+        if let Context::Title { title, phase } = self.context {
+            let model = self.title_model(title)?;
+            self.resume = match (byte(cmd, 4)?, phase) {
+                (0, Phase::Cell(index) | Phase::ChapterCell(index)) => model
+                    .cell_commands
+                    .get(index)
+                    .map(|cell| (title, cell.chapter.max(1))),
+                (0, _) => None,
+                (cell, _) => Some((title, model.chapter_of_cell(cell))),
+            };
+        }
         let target = byte(cmd, 5)?;
         let menu = target & 0x0F;
         match target >> 6 {

@@ -45,6 +45,58 @@ pub fn xdg_config_dir(
         .or_else(|| chosen_dir(home.map(PathBuf::from)).map(|home| home.join(".config")))
 }
 
+/// M6.1685: whether the user's config folder ([`config_dir`]) is the one the system gives the user, not one a launcher
+/// pointed elsewhere for a run (the manual's captures, the GUI checks and the release comparisons point `APPDATA`, or
+/// `XDG_CONFIG_HOME`, at a folder of their own, and leave the temporary folder as it is). `false` whenever it cannot be
+/// told.
+#[must_use]
+pub fn config_dir_is_usual() -> bool {
+    #[cfg(windows)]
+    {
+        is_usual_appdata(
+            std::env::var_os("APPDATA").as_deref(),
+            std::env::var_os("USERPROFILE").as_deref(),
+        )
+    }
+
+    #[cfg(not(windows))]
+    {
+        is_usual_xdg_config(
+            std::env::var_os("XDG_CONFIG_HOME"),
+            std::env::var_os("HOME"),
+        )
+    }
+}
+
+/// M6.1685: whether `appdata` is Windows' own `%APPDATA%` for the user whose home folder is `profile` (`%USERPROFILE%`):
+/// `AppData\Roaming` in it, written the same way. Another spelling of it (its case, a short name) is taken for another
+/// folder.
+#[must_use]
+pub fn is_usual_appdata(
+    appdata: Option<&std::ffi::OsStr>,
+    profile: Option<&std::ffi::OsStr>,
+) -> bool {
+    let (Some(appdata), Some(profile)) = (
+        appdata.and_then(std::ffi::OsStr::to_str),
+        profile.and_then(std::ffi::OsStr::to_str),
+    ) else {
+        return false;
+    };
+    let profile = profile.strip_suffix('\\').unwrap_or(profile);
+    !profile.is_empty() && appdata == format!("{profile}\\AppData\\Roaming")
+}
+
+/// M6.1685: whether the config folder [`xdg_config_dir`] gives for `config_home` (`$XDG_CONFIG_HOME`) and `home`
+/// (`$HOME`) is the specification's own, `.config` in the home folder (`$XDG_CONFIG_HOME` not set to a whole path).
+#[must_use]
+pub fn is_usual_xdg_config(
+    config_home: Option<std::ffi::OsString>,
+    home: Option<std::ffi::OsString>,
+) -> bool {
+    chosen_dir(config_home.map(PathBuf::from)).is_none()
+        && chosen_dir(home.map(PathBuf::from)).is_some()
+}
+
 /// A chosen folder that can be used: a full path (a relative one would move with the working directory).
 #[must_use]
 pub fn chosen_dir(dir: Option<PathBuf>) -> Option<PathBuf> {
@@ -189,5 +241,62 @@ mod tests {
         let before = contents(dir.path());
         assert_eq!(media_cache_dir_in(dir.path()), chosen);
         assert_eq!(contents(dir.path()), before);
+    }
+
+    /// M6.1685: the config folder is the user's usual one when it is Windows' own `%APPDATA%` for the user's home folder,
+    /// written as Windows writes it, or the XDG specification's own `.config` of the home folder; a folder a launcher
+    /// pointed elsewhere, or one that cannot be told, is not (a start clears away the folders of the versions before
+    /// only with the usual one).
+    #[test]
+    fn the_usual_config_folder_is_the_one_the_system_gives() {
+        let usual = |appdata: &str, profile: &str| {
+            is_usual_appdata(
+                Some(std::ffi::OsStr::new(appdata)),
+                Some(std::ffi::OsStr::new(profile)),
+            )
+        };
+        assert!(usual(r"C:\Users\a\AppData\Roaming", r"C:\Users\a"));
+        assert!(usual(r"C:\Users\a\AppData\Roaming", r"C:\Users\a\"));
+        for (appdata, profile) in [
+            (r"C:\work\captures\appdata", r"C:\Users\a"),
+            (r"c:\users\a\appdata\roaming", r"C:\Users\a"),
+            (r"C:\Users\a\AppData\Roaming\", r"C:\Users\a"),
+            (r"C:/Users/a/AppData/Roaming", r"C:\Users\a"),
+            (r"C:\Users\SOMEBO~1\AppData\Roaming", r"C:\Users\Somebody"),
+            (r"\\?\C:\Users\a\AppData\Roaming", r"C:\Users\a"),
+            (r"C:\Users\b\AppData\Roaming", r"C:\Users\a"),
+            (r"\AppData\Roaming", ""),
+            ("", r"C:\Users\a"),
+        ] {
+            assert!(!usual(appdata, profile), "{appdata} for {profile}");
+        }
+        assert!(!is_usual_appdata(
+            None,
+            Some(std::ffi::OsStr::new(r"C:\Users\a"))
+        ));
+        assert!(!is_usual_appdata(
+            Some(std::ffi::OsStr::new(r"C:\Users\a\AppData\Roaming")),
+            None
+        ));
+        let xdg = |config: Option<&str>, home: Option<&str>| {
+            is_usual_xdg_config(config.map(Into::into), home.map(Into::into))
+        };
+        // (Whole paths of the system the test runs on.)
+        let (home, elsewhere, home_config) = if cfg!(windows) {
+            (
+                r"C:\home\a",
+                r"C:\work\profile\config",
+                r"C:\home\a\.config",
+            )
+        } else {
+            ("/home/a", "/work/profile/config", "/home/a/.config")
+        };
+        assert!(xdg(None, Some(home)));
+        assert!(xdg(Some(""), Some(home)));
+        assert!(xdg(Some("relative"), Some(home)));
+        assert!(!xdg(Some(elsewhere), Some(home)));
+        assert!(!xdg(Some(home_config), Some(home)));
+        assert!(!xdg(None, None));
+        assert!(!xdg(None, Some("relative")));
     }
 }

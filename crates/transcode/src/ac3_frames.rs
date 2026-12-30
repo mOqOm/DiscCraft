@@ -12,7 +12,6 @@
 //! A track can be taken out when its frames are all of one form. Dolby Digital Plus (E-AC-3) is not: no DVD carries it, and
 //! a Blu-ray only beside Dolby Digital.
 
-use std::fs::File;
 use std::ops::Range;
 use std::path::Path;
 
@@ -142,7 +141,7 @@ fn whole_syncframes(data: &[u8]) -> (Vec<Range<usize>>, usize) {
 /// The sound streams of the file at `path`, in its order: `None` for those that are not AC-3.
 fn streams(path: &Path) -> Option<Vec<Option<Stream>>> {
     if crate::raw_ac3::is_raw_ac3(path) {
-        let file = File::open(path).ok()?;
+        let file = crate::read_trouble::open_file(path).ok()?;
         let end = file.metadata().ok()?.len();
         return Some(vec![Some(Stream {
             count: usize::try_from(end.div_ceil(CHUNK as u64)).ok()?,
@@ -164,7 +163,7 @@ fn streams(path: &Path) -> Option<Vec<Option<Stream>>> {
         Container::Matroska => in_matroska(path, is_ac3_name),
         Container::Mp4 => in_mp4(path, |sample| first_frame_format(sample).is_some()),
         Container::Transport | Container::Program => {
-            let (_, file) = crate::ts_index::open(path)?;
+            let (_, file) = crate::ts_index::opened(path)?;
             // (M6.1153: that beside Dolby TrueHD is in between its units: they have no AC-3 syncframe whose check words fit.)
             let beside = beside_true_hd(path);
             let order = crate::undecoded::in_order(path, &file);
@@ -199,7 +198,7 @@ fn is_avi(path: &Path) -> bool {
     #[cfg(test)]
     AVI_LOOKS.set(AVI_LOOKS.get().saturating_add(1));
     let mut head = [0_u8; 12];
-    File::open(path)
+    crate::read_trouble::open_file(path)
         .and_then(|mut file| std::io::Read::read_exact(&mut file, &mut head))
         .is_ok_and(|()| head.starts_with(b"RIFF") && head.ends_with(b"AVI "))
 }
@@ -223,7 +222,7 @@ fn names_ac3(path: &Path) -> Option<bool> {
         verify_crc: false,
         index_limit: None,
     };
-    let source = File::open(path).ok()?;
+    let source = crate::read_trouble::open_file(path).ok()?;
     let file = matroska::open_with(source, &options).ok()?;
     let mut tracks = file.tracks.iter();
     Some(tracks.any(|track| is_ac3_name(&track.codec_id)))

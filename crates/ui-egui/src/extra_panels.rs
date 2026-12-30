@@ -21,7 +21,7 @@ impl DiscCraftApp {
             Some((step, fraction, self.build_job.elapsed_seconds()))
         } else if self.transcode_job.is_running() {
             let (step, fraction) = match self.transcode_job.current_progress() {
-                Some((step, fraction)) => (tlf!("Transcoding {name}", name = step), fraction),
+                Some((step, fraction)) => (crate::build_panel::step_text(&step), fraction),
                 None => (tl!("Preparing…").to_owned(), 0.0),
             };
             Some((step, fraction, self.transcode_job.elapsed_seconds()))

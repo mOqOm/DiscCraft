@@ -12,6 +12,12 @@ pub fn free_bytes(path: &Path) -> Option<u64> {
     imp::free(&nearest_folder(path)?)
 }
 
+/// M6.1671: lets the HD encodes ask how much room their drive has before they make a video again that came out over its
+/// bit rate (the room a build asks for counts one copy of it, so one made again keeps the first when there is no room).
+pub fn bound_transcodes_by_room() {
+    disccraft_transcode::hd::set_free_room(free_bytes);
+}
+
 /// Whether the two paths are on one drive, as far as can be told (`false` when it cannot).
 #[must_use]
 pub fn same_drive(one: &Path, other: &Path) -> bool {

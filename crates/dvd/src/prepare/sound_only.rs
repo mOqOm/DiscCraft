@@ -12,10 +12,12 @@
 //! its subtitles that do, and for a chapter that an edit left past them, to 12 frames after it ([`title_end_frame`]).
 
 use crate::DvdError;
-use disccraft_project::{ClipTrim, Project, Timeline, VideoStandard};
+use disccraft_project::{AssetId, ClipTrim, Project, Timeline, VideoStandard};
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 
 /// How long sound-only `timeline` plays, in seconds: up to the end of its longest audio track (M6.1619: and the black its
 /// clips keep after their sound, [`super::track_kept_end`]). `None` when the length of none of its tracks can be read, or
@@ -32,28 +34,57 @@ pub fn sound_only_seconds(project: &Project, timeline: &Timeline) -> Option<f64>
         })
 }
 
-/// The frames of black that sound of `seconds` plays over on a disc of `standard`: the whole frames of the sound, as
-/// Encore CS6's DVD makes the title's cell (10.02 s of sound: 300 frames of NTSC, 10.5 s: 314; docs/encore-behavior.md
-/// 9.84); at least one.
+/// The frames of black that sound of `seconds` plays over on a disc of `standard`, as Encore CS6's DVD makes the
+/// title's cell ([`sound_frames_at`] at the standard's rate: 10.02 s of sound is 300 frames of NTSC, 10.5 s 314, 8 s
+/// 240, 10.03 s 251 frames of PAL; docs/encore-behavior.md 9.84, 9.152); at least one.
 #[must_use]
 pub fn sound_only_frames(seconds: f64, standard: VideoStandard) -> u32 {
-    let per_second = match standard {
+    let (num, den) = match standard {
+        VideoStandard::Ntsc => (30_000, 1_001),
+        VideoStandard::Pal => (25, 1),
+    };
+    sound_frames_at(seconds, num, den)
+}
+
+/// M6.1661: how many frames of `num` / `den` a second sound of `seconds` lasts, as Encore CS6 counts the title of a
+/// sound (the cells of its DVD, measured for 1 s to 20 s of sound of NTSC and PAL: docs/encore-behavior.md 9.152): the
+/// length cut down to a 600th of a second, and of that the whole frames, and the last one when three quarters of it
+/// are in (10.03 s of PAL: 250.75 frames, 251; 10.0296 s: 10.0283 s, 250.71 frames, 250). Before, the whole frames of
+/// the sound (8 s of NTSC, 239.76 frames, was 239 and Encore's 240). At least one.
+#[must_use]
+pub fn sound_frames_at(seconds: f64, num: u32, den: u32) -> u32 {
+    // (A thousandth of a 600th over is the sound's rounding, not a 600th more: a sample of 192 kHz is three of them.)
+    let sixhundredths = (seconds * 600.0 + 0.001).floor();
+    if !(sixhundredths.is_finite() && sixhundredths >= 0.0) || num == 0 || den == 0 {
+        return 1;
+    }
+    // `as` saturates; 10^15 600ths are far past any length a disc has, and the sums below stay inside u128.
+    let sixhundredths = u128::from(sixhundredths.min(1.0e15) as u64);
+    let (num, den) = (u128::from(num), u128::from(den));
+    // Frames and a quarter, cut down: (600ths / 600 × num / den + 1 / 4).
+    let frames = (4 * sixhundredths * num + 600 * den) / (2_400 * den);
+    u32::try_from(frames).unwrap_or(u32::MAX).max(1)
+}
+
+/// M6.1656: how many frames of the disc's standard the sound of `asset` lasts, a part of one counted whole: where the
+/// next sound file of a slideshow without a slide starts, on the timeline of its sound the build makes of it
+/// (`Project::with_faults_as_built_sounded`). `None` when its length cannot be read.
+#[must_use]
+pub fn sound_file_frames(project: &Project, asset: AssetId) -> Option<u32> {
+    let seconds = super::sound_seconds(project, asset)?;
+    let per_second = match project.settings.standard {
         VideoStandard::Ntsc => 30_000.0 / 1_001.0,
         VideoStandard::Pal => 25.0,
     };
-    // (A thousandth of a frame short is the sound's rounding, not a frame less.)
-    let frames = (seconds * per_second + 0.001).floor();
-    if frames.is_finite() && frames >= 1.0 {
-        // (Clamped: a frame count above u32 is no length a disc has.)
-        frames.min(f64::from(u32::MAX)) as u32
-    } else {
-        1
-    }
+    // (A thousandth of a frame over is the sound's rounding, not a frame more.)
+    let frames = (seconds * per_second - 0.001).ceil();
+    // `as` is exact: a whole number of frames, clamped to u32.
+    (frames.is_finite() && frames >= 1.0).then(|| frames.min(f64::from(u32::MAX)) as u32)
 }
 
-/// M6.1344: the frame of `timeline` its longest audio track ends at: the sound's whole frames ([`sound_only_frames`]), as
-/// Encore CS6 makes the title last (docs/encore-behavior.md 9.84). `None` when it has no audio track, or the length of
-/// none of them can be read.
+/// M6.1344: the frame of `timeline` its longest audio track ends at: the sound's frames as Encore counts them
+/// ([`sound_only_frames`]; M6.1661: whole frames before), as Encore CS6 makes the title last (docs/encore-behavior.md
+/// 9.84, 9.152). `None` when it has no audio track, or the length of none of them can be read.
 #[must_use]
 pub fn sound_end_frame(project: &Project, timeline: &Timeline) -> Option<u32> {
     let seconds = sound_only_seconds(project, timeline)?;
@@ -177,10 +208,12 @@ pub fn check_title_length(
 }
 
 /// `project` as a build makes it (M6.1344): each timeline of a DVD (or of an SD Blu-ray's MPEG-2) whose sound goes on
-/// past its video with a black video after its last clip, as long as the sound goes on in whole frames (M6.1348: or its
-/// subtitles, or a chapter left past them: [`black_after_video`]), with a GOP at each chapter in it (`cache_dir` keeps it, made once for each length, standard, shape and set of chapters). M6.1348: after a
-/// clip that goes on the disc as it is at a width other than 720, or as MPEG-1, the black is of that clip's shape. A title
-/// the Blu-ray build encodes is left as it is: the build makes its black itself. The project as it is when none has any.
+/// past its video with a black video after its last clip, as long as the sound goes on in frames as Encore counts them
+/// ([`sound_only_frames`]; M6.1348: or its subtitles, or a chapter left past them: [`black_after_video`]), with a GOP
+/// at each chapter in it (`cache_dir` keeps it, made once for each length, standard, shape and set of chapters).
+/// M6.1348: after a clip that goes on the disc as it is at a width other than 720, or as MPEG-1, the black is of that
+/// clip's shape. A title the Blu-ray build encodes is left as it is: the build makes its black itself. The project as
+/// it is when none has any.
 ///
 /// # Errors
 ///
@@ -192,27 +225,12 @@ pub fn with_black_after_video<'a>(
 ) -> Result<Cow<'a, Project>, DvdError> {
     let mut made: Option<Project> = None;
     let standard = project.settings.standard;
-    let rate = project.settings.frame_rate();
     for timeline in project.timelines.values() {
-        if crate::encodes_title(project, timeline) {
-            continue;
-        }
-        let Some((video, end)) = black_after_video(project, timeline) else {
+        let Some((video, frames, chapters)) = black_after(project, timeline) else {
             continue;
         };
-        let mut chapters: Vec<u32> = timeline
-            .chapters
-            .iter()
-            .filter_map(|chapter| {
-                u32::try_from(rate.frame_at(rate.snap_nearest(chapter.time))).ok()
-            })
-            .filter(|frame| *frame > video && *frame < end)
-            .map(|frame| frame - video)
-            .collect();
-        chapters.sort_unstable();
-        chapters.dedup();
-        let length = (end - video, chapters.as_slice());
-        check_title_length(project, timeline, end)?;
+        let length = (frames, chapters.as_slice());
+        check_title_length(project, timeline, video.saturating_add(frames))?;
         let path = match last_passed_through(project, timeline) {
             // M6.1348: in the shape of a clip that goes on as it is at another width, or as MPEG-1.
             Some(source) if super::joined_shape(project, &source) != (720, false) => {
@@ -249,6 +267,113 @@ pub fn with_black_after_video<'a>(
     Ok(made.map_or(Cow::Borrowed(project), Cow::Owned))
 }
 
+/// M6.1647: the black a build puts behind the video of `timeline` ([`with_black_after_video`]): the frame it starts at, its
+/// frames, and those in it that a GOP starts at for a chapter. `None` without black after the video ([`black_after_video`]),
+/// and for a title the Blu-ray build encodes (it makes its black itself).
+fn black_after(project: &Project, timeline: &Timeline) -> Option<(u32, u32, Vec<u32>)> {
+    if crate::encodes_title(project, timeline) {
+        return None;
+    }
+    let (video, end) = black_after_video(project, timeline)?;
+    let rate = project.settings.frame_rate();
+    let mut chapters: Vec<u32> = timeline
+        .chapters
+        .iter()
+        .filter_map(|chapter| u32::try_from(rate.frame_at(rate.snap_nearest(chapter.time))).ok())
+        .filter(|frame| *frame > video && *frame < end)
+        .map(|frame| frame - video)
+        .collect();
+    chapters.sort_unstable();
+    chapters.dedup();
+    Some((video, end - video, chapters))
+}
+
+/// M6.1647: the black a build makes for `timeline` of sound alone ([`with_black_for_sound`]): its frames, and those that a
+/// GOP starts at for a chapter. `None` for a timeline with video, or one whose sound's length cannot be read.
+fn black_for_sound(project: &Project, timeline: &Timeline) -> Option<(u32, Vec<u32>)> {
+    if !timeline.is_sound_only() || sound_only_seconds(project, timeline).is_none() {
+        return None;
+    }
+    let frames = title_end_frame(project, timeline, 0).max(1);
+    let rate = project.settings.frame_rate();
+    let mut chapters: Vec<u32> = timeline
+        .chapters
+        .iter()
+        .filter_map(|chapter| u32::try_from(rate.frame_at(chapter.time)).ok())
+        .filter(|frame| *frame > 0 && *frame < frames)
+        .collect();
+    chapters.sort_unstable();
+    chapters.dedup();
+    Some((frames, chapters))
+}
+
+/// M6.1647: the bytes of the black that a build of a DVD (or of an SD Blu-ray's MPEG-2) makes for `timeline` and plays in
+/// its title: of sound alone ([`with_black_for_sound`]), behind its video ([`with_black_after_video`]; in the shape of a clip
+/// that goes on the disc as it is at another width, or as MPEG-1, about as little as it takes:
+/// [`super::black_like::black_like_bytes`]) and in the gaps in front of its clips ([`super::gap_black_bytes`]). 0 for a
+/// title the Blu-ray build encodes. They were counted for nothing ("its pictures take next to nothing"): a DVD of a
+/// minute of sound alone came out at 3.2 MB of an estimate of 1.7 MB.
+pub(crate) fn built_black_bytes(
+    project: &Project,
+    timeline: &Timeline,
+    counted: super::BlackAs,
+) -> u64 {
+    if crate::encodes_title(project, timeline) {
+        return 0;
+    }
+    let standard = project.settings.standard;
+    let wide = timeline.wide(&project.settings);
+    if let Some((frames, chapters)) = black_for_sound(project, timeline) {
+        return super::black_bytes((frames, &chapters), standard, wide, counted);
+    }
+    let after = black_after(project, timeline).map_or(0, |(_, frames, chapters)| {
+        let length = (frames, chapters.as_slice());
+        let source = last_passed_through(project, timeline);
+        let shaped = source.map(|source| (super::joined_shape(project, &source), source));
+        match shaped {
+            Some(((width, mpeg1), source)) if (width, mpeg1) != (720, false) => {
+                let lines = match standard {
+                    VideoStandard::Ntsc => 480,
+                    VideoStandard::Pal => 576,
+                };
+                let size = super::dvd_picture_size(&source, standard)
+                    .or_else(|| super::container_video(&source, standard)?.size)
+                    .unwrap_or((width, lines / 2));
+                super::black_like::black_like_bytes(size, mpeg1, length, standard, counted)
+            }
+            _ => super::black_bytes(length, standard, wide, counted),
+        }
+    });
+    after.saturating_add(super::gap_black_bytes(project, timeline, counted))
+}
+
+/// M6.1647: the black video files a build of `project` makes in `cache_dir` for its timelines of sound alone and after their
+/// videos (in the disc's shape), by their names, with their bytes ([`black_bytes`]). M6.1650: none for a title the Blu-ray
+/// build encodes (it was given one of sound alone, and made its own black in the title's coding).
+pub(crate) fn black_files(project: &Project, cache_dir: &Path) -> Vec<(std::path::PathBuf, u64)> {
+    let standard = project.settings.standard;
+    let mut files = Vec::new();
+    // (M6.1650: not for a title the Blu-ray build encodes, which makes its own black: [`with_black_for_sound`].)
+    let made = project.timelines.values();
+    for timeline in made.filter(|timeline| !crate::encodes_title(project, timeline)) {
+        let wide = timeline.wide(&project.settings);
+        let black = black_for_sound(project, timeline).or_else(|| {
+            let (_, frames, chapters) = black_after(project, timeline)?;
+            // (Not one in the shape of a clip: its name is of the clip's own headers.)
+            let shaped = last_passed_through(project, timeline)
+                .is_some_and(|source| super::joined_shape(project, &source) != (720, false));
+            (!shaped).then_some((frames, chapters))
+        });
+        if let Some((frames, chapters)) = black {
+            let path = black_name(cache_dir, (frames, &chapters), standard, wide);
+            let bytes =
+                super::black_bytes((frames, &chapters), standard, wide, super::BlackAs::File);
+            files.push((path, bytes));
+        }
+    }
+    files
+}
+
 /// The file of the last clip of `timeline` when it goes on the disc as it is.
 fn last_passed_through(project: &Project, timeline: &Timeline) -> Option<std::path::PathBuf> {
     let last = timeline.videos().last().copied()?;
@@ -272,27 +397,24 @@ pub fn with_black_for_sound<'a>(
     }
     let mut made = project.clone();
     let standard = project.settings.standard;
-    let rate = project.settings.frame_rate();
-    for timeline in project
-        .timelines
-        .values()
-        .filter(|found| found.is_sound_only())
-    {
-        if sound_only_seconds(project, timeline).is_none() {
+    for timeline in project.timelines.values() {
+        let Some((frames, chapters)) = black_for_sound(project, timeline) else {
             continue;
-        }
-        let frames = title_end_frame(project, timeline, 0).max(1);
+        };
         check_title_length(project, timeline, frames)?;
-        let mut chapters: Vec<u32> = timeline
-            .chapters
-            .iter()
-            .filter_map(|chapter| u32::try_from(rate.frame_at(chapter.time)).ok())
-            .filter(|frame| *frame > 0 && *frame < frames)
-            .collect();
-        chapters.sort_unstable();
-        chapters.dedup();
         let wide = timeline.wide(&project.settings);
-        let path = black_file(cache_dir, (frames, &chapters), standard, wide)?;
+        // M6.1650: a title the Blu-ray build encodes makes its black itself, in its own coding: the DVD's black it was given
+        // was written to the cache and never read (1.37 MB for a minute of sound). Its name stands for it, and the frames it
+        // would have ([`built_black_seconds`]).
+        let path = if crate::encodes_title(project, timeline) {
+            black_name(cache_dir, (frames, &chapters), standard, wide)
+        } else {
+            black_file(cache_dir, (frames, &chapters), standard, wide)?
+        };
+        let _ = NAMED
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(path.clone(), (frames, standard));
         let asset = made
             .add_asset(&path)
             .map_err(|error| DvdError::Invalid(error.to_string()))?;
@@ -308,6 +430,21 @@ pub fn with_black_for_sound<'a>(
         }
     }
     Ok(Cow::Owned(made))
+}
+
+/// M6.1650: the frames and the TV standard of each black video [`with_black_for_sound`] gave a timeline of sound alone, by
+/// its file (which a title the Blu-ray build encodes has not: it makes its black itself).
+static NAMED: Mutex<BTreeMap<PathBuf, (u32, VideoStandard)>> = Mutex::new(BTreeMap::new());
+
+/// M6.1650: how long the black video at `path` that [`with_black_for_sound`] gave a timeline of sound alone plays, seconds:
+/// as long as that timeline's black ([`super::black_seconds`], to the bit), whether it was written or not. `None` for any
+/// other file.
+#[must_use]
+pub fn built_black_seconds(path: &Path) -> Option<f64> {
+    let known = NAMED.lock().unwrap_or_else(PoisonError::into_inner);
+    let (frames, standard) = known.get(path).copied()?;
+    let frame = super::frame_ticks(standard) as f64 / 254_016_000_000.0;
+    Some(f64::from(frames) * frame)
 }
 
 /// M6.1614: whether `path` is a black video that a build's [`super::as_built`] made in its cache: the one a timeline of sound
@@ -329,6 +466,34 @@ fn black_file(
     standard: VideoStandard,
     wide: bool,
 ) -> Result<std::path::PathBuf, DvdError> {
+    let path = black_name(cache_dir, (frames, chapters), standard, wide);
+    if path.is_file() {
+        return Ok(path);
+    }
+    let seed = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .and_then(|name| name.strip_suffix(".black.m2v"))
+        .unwrap_or("black")
+        .to_string();
+    fs::create_dir_all(cache_dir).map_err(|err| crate::io_error(cache_dir, err))?;
+    let part = crate::cache::file(
+        cache_dir,
+        &format!("{seed}.black.{}.part", super::part_tag()),
+    );
+    super::write_black(&part, &path, |out| {
+        super::black_video((frames, chapters), standard, wide, (&part, out))
+    })?;
+    Ok(path)
+}
+
+/// The name in `cache_dir` of [`black_file`]'s black.
+fn black_name(
+    cache_dir: &Path,
+    (frames, chapters): (u32, &[u32]),
+    standard: VideoStandard,
+    wide: bool,
+) -> std::path::PathBuf {
     let mut seed = super::fnv1a64(b"sound-only-black", super::FNV_OFFSET);
     seed = super::fnv1a64(super::CACHE_VERSION.as_bytes(), seed);
     seed = super::fnv1a64(super::standard_tag(standard).as_bytes(), seed);
@@ -337,19 +502,7 @@ fn black_file(
     for chapter in chapters {
         seed = super::fnv1a64(&chapter.to_le_bytes(), seed);
     }
-    let path = crate::cache::file(cache_dir, &format!("{seed:016x}.black.m2v"));
-    if path.is_file() {
-        return Ok(path);
-    }
-    fs::create_dir_all(cache_dir).map_err(|err| crate::io_error(cache_dir, err))?;
-    let part = crate::cache::file(
-        cache_dir,
-        &format!("{seed:016x}.black.{}.part", super::part_tag()),
-    );
-    super::write_black(&part, &path, |out| {
-        super::black_video((frames, chapters), standard, wide, (&part, out))
-    })?;
-    Ok(path)
+    crate::cache::file(cache_dir, &format!("{seed:016x}.black.m2v"))
 }
 
 #[cfg(test)]
@@ -357,32 +510,55 @@ mod tests {
     use super::{sound_only_frames, with_black_for_sound};
     use disccraft_project::{AudioTrack, Project, VideoStandard};
 
-    /// The black lasts the sound's whole frames, as the cells of Encore CS6's DVD of sound-only timelines (measured
-    /// for 1.001 s to 1.002 s and 10.02 s to 10.5 s of sound; docs/encore-behavior.md 9.84).
+    /// The black lasts as the cells of Encore CS6's DVD of sound-only timelines: the sound cut down to a 600th of a
+    /// second, its whole frames and the last one three quarters in (WAV files of 48 kHz, so many samples, measured for
+    /// 1.001 s to 20 s of sound of NTSC and PAL; docs/encore-behavior.md 9.84, 9.152). M6.1661: 8 s of NTSC, 10.03 s of
+    /// PAL and their like were a frame short (239 frames, 250).
     #[test]
     fn the_black_lasts_as_long_as_the_sound() {
-        for (seconds, frames) in [
-            (48_048.0 / 48_000.0, 30),
-            (48_096.0 / 48_000.0, 30),
-            (10.02, 300),
-            (10.05, 301),
-            (10.1, 302),
-            (10.2, 305),
-            (10.3, 308),
-            (10.4, 311),
-            (10.5, 314),
-            (20.0, 599),
+        use VideoStandard::{Ntsc, Pal};
+        for (samples, standard, frames) in [
+            (48_048, Ntsc, 30),
+            (48_096, Ntsc, 30),
+            (480_960, Ntsc, 300),
+            (482_400, Ntsc, 301),
+            (484_800, Ntsc, 302),
+            (489_600, Ntsc, 305),
+            (494_400, Ntsc, 308),
+            (499_200, Ntsc, 311),
+            (504_000, Ntsc, 314),
+            (960_000, Ntsc, 599),
+            (384_000, Ntsc, 240),
+            (481_571, Ntsc, 300),
+            (481_633, Ntsc, 300),
+            (481_673, Ntsc, 300),
+            (481_689, Ntsc, 300),
+            (481_728, Ntsc, 300),
+            (481_760, Ntsc, 301),
+            (481_800, Ntsc, 301),
+            (489_840, Ntsc, 306),
+            (384_000, Pal, 200),
+            (480_480, Pal, 250),
+            (481_421, Pal, 250),
+            (481_440, Pal, 251),
+            (481_459, Pal, 251),
+            (484_800, Pal, 252),
+            (487_200, Pal, 254),
+            (494_400, Pal, 257),
         ] {
+            let seconds = f64::from(samples) / 48_000.0;
             assert_eq!(
-                sound_only_frames(seconds, VideoStandard::Ntsc),
+                sound_only_frames(seconds, standard),
                 frames,
-                "{seconds}"
+                "{samples} {standard:?}"
             );
         }
-        assert_eq!(sound_only_frames(10.0, VideoStandard::Pal), 250);
-        assert_eq!(sound_only_frames(10.03, VideoStandard::Pal), 250);
-        assert_eq!(sound_only_frames(0.0, VideoStandard::Pal), 1);
-        assert_eq!(sound_only_frames(f64::NAN, VideoStandard::Pal), 1);
+        assert_eq!(sound_only_frames(10.0, Pal), 250);
+        assert_eq!(sound_only_frames(0.0, Pal), 1);
+        assert_eq!(sound_only_frames(f64::NAN, Pal), 1);
+        assert_eq!(sound_only_frames(f64::INFINITY, Pal), 1);
+        assert_eq!(sound_only_frames(1.0e300, Ntsc), u32::MAX);
+        assert_eq!(super::sound_frames_at(10.0, 0, 1), 1);
     }
 
     /// M6.1605: the black a timeline keeps after its last clip (`endGap`) is in its title: black after the video for the
@@ -477,7 +653,8 @@ mod tests {
             .windows(4)
             .filter(|code| *code == [0, 0, 1, 0])
             .count();
-        assert_eq!(pictures, 59, "the whole frames of two seconds of NTSC");
+        // (M6.1661: 59.94 frames, three quarters of the 60th in: as Encore CS6 counts them. It was 59, the whole ones.)
+        assert_eq!(pictures, 60, "the frames of two seconds of NTSC");
         let gops: Vec<usize> = stream
             .windows(4)
             .enumerate()
@@ -518,8 +695,8 @@ mod tests {
             super::sound_end_frame(&project, project.timeline(timeline)?)
         };
         assert_eq!(end(0, 30, &wav), Some(30));
-        assert_eq!(end(0, 1_000_000, &wav), Some(59));
-        assert_eq!(end(20, 1_000_000, &wav), Some(39));
+        assert_eq!(end(0, 1_000_000, &wav), Some(60));
+        assert_eq!(end(20, 1_000_000, &wav), Some(40));
         assert_eq!(end(500, 1_000_000, &wav), None);
         assert_eq!(end(0, 300, &dir.join("gone.wav")), Some(300));
         Ok(())

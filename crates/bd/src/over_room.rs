@@ -334,6 +334,8 @@ mod tests {
             places: None,
             clips: [0, 150, 300].map(|first| first * 3003).to_vec(),
             moved: Vec::new(),
+            black: Vec::new(),
+            kept_over: Vec::new(),
         };
         (project, title, hd)
     }

@@ -2,7 +2,7 @@
 
 use crate::cmd::{self, Cmd};
 use disccraft_project::{
-    Link, LinkStreams, MenuId, PlaybackOrder, PlaylistItem, Project, TimelineId,
+    DiscKind, Link, LinkStreams, MenuId, PlaybackOrder, PlaylistItem, Project, TimelineId,
 };
 use std::collections::BTreeMap;
 use thiserror::Error;
@@ -44,6 +44,10 @@ const GPRM_OVERRIDE: u8 = 7;
 /// GPRM8: how many times the motion menu now on screen has played (Encore's ループ回数).
 pub const MENU_LOOPS_GPRM: u8 = 8;
 
+/// M6.1680: [`GPRM_ACTIVE_PLAYLIST`] and [`GPRM_OVERRIDE`], for the preview of a Blu-ray project (which plays this
+/// navigation): a title that ends there in a playlist, or into an override, does not call its menu on a Blu-ray.
+pub const PLAYLIST_AND_OVERRIDE_GPRMS: [u8; 2] = [GPRM_ACTIVE_PLAYLIST, GPRM_OVERRIDE];
+
 /// GPRM9 (M6.841): 1 when the title about to start belongs to the active playlist or pending override (GPRM3, GPRM7).
 /// Any other title forgets them as it starts. They stay while a menu is on screen, so that a title a viewer goes back
 /// to from a menu (Resume, or the remote's MENU key) goes on with its playlist.
@@ -80,6 +84,21 @@ pub fn counted_loop_to_program(
     ];
     post.extend_from_slice(end);
     (pre, post)
+}
+
+/// M6.1668: the resume cell of a title's `CallSS` (its end action, a chapter's, its playlist's and override's checks):
+/// cell 1, as Encore CS6 writes it (docs/encore-behavior.md 9.153). RSM in the menu then plays the title again from its
+/// start. With 0, as DiscCraft wrote it, a player went back to the chapter whose end action it was, which ran again at
+/// its end, and from the title's end nowhere.
+const TITLE_RESUME_CELL: u8 = 1;
+
+/// The `CallSS` of `command`, if it is one, with the resume cell 0: from a title's pre commands, which RSM would leave
+/// out (a parental check refused), the title is not resumed.
+fn not_resumed(mut command: cmd::Cmd) -> cmd::Cmd {
+    if command[0] == 0x30 && command[1] & 0x0F == 0x08 {
+        command[4] = 0;
+    }
+    command
 }
 
 /// Key for a hidden chapter-entry PGC.
@@ -361,6 +380,9 @@ struct Context {
     has_overrides: bool,
     /// How many buttons each menu has (a link can highlight one of them).
     menu_buttons: BTreeMap<MenuId, usize>,
+    /// M6.1670: whether the last menu comes back with the button it showed (a DVD's, as Encore CS6's: SPRM8). A
+    /// Blu-ray's shows its own, as its disc does (docs/encore-behavior.md 9.154).
+    last_menu_keeps_button: bool,
 }
 
 impl Context {
@@ -436,6 +458,7 @@ pub fn compile(project: &Project) -> Result<CompiledNav, NavError> {
             .iter()
             .map(|(id, menu)| (*id, project.buttons_on_disc(menu).len()))
             .collect(),
+        last_menu_keeps_button: project.settings.kind == DiscKind::Dvd,
     };
 
     let title_button = title_button_select(project, &ctx);
@@ -512,7 +535,11 @@ pub fn compile(project: &Project) -> Result<CompiledNav, NavError> {
                     {
                         refused.push(cmd::set_gprm(GPRM_KEEP, 0));
                     }
-                    refused.extend(link_command(&mut ctx, link, Some(title.title))?);
+                    refused.extend(
+                        link_command(&mut ctx, link, Some(title.title))?
+                            .into_iter()
+                            .map(not_resumed),
+                    );
                     refused
                 }
             };
@@ -1024,15 +1051,24 @@ fn compile_titles(project: &Project, ctx: &mut Context) -> Result<Vec<TitleNav>,
     Ok(titles)
 }
 
-/// M6.1310: the cell commands of a timeline's chapters that have an end action (Encore's chapter End Action and Override):
-/// each, run as its chapter's last cell ends, sets the chapter's override and goes where its end action goes. A cell has
-/// one command: a link that takes more goes through a hidden PGC of the VMGM ([`HiddenKind::ChapterEnd`]).
+/// M6.1310: the cell commands of a timeline's chapters that have an end action (Encore's chapter End Action and
+/// Override): each, run as its chapter's last cell ends, sets the chapter's override and goes where its end action
+/// goes. A cell has one command: a link that takes more goes through a hidden PGC of the VMGM
+/// ([`HiddenKind::ChapterEnd`]). M6.1648: the timeline of a project playlist's item ends there as an item, as Encore's
+/// (docs/encore-behavior.md 9.149): while a playlist plays (GPRM3), the playlist goes on with its next item (or its
+/// end), without the chapter's end action and override; the cell command then always goes through the hidden PGC, which
+/// asks that first.
 fn compile_chapter_ends(
     ctx: &mut Context,
     timeline: &disccraft_project::Timeline,
     title: u8,
     overrides: &[(Link, LinkStreams)],
 ) -> Result<Vec<ChapterEnd>, NavError> {
+    let in_playlist = ctx
+        .playlist_items
+        .values()
+        .flatten()
+        .any(|(item, _, _)| *item == title);
     let mut ends = Vec::new();
     for (index, chapter) in timeline.chapters.iter().enumerate() {
         if chapter.end_action.is_not_set() {
@@ -1046,10 +1082,20 @@ fn compile_chapter_ends(
         let jump = link_command(ctx, &chapter.end_action, Some(title))?;
         commands.extend(streams_then(chapter.end_action_streams, jump));
         let command = match commands.as_slice() {
-            [one] => *one,
+            [one] if !in_playlist => *one,
             _ => {
-                let mut pre = set_override(ctx, override_number);
-                let jump = link_command(ctx, &chapter.end_action, None)?;
+                let mut pre = if in_playlist {
+                    let dispatch = ensure_playlist_dispatch(ctx)?;
+                    vec![
+                        cmd::if_eq_goto(GPRM_ACTIVE_PLAYLIST, 0, 3),
+                        cmd::link_pgcn(dispatch),
+                    ]
+                } else {
+                    Vec::new()
+                };
+                pre.extend(set_override(ctx, override_number));
+                // As at a title's end (Resume stops: in the VMGM it would resume the title).
+                let jump = after_a_title(ctx, &chapter.end_action)?;
                 pre.extend(streams_then(chapter.end_action_streams, jump));
                 let (pgcn, slot) = push_hidden(
                     ctx,
@@ -1059,7 +1105,7 @@ fn compile_chapter_ends(
                     },
                 )?;
                 set_hidden_pre(ctx, slot, pre)?;
-                cmd::call_ss_vmgm_pgcn(pgcn, 0)
+                cmd::call_ss_vmgm_pgcn(pgcn, TITLE_RESUME_CELL)
             }
         };
         ends.push(ChapterEnd {
@@ -1418,7 +1464,7 @@ fn link_last_menu(ctx: &mut Context, from: Option<u8>) -> Result<Vec<Cmd>, NavEr
     let pgcn = ensure_last_menu(ctx)?;
 
     if from.is_some() {
-        Ok(vec![cmd::call_ss_vmgm_pgcn(pgcn, 0)])
+        Ok(vec![cmd::call_ss_vmgm_pgcn(pgcn, TITLE_RESUME_CELL)])
     } else {
         Ok(vec![cmd::link_pgcn(pgcn)])
     }
@@ -1457,7 +1503,7 @@ fn link_menu(
     let pgcn = resolve_menu(ctx, id)?;
     let mut commands: Vec<Cmd> = select_button(ctx, id, button).into_iter().collect();
     commands.push(if from.is_some() {
-        cmd::call_ss_vmgm_pgcn(pgcn, 0)
+        cmd::call_ss_vmgm_pgcn(pgcn, TITLE_RESUME_CELL)
     } else {
         cmd::link_pgcn(pgcn)
     });
@@ -1509,7 +1555,7 @@ fn play_title(
     let ((own, _), (set, number)) = (place_of(ctx, from)?, place_of(ctx, title)?);
     if own != set {
         let pgcn = ensure_chapter_entry(ctx, title, chapter)?;
-        return Ok(vec![cmd::call_ss_vmgm_pgcn(pgcn, 0)]);
+        return Ok(vec![cmd::call_ss_vmgm_pgcn(pgcn, TITLE_RESUME_CELL)]);
     }
     let mut commands = Vec::new();
     if chapter > 1 {
@@ -1532,7 +1578,7 @@ fn link_playlist(ctx: &mut Context, id: u64, from: Option<u8>) -> Result<Vec<Cmd
     let pgcn = ensure_playlist_start(ctx, id)?;
 
     if from.is_some() {
-        Ok(vec![cmd::call_ss_vmgm_pgcn(pgcn, 0)])
+        Ok(vec![cmd::call_ss_vmgm_pgcn(pgcn, TITLE_RESUME_CELL)])
     } else {
         Ok(vec![cmd::link_pgcn(pgcn)])
     }
@@ -1554,9 +1600,26 @@ fn ensure_last_menu(ctx: &mut Context) -> Result<u16, NavError> {
     let menu_count = u16::try_from(ctx.menu_count)
         .map_err(|_| NavError::Invalid("too many menus".to_string()))?;
 
-    let mut pre: Vec<Cmd> = (1..=menu_count)
-        .map(|menu_pgcn| cmd::if_eq_link_pgcn(GPRM_LAST_MENU, menu_pgcn, menu_pgcn))
+    // M6.1670: on a DVD the menu comes back with the button it showed when it was left (SPRM8, which the player keeps
+    // while the title plays), as Encore CS6's Return to Last Menu does (docs/encore-behavior.md 9.154): its pre
+    // commands highlight what GPRM10 holds. The menus without buttons come first, so that GPRM10 is not left set for
+    // the next.
+    let with_buttons: Vec<u16> = ctx
+        .menu_pgcn
+        .iter()
+        .filter(|(id, _)| ctx.menu_buttons.get(id).is_some_and(|count| *count > 0))
+        .map(|(_, menu_pgcn)| *menu_pgcn)
+        .filter(|_| ctx.last_menu_keeps_button)
         .collect();
+    let (kept, plain): (Vec<u16>, Vec<u16>) =
+        (1..=menu_count).partition(|menu_pgcn| with_buttons.contains(menu_pgcn));
+    let dispatch = |menu_pgcn: &u16| cmd::if_eq_link_pgcn(GPRM_LAST_MENU, *menu_pgcn, *menu_pgcn);
+    let mut pre: Vec<Cmd> = plain.iter().map(dispatch).collect();
+    if !kept.is_empty() {
+        pre.push(cmd::mov_gprm_sprm(GPRM_SELECT, 8));
+        pre.extend(kept.iter().map(dispatch));
+        pre.push(cmd::set_gprm(GPRM_SELECT, 0));
+    }
     pre.push(cmd::link_pgcn(1));
 
     set_hidden_table(ctx, index, pre)?;
@@ -1956,6 +2019,7 @@ fn push_override_check(post: &mut Vec<Cmd>, dispatch: u16) {
         GPRM_OVERRIDE,
         GPRM_SCRATCH_ZERO,
         dispatch,
+        TITLE_RESUME_CELL,
     ));
 }
 
@@ -1967,6 +2031,7 @@ fn push_playlist_check(post: &mut Vec<Cmd>, title: u8, dispatch: u16) {
         GPRM_ACTIVE_PLAYLIST,
         GPRM_SCRATCH_ZERO,
         dispatch,
+        TITLE_RESUME_CELL,
     ));
 }
 
@@ -2271,6 +2336,77 @@ mod tests {
         Ok(())
     }
 
+    /// M6.1670: a DVD's last menu comes back with the button it showed when it was left (SPRM8 into GPRM10, which its
+    /// pre commands highlight), as Encore CS6's does; a menu without buttons is gone to before GPRM10 is set, and with
+    /// no last menu GPRM10 is cleared again. A Blu-ray's last menu shows its own button, as its disc does
+    /// (docs/encore-behavior.md 9.154).
+    #[test]
+    fn the_last_menu_on_a_dvd_keeps_the_button_it_showed() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let mut project = Project::default();
+        let asset = project.add_asset(std::path::Path::new("movie.mp4"))?;
+        let timeline = project.add_timeline(asset, None)?;
+        project
+            .timeline_mut(timeline)
+            .ok_or("missing timeline")?
+            .end_action = Link::LastMenu;
+        let play = Link::Timeline {
+            id: timeline,
+            chapter: 0,
+        };
+        let first = project.add_menu(Some("First".to_string()))?;
+        let bare = project.add_menu(Some("Bare".to_string()))?;
+        let third = project.add_menu(Some("Third".to_string()))?;
+        for menu in [first, third] {
+            project.add_button(menu, "Play".to_string(), None, play.clone())?;
+            project.add_button(menu, "Again".to_string(), None, play.clone())?;
+        }
+        project.settings.first_play = Link::Menu {
+            id: first,
+            button: None,
+        };
+        let pgcn = |nav: &super::CompiledNav, id| {
+            nav.menus
+                .iter()
+                .find(|menu| menu.menu == id)
+                .map(|menu| menu.pgcn)
+                .ok_or("missing menu")
+        };
+
+        let nav = compile(&project)?;
+        let last_menu = nav
+            .hidden
+            .iter()
+            .find(|hidden| matches!(hidden.kind, HiddenKind::LastMenu))
+            .ok_or("missing last menu")?;
+        let (first, bare, third) = (pgcn(&nav, first)?, pgcn(&nav, bare)?, pgcn(&nav, third)?);
+        assert_eq!(
+            last_menu.pre,
+            vec![
+                cmd::if_eq_link_pgcn(2, bare, bare),
+                cmd::mov_gprm_sprm(10, 8),
+                cmd::if_eq_link_pgcn(2, first, first),
+                cmd::if_eq_link_pgcn(2, third, third),
+                cmd::set_gprm(10, 0),
+                cmd::link_pgcn(1),
+            ]
+        );
+
+        project.settings.kind = disccraft_project::DiscKind::BluRay;
+        let nav = compile(&project)?;
+        let last_menu = nav
+            .hidden
+            .iter()
+            .find(|hidden| matches!(hidden.kind, HiddenKind::LastMenu))
+            .ok_or("missing last menu")?;
+        let mut plain: Vec<crate::Cmd> = (1..=3)
+            .map(|menu| cmd::if_eq_link_pgcn(2, menu, menu))
+            .collect();
+        plain.push(cmd::link_pgcn(1));
+        assert_eq!(last_menu.pre, plain);
+        Ok(())
+    }
+
     #[test]
     fn compiles_simple_project() -> Result<(), Box<dyn std::error::Error>> {
         let mut project = Project::default();
@@ -2364,7 +2500,7 @@ mod tests {
                 cmd::if_eq_link_pgn(1, 3, 3),
             ]
         );
-        assert_eq!(title_nav.post, vec![cmd::call_ss_vmgm_pgcn(last_menu, 0)]);
+        assert_eq!(title_nav.post, vec![cmd::call_ss_vmgm_pgcn(last_menu, 1)]);
         assert_eq!(nav.hidden.len(), 3);
 
         // M6.870: the Title Button on the menu's own button calls the menu; on another, a PGC that asks for it.
@@ -2534,7 +2670,7 @@ mod tests {
             );
             assert_eq!(
                 title_nav.post.get(2).copied().ok_or("missing post")?,
-                cmd::if_ne_regs_call_ss_vmgm_pgcn(3, 5, dispatch)
+                cmd::if_ne_regs_call_ss_vmgm_pgcn(3, 5, dispatch, 1)
             );
         }
 
@@ -2677,7 +2813,7 @@ mod tests {
         assert_eq!(compiled.vts_ttn, 2);
         assert_eq!(compiled.programs, vec![3, 1, 3]);
         assert_eq!(compiled.pre, chapter_dispatch(3)?);
-        assert_eq!(compiled.post, vec![cmd::call_ss_vmgm_pgcn(1, 0)]);
+        assert_eq!(compiled.post, vec![cmd::call_ss_vmgm_pgcn(1, 1)]);
         assert_eq!(
             nav.menus
                 .first()
@@ -2940,6 +3076,7 @@ mod tests {
                 super::GPRM_OVERRIDE,
                 super::GPRM_SCRATCH_ZERO,
                 dispatch,
+                1,
             ),
         ];
         // The warning sets override 1 and then plays the feature, by way of the VMGM.
@@ -2959,7 +3096,7 @@ mod tests {
                 vec![
                     cmd::set_gprm(super::GPRM_OVERRIDE, 1),
                     cmd::set_gprm(super::GPRM_KEEP, 1),
-                    cmd::call_ss_vmgm_pgcn(play_feature, 0)
+                    cmd::call_ss_vmgm_pgcn(play_feature, 1)
                 ]
             ]
             .concat()
@@ -2967,7 +3104,7 @@ mod tests {
         // The feature checks for a pending override before its own end action (the Main menu).
         assert_eq!(
             post(feature),
-            [check.to_vec(), vec![cmd::call_ss_vmgm_pgcn(1, 0)]].concat()
+            [check.to_vec(), vec![cmd::call_ss_vmgm_pgcn(1, 1)]].concat()
         );
         // A title started without one forgets it (M6.841: menus keep it, for a title a viewer resumes).
         let forget = [
@@ -3039,11 +3176,11 @@ mod tests {
             [
                 super::ChapterEnd {
                     chapter: 1,
-                    command: cmd::call_ss_vmgm_pgcn(1, 0),
+                    command: cmd::call_ss_vmgm_pgcn(1, 1),
                 },
                 super::ChapterEnd {
                     chapter: 3,
-                    command: cmd::call_ss_vmgm_pgcn(hidden, 0),
+                    command: cmd::call_ss_vmgm_pgcn(hidden, 1),
                 },
             ]
         );
@@ -3424,7 +3561,7 @@ mod tests {
             cmd::set_gprm(super::GPRM_KEEP, 1),
             cmd::set_gprm(super::GPRM_ACTIVE_PLAYLIST, 0),
             cmd::set_stn(Some(2), Some((true, 1))),
-            cmd::call_ss_vmgm_pgcn(play_a, 0),
+            cmd::call_ss_vmgm_pgcn(play_a, 1),
         ]));
         // b's override, when a ends: A2 S3, then a.
         let first = find_hidden(&nav, |kind| {
@@ -3450,7 +3587,7 @@ mod tests {
             cmd::set_gprm(super::GPRM_OVERRIDE, 2),
             cmd::set_gprm(super::GPRM_KEEP, 1),
             cmd::set_gprm(super::GPRM_ACTIVE_PLAYLIST, 0),
-            cmd::call_ss_vmgm_pgcn(play_a, 0),
+            cmd::call_ss_vmgm_pgcn(play_a, 1),
         ]));
         // a stops: no SetSTN.
         let stop = post_of(a);
@@ -3820,6 +3957,7 @@ mod tests {
                 super::GPRM_OVERRIDE,
                 super::GPRM_SCRATCH_ZERO,
                 dispatch,
+                1,
             ))
         }));
         Ok(())
@@ -3869,6 +4007,7 @@ mod tests {
                 super::GPRM_OVERRIDE,
                 super::GPRM_SCRATCH_ZERO,
                 dispatch,
+                1,
             ))
         }));
         Ok(())
@@ -3937,6 +4076,7 @@ mod tests {
                 super::GPRM_OVERRIDE,
                 super::GPRM_SCRATCH_ZERO,
                 dispatch,
+                1,
             ))
         }));
         Ok(())
@@ -3980,21 +4120,21 @@ mod tests {
                     chapter: 0,
                 },
                 vec![cmd::jump_vts_tt(1)],
-                vec![cmd::call_ss_vmgm_pgcn(1, 0)],
+                vec![cmd::call_ss_vmgm_pgcn(1, 1)],
             ),
             (
                 again,
-                vec![cmd::call_ss_vmgm_pgcn(1, 0)],
+                vec![cmd::call_ss_vmgm_pgcn(1, 1)],
                 vec![cmd::set_gprm(super::GPRM_REQUESTED, 2), cmd::jump_vts_tt(1)],
             ),
             (
                 Link::Slideshow { id: show },
-                vec![cmd::call_ss_vmgm_pgcn(1, 0)],
-                vec![cmd::call_ss_vmgm_pgcn(1, 0)],
+                vec![cmd::call_ss_vmgm_pgcn(1, 1)],
+                vec![cmd::call_ss_vmgm_pgcn(1, 1)],
             ),
             (
                 Link::chapter_playlist(lists[1]),
-                vec![cmd::call_ss_vmgm_pgcn(1, 0)],
+                vec![cmd::call_ss_vmgm_pgcn(1, 1)],
                 vec![cmd::jump_vts_tt(3)],
             ),
         ] {

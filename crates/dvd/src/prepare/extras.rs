@@ -73,12 +73,13 @@ fn hd(project: &Project) -> bool {
 fn menu_bytes(project: &Project, probe: &dyn Fn(&Path) -> Result<f64, DvdError>) -> u64 {
     let mut stills = 0_u64;
     let mut bits = 0.0_f64;
-    for (menu, play) in moving_menus(project, probe, &mut |_| {
+    let moving = moving_menus(project, probe, &mut |_| {
         stills = stills.saturating_add(1);
-    }) {
+    });
+    for ((menu, play), video) in moving.iter().zip(still_videos(project, &moving)) {
         // M6.1179, M6.1180: a short loop is there several times.
         let seconds = crate::menus::seconds_on_disc(project, menu, play.seconds);
-        bits += moving_menu_bits(project, (menu, &play), seconds);
+        bits += moving_menu_bits(project, (menu, play), (seconds, video));
     }
     let still = if hd(project) {
         STILL_HD_BYTES
@@ -123,17 +124,23 @@ fn moving_menus<'a>(
     moving
 }
 
-/// What the moving menu `menu`, which plays as `play` says, takes for `seconds` of it, bits.
+/// [`StillVideo`] of each of `menus` (M6.1623: all of those not known started before any is waited for).
+fn still_videos(project: &Project, menus: &[(&Menu, crate::menus::PlayOnDisc)]) -> Vec<StillVideo> {
+    let menus: Vec<_> = menus.iter().map(|(menu, play)| (*menu, play)).collect();
+    crate::menus::still_videos(project, &menus)
+}
+
+/// What the moving menu `menu`, which plays as `play` says, takes for `seconds` of it, bits, its video as `video` says.
 fn moving_menu_bits(
     project: &Project,
     (menu, play): (&Menu, &crate::menus::PlayOnDisc),
-    seconds: f64,
+    (seconds, video): (f64, StillVideo),
 ) -> f64 {
     let has_sound = menu.audio.is_some();
     // M6.1420: the video of a picture that stands still under its sound as large as it is coded, which is a fifth to a half
     // of its rate (at its peak rate while that is worked out on a thread of its own, for the window).
     let peak = f64::from(play.rates.1) * seconds;
-    let video = match crate::menus::still_video(project, menu, play) {
+    let video = match video {
         StillVideo::Bits(bits) => bits.min(peak),
         StillVideo::NotYet => peak,
         StillVideo::Moves => f64::from(play.rates.0) * seconds,
@@ -156,11 +163,13 @@ pub(super) fn motion_menus_bytes(
     probe: &dyn Fn(&Path) -> Result<f64, DvdError>,
     wanted: &dyn Fn(MenuId) -> bool,
 ) -> u64 {
-    let menus = moving_menus(project, probe, &mut |_| {});
+    let mut menus = moving_menus(project, probe, &mut |_| {});
+    menus.retain(|(menu, _)| wanted(menu.id));
+    let videos = still_videos(project, &menus);
     let bits = menus
         .iter()
-        .filter(|(menu, _)| wanted(menu.id))
-        .map(|(menu, play)| moving_menu_bits(project, (menu, play), play.seconds))
+        .zip(videos)
+        .map(|((menu, play), video)| moving_menu_bits(project, (menu, play), (play.seconds, video)))
         .sum::<f64>();
     // `as` saturates; a menu is a few hours at most.
     (bits / 8.0).max(0.0) as u64
@@ -339,7 +348,7 @@ mod tests {
         let short = Extras::of(&project, &probe).menu_bytes;
         assert!(near(short, 16), "{short}");
         let found = project.menu_mut(menu).ok_or("menu")?;
-        found.loops = Some(disccraft_project::MenuLoops::Times(3));
+        found.loops = Some(disccraft_project::MenuLoops::Times(2));
         found.end_action = Link::Stop;
         let three = Extras::of(&project, &probe).menu_bytes;
         assert!(near(three, 24), "{three}");

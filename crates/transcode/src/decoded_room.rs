@@ -68,6 +68,13 @@ fn hd_at_a_time_on(threads: usize, chosen: usize) -> usize {
     if chosen == 0 { own } else { chosen.min(own) }
 }
 
+/// M6.1623: how many conversions there are now (a build's, Transcode Now's): each holds its room while it goes over the pictures
+/// of its video. What else works meanwhile leaves the processor to them.
+#[must_use]
+pub fn conversions_now() -> usize {
+    held().conversions
+}
+
 /// What a conversion makes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Work {
@@ -272,7 +279,8 @@ mod tests {
     use filmcraft_time::Tick;
 
     use super::{
-        Held, MOST, Needs, OF_ONE, Work, far_apart_at_a_time, hd_at_a_time_on, photo_of, room,
+        DecodedRoom, Held, MOST, Needs, OF_ONE, Work, conversions_now, far_apart_at_a_time,
+        hd_at_a_time_on, photo_of, room,
     };
     use crate::source::Source;
 
@@ -297,6 +305,19 @@ mod tests {
         assert!(picture.upgrade().is_some(), "read again for the next one");
         drop(photo);
         assert!(picture.upgrade().is_none(), "kept for good");
+    }
+
+    /// M6.1623: a conversion is counted while it holds its room (other tests' conversions may be counted beside it).
+    #[test]
+    fn a_conversion_is_counted_while_it_holds_its_room() {
+        let needs = Needs {
+            far_apart: 0,
+            work: Work::Menu,
+            memory: 1,
+        };
+        let room = DecodedRoom::of(needs).unwrap();
+        assert!(conversions_now() >= 1);
+        drop(room);
     }
 
     #[test]

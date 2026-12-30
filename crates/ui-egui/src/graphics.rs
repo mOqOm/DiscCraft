@@ -23,14 +23,14 @@ use crate::app::DiscCraftApp;
 use crate::i18n::{tl, tlf};
 use eframe::egui_wgpu::{
     NativeAdapterSelectorMethod, RenderState, RendererOptions, WgpuConfiguration, WgpuSetup,
-    WgpuSetupCreateNew,
+    WgpuSetupCreateNew, WgpuSetupExisting,
 };
 use eframe::wgpu;
 use egui::epaint::{ColorImage, ImageData, ImageDelta};
 use egui::{Context, FullOutput, TextureId, TextureOptions};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 /// Frames in a row the window's surface did not give, after which the window is taken for lost although the device
@@ -108,19 +108,30 @@ impl Graphics {
             }),
             ..usual
         };
-        let selector: NativeAdapterSelectorMethod = match drawn_by {
-            DrawnBy::Usual => return configuration,
-            DrawnBy::Software => Arc::new(software_adapter),
-            DrawnBy::Nothing => Arc::new(|_, _| Err("no window, for a trial".to_owned())),
+        let selector: Option<NativeAdapterSelectorMethod> = match drawn_by {
+            DrawnBy::Usual => None,
+            DrawnBy::Software => Some(Arc::new(software_adapter)),
+            DrawnBy::Nothing => Some(Arc::new(|_, _| Err("no window, for a trial".to_owned()))),
         };
-        configuration.wgpu_setup = WgpuSetup::CreateNew(WgpuSetupCreateNew {
-            native_adapter_selector: Some(selector),
+        let mut setup = WgpuSetupCreateNew {
+            native_adapter_selector: selector,
             ..WgpuSetupCreateNew::without_display_handle()
-        });
+        };
+        // M6.1683: on Windows without OpenGL, whose thread could stop DiscCraft for good as it ended, but for a window drawn
+        // with the card where there is none other than OpenGL's (and then none has Vulkan).
+        let usual = setup.instance_descriptor.backends;
+        setup.instance_descriptor.backends = match drawn_by {
+            DrawnBy::Usual => disccraft_platform::gpu_convert::window_backends(usual),
+            DrawnBy::Software | DrawnBy::Nothing => {
+                disccraft_platform::gpu_convert::processor_window_backends(usual)
+            }
+        };
+        configuration.wgpu_setup = WgpuSetup::CreateNew(setup);
         configuration
     }
 
-    /// Tries out what a new window would be drawn with, before the window is made.
+    /// Tries out what a new window would be drawn with, before the window is made. M6.1637: after the device of the trial
+    /// before is let go ([`Self::tried_gone`]), waiting for that; the device of this one is kept for some seconds too.
     ///
     /// # Errors
     ///
@@ -129,6 +140,13 @@ impl Graphics {
     /// panic. A device that cannot be made is no error here: the window's run says so itself, and it alone knows its display.
     pub fn try_out(drawn_by: DrawnBy) -> Result<(), String> {
         try_device(Self::default().configuration(drawn_by))
+    }
+
+    /// M6.1637: whether the device [`Self::try_out`] made last is let go, letting it go once it is old enough
+    /// ([`TRIED_KEPT`]). No window is to be made while it is not: one device of DiscCraft's on the card at a time, and the
+    /// driver's threads that came with the one tried have run.
+    pub fn tried_gone() -> bool {
+        tried_left(Instant::now()).is_none()
     }
 
     /// Told, from now on, when the device `cc`'s window is drawn with is lost or runs out of memory (wgpu's own answer to
@@ -217,22 +235,76 @@ impl Graphics {
     }
 }
 
+/// M6.1637: how long the device [`Graphics::try_out`] made is kept after the trial before it is let go, and before another
+/// device (the window's that follows the trial, or another trial's) is made. NVIDIA's Vulkan driver starts threads of its own
+/// with each device, below the program's priority. Let go at once, as it was, the device could be gone before one of them
+/// got to run, and that thread then called through what the driver had freed: DiscCraft ended (0xC0000005 in that thread, at
+/// an address that is no code). The trials are made on the window's thread, which comes first while a build fills the
+/// processor, and the driver's threads then come last. Nothing tells when they have run: the driver says nothing of them,
+/// and DiscCraft cannot look at threads it did not start. So the device is kept for a time: under loads (sixteen test
+/// processes beside a load, or a build's own in one) they waited at most 2.8 seconds to first run, and Windows runs a
+/// thread that has waited about 4 seconds anyway; twice that.
+const TRIED_KEPT: Duration = Duration::from_secs(8);
+
+/// The device of the last trial (with when it was made), until [`TRIED_KEPT`] after: one at a time, so that no more than
+/// one device is kept on the card (each takes some 200 MB of its memory), and none is made beside it. Whatever is kept when
+/// DiscCraft ends goes with it, without being waited for.
+static TRIED: Mutex<Option<(Instant, Tried)>> = Mutex::new(None);
+
+/// One trial at a time (on the window's thread there is no other; the tests have several).
+static TRYING: Mutex<()> = Mutex::new(());
+
+/// What a trial made, kept after it (the renderer goes at once: the driver's threads come with the device).
+#[derive(Default)]
+struct Tried {
+    device: Option<(wgpu::Adapter, wgpu::Device, wgpu::Queue)>,
+    instance: Option<wgpu::Instance>,
+}
+
 /// [`Graphics::try_out`] with `configuration`.
 fn try_device(configuration: WgpuConfiguration) -> Result<(), String> {
+    let _one = TRYING.lock().unwrap_or_else(PoisonError::into_inner);
+    tried_in_turn(&configuration, |_| wgpu::TextureFormat::Bgra8Unorm)
+}
+
+/// [`try_device`] when its turn has come: after the device of the last trial is let go (waiting for that), the trial,
+/// whose device is kept in [`TRIED`].
+fn tried_in_turn(configuration: &WgpuConfiguration, target: Target) -> Result<(), String> {
+    while let Some(wait) = tried_left(Instant::now()) {
+        std::thread::sleep(wait);
+    }
+    let (made, tried) = trial(configuration, target);
+    if tried.device.is_some() {
+        *TRIED.lock().unwrap_or_else(PoisonError::into_inner) = Some((Instant::now(), tried));
+    }
+    made
+}
+
+/// Lets the device of the last trial go if it was made [`TRIED_KEPT`] before `now`; how long it is kept still.
+fn tried_left(now: Instant) -> Option<Duration> {
+    let gone = {
+        let mut tried = TRIED.lock().unwrap_or_else(PoisonError::into_inner);
+        let left = tried
+            .as_ref()
+            .map(|(made, _)| (*made + TRIED_KEPT).saturating_duration_since(now));
+        match left {
+            Some(left) if !left.is_zero() => return Some(left),
+            _ => tried.take(),
+        }
+    };
+    // (Let go outside the lock; whatever wgpu does then is no end of DiscCraft.)
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(gone)));
+    None
+}
+
+/// The trial of [`try_device`] (the renderer's pictures in the format `target` chooses), and what it made, a device whose
+/// renderer panicked included.
+fn trial(configuration: &WgpuConfiguration, target: Target) -> (Result<(), String>, Tried) {
+    let mut tried = Tried::default();
     let made = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        pollster::block_on(async {
-            let instance = configuration.wgpu_setup.new_instance().await;
-            RenderState::create_without_surface(
-                &configuration,
-                &instance,
-                |_| wgpu::TextureFormat::Bgra8Unorm,
-                RendererOptions::default(),
-            )
-            .await
-            .map(drop)
-        })
+        pollster::block_on(make(configuration, target, &mut tried))
     }));
-    match made {
+    let made = match made {
         Ok(made) => {
             if let Err(error) = made {
                 log::warn!("No graphics device to try: {error}");
@@ -240,8 +312,72 @@ fn try_device(configuration: WgpuConfiguration) -> Result<(), String> {
             Ok(())
         }
         Err(_) => Err("no graphics device can be made now".to_owned()),
-    }
+    };
+    (made, tried)
 }
+
+/// What egui-wgpu's `RenderState::create_without_surface` makes of `configuration`, the instance and the device put in
+/// `tried` as soon as they are there. For a device of its own (`WgpuSetup::CreateNew`, as every window's) the adapter is
+/// chosen as that function chooses it (egui-wgpu 0.37: the selector given, or the power preference), and the renderer is
+/// made for the device.
+async fn make(
+    configuration: &WgpuConfiguration,
+    target: Target,
+    tried: &mut Tried,
+) -> Result<(), String> {
+    let instance = configuration.wgpu_setup.new_instance().await;
+    tried.instance = Some(instance.clone());
+    let made = if let WgpuSetup::CreateNew(setup) = &configuration.wgpu_setup {
+        let adapters = instance
+            .enumerate_adapters(setup.instance_descriptor.backends)
+            .await;
+        let adapter = match &setup.native_adapter_selector {
+            Some(select) => select(&adapters, None)?,
+            None => instance
+                .request_adapter(&wgpu::RequestAdapterOptions {
+                    power_preference: setup.power_preference,
+                    compatible_surface: None,
+                    force_fallback_adapter: false,
+                    apply_limit_buckets: false,
+                })
+                .await
+                .map_err(|error| error.to_string())?,
+        };
+        let (device, queue) = adapter
+            .request_device(&(setup.device_descriptor)(&adapter))
+            .await
+            .map_err(|error| error.to_string())?;
+        tried.device = Some((adapter.clone(), device.clone(), queue.clone()));
+        let existing = WgpuConfiguration {
+            wgpu_setup: WgpuSetup::Existing(WgpuSetupExisting {
+                instance: instance.clone(),
+                adapter,
+                device,
+                queue,
+            }),
+            ..configuration.clone()
+        };
+        RenderState::create_without_surface(
+            &existing,
+            &instance,
+            target,
+            RendererOptions::default(),
+        )
+        .await
+    } else {
+        RenderState::create_without_surface(
+            configuration,
+            &instance,
+            target,
+            RendererOptions::default(),
+        )
+        .await
+    };
+    made.map(drop).map_err(|error| error.to_string())
+}
+
+/// The format of a renderer's pictures, chosen for an adapter (egui-wgpu's `create_without_surface`).
+type Target = fn(&wgpu::AdapterInfo) -> wgpu::TextureFormat;
 
 /// Whether the drawing cannot go on after `error`: what could not be made is missing for good (egui has given the picture it
 /// was for), so all of it is made again. A call wgpu found wrong costs the frame it was in at most.
@@ -926,6 +1062,55 @@ pub(crate) mod tests {
         );
     }
 
+    /// M6.1683: on Windows the instances of the windows and of their trials have no OpenGL: no thread of wgpu's OpenGL is
+    /// there while they live (one was, which could stop DiscCraft for good as it ended, when another thread made a Vulkan
+    /// device then: `disccraft_platform::gpu_convert::instance_backends`). Unless `WGPU_BACKEND` says which, or there is no
+    /// card of Vulkan's or Direct3D 12's: then the usual window's has OpenGL, and none has Vulkan (`window_backends`).
+    #[cfg(windows)]
+    #[test]
+    fn the_instances_of_windows_have_no_opengl_on_windows() {
+        let instances: Vec<_> = [DrawnBy::Usual, DrawnBy::Software, DrawnBy::Nothing]
+            .into_iter()
+            .map(|drawn_by| {
+                let configuration = Graphics::default().configuration(drawn_by);
+                let super::WgpuSetup::CreateNew(setup) = &configuration.wgpu_setup else {
+                    panic!("not a device of its own");
+                };
+                let backends = setup.instance_descriptor.backends;
+                let instance = pollster::block_on(configuration.wgpu_setup.new_instance());
+                (drawn_by, backends, instance)
+            })
+            .collect();
+        let opengl = disccraft_platform::crash::thread_names_for_tests()
+            .iter()
+            .filter(|name| *name == "wgpu-hal WGL Instance Thread")
+            .count();
+        let backends: Vec<_> = instances
+            .iter()
+            .map(|(drawn_by, backends, _)| (*drawn_by, *backends))
+            .collect();
+        drop(instances);
+        if eframe::wgpu::Backends::from_env().is_some() {
+            eprintln!("WGPU_BACKEND says which: skipped");
+            return;
+        }
+        use eframe::wgpu::Backends;
+        let on_opengl = disccraft_platform::gpu_convert::window_backends(Backends::all())
+            .contains(Backends::GL);
+        assert!(
+            opengl <= usize::from(on_opengl),
+            "threads of wgpu's OpenGL: {opengl}"
+        );
+        for (drawn_by, backends) in backends {
+            assert!(
+                backends.contains(Backends::GL) == (drawn_by == DrawnBy::Usual && on_opengl)
+                    && !(on_opengl && backends.contains(Backends::VULKAN))
+                    && !backends.is_empty(),
+                "{drawn_by:?}: {backends:?}"
+            );
+        }
+    }
+
     /// A graphics card with (almost) no memory left for a new window's device: whatever wgpu does then, panics included, is an
     /// answer. (wgpu is told to refuse what goes over a few hundredths of the card's memory; the card is not filled.)
     #[test]
@@ -943,6 +1128,40 @@ pub(crate) mod tests {
             eprintln!("{hundredths} %: {:?}", super::try_device(configuration));
         }
         assert_eq!(Graphics::try_out(DrawnBy::Nothing), Ok(()));
+    }
+
+    /// M6.1637: the device a trial made is not let go with the trial, also when what is made after it panics (as the
+    /// renderer does when the card is full), but kept for a time: the driver's threads that came with it may not have run
+    /// yet. No other is made meanwhile.
+    #[test]
+    fn what_was_tried_is_let_go_later() {
+        fn panics(_: &eframe::wgpu::AdapterInfo) -> eframe::wgpu::TextureFormat {
+            panic!("after the device, for the test");
+        }
+        let _one = super::TRYING
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let configuration = Graphics::default().configuration(DrawnBy::Usual);
+        let made = super::tried_in_turn(&configuration, panics);
+        let kept = super::TRIED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .map(|(made, tried)| (*made, tried.device.is_some()));
+        eprintln!("{made:?}, kept {kept:?}");
+        // (Without a device there is no panic: the renderer's format is not asked for.)
+        assert_eq!(
+            made.is_err(),
+            kept.is_some_and(|(_, device)| device),
+            "the device is let go"
+        );
+        if let Some((made, _)) = kept {
+            assert!(!Graphics::tried_gone(), "let go at once");
+            while !Graphics::tried_gone() {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            assert!(made.elapsed() >= super::TRIED_KEPT, "let go too soon");
+        }
     }
 
     fn picture(size: [usize; 2], colour: Color32) -> Arc<ColorImage> {
@@ -1171,17 +1390,43 @@ pub(crate) mod tests {
     /// can be made, nor on GL, whose backend does not count.
     #[test]
     fn a_devices_memory_is_told_after_it_is_lost() {
+        // M6.1664: in its turn, as a trial (after the device of the last one is let go), and what it made is kept as a
+        // trial's is, let go by the next one. Its instance let go at its end while a_full_card_is_no_panic was asking
+        // NVIDIA's Vulkan driver for a device stopped both threads and every one that began or ended after them, for
+        // good (the thread of wgpu's OpenGL, which ends when its instance is let go, waited in the driver with Windows'
+        // loader lock; the other, in the driver, for that lock): 2 runs of 15 of these tests, that one included.
+        let _one = super::TRYING
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while let Some(wait) = super::tried_left(Instant::now()) {
+            std::thread::sleep(wait);
+        }
         let configuration = Graphics::default().configuration(DrawnBy::Usual);
-        let made = pollster::block_on(async {
+        let (instance, made) = pollster::block_on(async {
             let instance = configuration.wgpu_setup.new_instance().await;
-            super::RenderState::create_without_surface(
+            let made = super::RenderState::create_without_surface(
                 &configuration,
                 &instance,
                 |_| eframe::wgpu::TextureFormat::Bgra8Unorm,
                 super::RendererOptions::default(),
             )
-            .await
+            .await;
+            (instance, made)
         });
+        let device = made.as_ref().ok().map(|render| {
+            (
+                render.adapter.clone(),
+                render.device.clone(),
+                render.queue.clone(),
+            )
+        });
+        let tried = super::Tried {
+            device,
+            instance: Some(instance),
+        };
+        *super::TRIED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((Instant::now(), tried));
         let Ok(render) = made else {
             eprintln!("skipped: no graphics device");
             return;

@@ -24,6 +24,103 @@ pub fn gpu_adapter() -> Option<String> {
     device().map(|gpu| gpu.name.clone())
 }
 
+/// M6.1683: the backends of a wgpu instance DiscCraft makes (the conversion's here, the window's and its trials' in
+/// ui-egui), of those it would use (`usual`): on Windows without OpenGL, and those `WGPU_BACKEND` says where it says
+/// which. On Windows wgpu's OpenGL starts a thread for each instance (with a hidden window and a context of the driver's),
+/// which ends, unwaited, when the instance is let go. In ending it holds Windows' loader lock, and waits in NVIDIA's driver
+/// (nvoglv64.dll) for a lock of the driver's: a thread that makes a Vulkan instance or device then holds that lock while it
+/// waits for the loader's, and both stop for good, with every thread that begins or ends after them (M6.1664, M6.1683). wgpu
+/// takes a card of Vulkan's or Direct3D 12's before OpenGL's; where there is none, the window is drawn with OpenGL all the
+/// same ([`window_backends`]).
+#[must_use]
+pub fn instance_backends(usual: wgpu::Backends) -> wgpu::Backends {
+    wgpu::Backends::from_env().unwrap_or(if cfg!(windows) {
+        usual.difference(wgpu::Backends::GL)
+    } else {
+        usual
+    })
+}
+
+/// M6.1683: whether DiscCraft's windows are drawn with OpenGL on Windows ([`window_backends`]), when it was asked.
+static WINDOW_ON_OPENGL: OnceLock<bool> = OnceLock::new();
+
+/// M6.1683: the backends of the instance of a window drawn with the graphics card (of `usual`): [`instance_backends`], but
+/// on Windows where neither Vulkan nor Direct3D 12 has a card (an old one, a virtual machine's), OpenGL's and Direct3D 12's
+/// without Vulkan's. Direct3D 12 would have only its renderer on the processor (WARP), which drew DiscCraft's window of
+/// 1920 × 1080 in some 230 ms, and OpenGL on a card in 1. Asked the first time, for the run. The conversion does not open
+/// in a run whose windows are drawn with OpenGL ([`GpuYuv::open`]), and the windows make no Vulkan instance
+/// ([`processor_window_backends`] too): the thread of OpenGL's that ends then meets none.
+#[must_use]
+pub fn window_backends(usual: wgpu::Backends) -> wgpu::Backends {
+    window_choice(usual, wgpu::Backends::from_env(), cfg!(windows), |asked| {
+        *WINDOW_ON_OPENGL.get_or_init(|| !has_a_card(asked))
+    })
+}
+
+/// M6.1683: the backends of the instance of a window drawn on the processor, or of a trial that makes none: those of
+/// [`instance_backends`], without Vulkan in a run whose windows are drawn with OpenGL ([`window_backends`]).
+#[must_use]
+pub fn processor_window_backends(usual: wgpu::Backends) -> wgpu::Backends {
+    beside_opengl(
+        instance_backends(usual),
+        WINDOW_ON_OPENGL.get().copied().unwrap_or(false),
+    )
+}
+
+/// `backends`, without Vulkan where the windows are drawn with OpenGL (`on_opengl`).
+fn beside_opengl(backends: wgpu::Backends, on_opengl: bool) -> wgpu::Backends {
+    if on_opengl {
+        backends.difference(wgpu::Backends::VULKAN)
+    } else {
+        backends
+    }
+}
+
+/// [`window_backends`] with `chosen` from `WGPU_BACKEND`, on `windows` or not: `on_opengl` says whether there is no card
+/// of the backends it is given.
+fn window_choice(
+    usual: wgpu::Backends,
+    chosen: Option<wgpu::Backends>,
+    windows: bool,
+    on_opengl: impl FnOnce(wgpu::Backends) -> bool,
+) -> wgpu::Backends {
+    if let Some(chosen) = chosen {
+        return chosen;
+    }
+    if !windows || !usual.contains(wgpu::Backends::GL) {
+        return usual;
+    }
+    let without = usual.difference(wgpu::Backends::GL);
+    if on_opengl(without) {
+        without.difference(wgpu::Backends::VULKAN) | wgpu::Backends::GL
+    } else {
+        without
+    }
+}
+
+/// Whether `backends` have an adapter that is not the system's renderer on the processor (one that panics as it is
+/// looked for is taken for one: the window is then drawn without OpenGL, by WARP where it is all there is). Vulkan's are
+/// looked for first, and the others only where it has none: its instance takes the time (its driver is loaded then, and
+/// stays for the window's), and the adapters of Direct3D 12 take some 0.3 s more to list.
+fn has_a_card(backends: wgpu::Backends) -> bool {
+    let vulkan = backends.intersection(wgpu::Backends::VULKAN);
+    [vulkan, backends.difference(vulkan)]
+        .into_iter()
+        .filter(|backends| !backends.is_empty())
+        .any(|backends| {
+            std::panic::catch_unwind(|| {
+                let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+                    backends,
+                    ..wgpu::InstanceDescriptor::new_without_display_handle()
+                });
+                pollster::block_on(instance.enumerate_adapters(backends))
+                    .iter()
+                    .any(|adapter| adapter.get_info().device_type != wgpu::DeviceType::Cpu)
+            })
+            .unwrap_or(true)
+        })
+}
+
 /// The device, opened the first time it is asked for.
 fn device() -> Option<&'static GpuYuv> {
     static DEVICE: OnceLock<Option<GpuYuv>> = OnceLock::new();
@@ -91,6 +188,16 @@ impl Failure {
     }
 }
 
+/// The instance the conversion's device is made with (wgpu's own backends but OpenGL on Windows: [`instance_backends`]).
+fn instance(thresholds: wgpu::MemoryBudgetThresholds) -> wgpu::Instance {
+    let usual = wgpu::InstanceDescriptor::new_without_display_handle();
+    wgpu::Instance::new(wgpu::InstanceDescriptor {
+        backends: instance_backends(usual.backends),
+        memory_budget_thresholds: thresholds,
+        ..usual
+    })
+}
+
 /// The graphics device the transcodes convert on.
 pub struct GpuYuv {
     device: wgpu::Device,
@@ -103,8 +210,17 @@ pub struct GpuYuv {
 }
 
 impl GpuYuv {
-    /// A headless device on the first adapter the system offers (a high-performance one first).
+    /// A headless device on the first adapter the system offers (a high-performance one first). M6.1683: none in a run
+    /// whose windows are drawn with OpenGL on Windows ([`window_backends`]).
     fn open() -> Option<Self> {
+        Self::open_beside(WINDOW_ON_OPENGL.get().copied().unwrap_or(false))
+    }
+
+    /// [`Self::open`] beside windows drawn with OpenGL on Windows (`on_opengl`) or not.
+    fn open_beside(on_opengl: bool) -> Option<Self> {
+        if on_opengl {
+            return None;
+        }
         Self::open_within(wgpu::MemoryBudgetThresholds::default())
     }
 
@@ -116,10 +232,7 @@ impl GpuYuv {
     }
 
     fn open_device(thresholds: wgpu::MemoryBudgetThresholds) -> Option<Self> {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-            memory_budget_thresholds: thresholds,
-            ..wgpu::InstanceDescriptor::new_without_display_handle()
-        });
+        let instance = instance(thresholds);
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::HighPerformance,
             ..Default::default()
@@ -358,6 +471,66 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    /// M6.1683: on Windows the conversion's instance has no OpenGL: no thread of wgpu's OpenGL is there while it lives (one
+    /// was, which could stop DiscCraft for good as it ended: [`instance_backends`]). Unless `WGPU_BACKEND` says which.
+    #[cfg(windows)]
+    #[test]
+    fn the_conversions_instance_has_no_opengl_on_windows() {
+        let instance = instance(wgpu::MemoryBudgetThresholds::default());
+        let opengl = crate::crash::thread_names_for_tests()
+            .iter()
+            .filter(|name| *name == "wgpu-hal WGL Instance Thread")
+            .count();
+        drop(instance);
+        if wgpu::Backends::from_env().is_some() {
+            eprintln!("WGPU_BACKEND says which: skipped");
+            return;
+        }
+        assert_eq!(opengl, 0, "threads of wgpu's OpenGL");
+        assert_eq!(
+            instance_backends(wgpu::Backends::all()),
+            wgpu::Backends::all().difference(wgpu::Backends::GL)
+        );
+    }
+
+    /// M6.1683: a window is drawn with OpenGL on Windows only where neither Vulkan nor Direct3D 12 has a card (not with
+    /// WARP, some 200 times slower), and then without Vulkan, as the windows drawn on the processor; `WGPU_BACKEND` chooses
+    /// for itself, and on the other systems nothing changes. The conversion does not open beside it.
+    #[test]
+    fn a_window_is_drawn_with_opengl_only_where_there_is_no_other_card() {
+        use wgpu::Backends;
+        let all = Backends::all();
+        let without = all.difference(Backends::GL);
+        let (primary, gl, vulkan) = (Backends::PRIMARY, Backends::GL, Backends::VULKAN);
+        let cases = [
+            // (usual, WGPU_BACKEND, Windows, a card without OpenGL) → (backends, asked about the card with)
+            ((all, None, true, true), (without, Some(without))),
+            (
+                (all, None, true, false),
+                (without.difference(vulkan) | gl, Some(without)),
+            ),
+            ((all, Some(gl), true, true), (gl, None)),
+            ((all, Some(vulkan), true, false), (vulkan, None)),
+            ((all, None, false, false), (all, None)),
+            ((primary, None, true, false), (primary, None)),
+        ];
+        for ((usual, chosen, windows, card), (backends, asked)) in cases {
+            let mut seen = None;
+            let got = window_choice(usual, chosen, windows, |backends| {
+                seen = Some(backends);
+                !card
+            });
+            assert_eq!(
+                (got, seen),
+                (backends, asked),
+                "{usual:?} {chosen:?} {windows} {card}"
+            );
+        }
+        assert_eq!(beside_opengl(without, true), without.difference(vulkan));
+        assert_eq!(beside_opengl(without, false), without);
+        assert!(GpuYuv::open_beside(true).is_none());
     }
 
     /// M6.1355: a device lost between two pictures (the driver started again) and one out of memory answer the next

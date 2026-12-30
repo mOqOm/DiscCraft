@@ -59,7 +59,7 @@ fn fields(op: UserOp) -> &'static [u32] {
 
 /// The UO mask table (field 0 in the most significant bit) that prohibits the operations of every list in `lists`
 /// (an item's own and the disc's).
-pub(crate) fn uo_mask(lists: &[&[UserOp]]) -> u64 {
+pub fn uo_mask(lists: &[&[UserOp]]) -> u64 {
     lists
         .iter()
         .flat_map(|ops| ops.iter())

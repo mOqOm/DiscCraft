@@ -10,7 +10,8 @@ mod refused;
 mod room;
 pub use files::sound_left_out;
 pub use left_off::{
-    Fault, LeftOff, certain_stops, left_off, of_the_disc, undecodable_message, without,
+    Fault, LeftOff, certain_stops, counted_on_the_disc, left_off, of_the_disc, undecodable_message,
+    with_parental_titles, without,
 };
 pub use rate::barely_sent;
 pub(crate) use rate::sized_pictures;
@@ -234,9 +235,10 @@ fn past_the_end(project: &Project, timeline: &Timeline, length: i64, stops: &mut
     }
 }
 
-/// M6.1161: with Reject Blu-ray Audio Truncation, the audio tracks of `timeline` that go on after its `length` frames: an
-/// HD title is as long as its video, or (M6.1344) the whole frames of its sound after that, so what is left off is the sound
-/// inside the frame after them. (It was found when the clip was written, after every conversion.)
+/// M6.1161: with Reject Blu-ray Audio Truncation, the audio tracks of `timeline` that go on after its `length` frames:
+/// an HD title is as long as its video, or (M6.1344) the frames of its sound after that as Encore counts them (M6.1661:
+/// the last one once three quarters of it are in), so what is left off is the sound inside a last frame less than three
+/// quarters in. (It was found when the clip was written, after every conversion.)
 fn sound_past_the_end(
     project: &Project,
     timeline: &Timeline,

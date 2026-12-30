@@ -39,9 +39,10 @@ use clip::BuiltClip;
 pub use clip::ClipForImage;
 use menus::{MenuClip, MenuDirs};
 mod uo;
-/// M6.1447: the user operations another disc's UO mask table prohibits.
-pub use uo::prohibited_by;
+/// M6.1447: the user operations another disc's UO mask table prohibits, and the table of a list of them.
+pub use uo::{prohibited_by, uo_mask};
 
+pub use hd::STEP_AGAIN;
 pub use menus::PAGE_PICTURE_BUTTON;
 use nav::{MenuMotion, MenuNav, TitleMap, TitleNav};
 pub use pages::{menu_page_groups, popup_page_groups};
@@ -104,6 +105,41 @@ pub struct BdBuildReport {
     /// M6.1398: the clips that DiscCraft converted at a bit rate it worked out itself and a player may not have in time
     /// beside their title's sound ([`disccraft_dvd::OverRoom::Own`]): the disc was made all the same.
     pub late: Vec<disccraft_dvd::ClipOverRoom>,
+    /// M6.1679: the clips whose video came out over its bit rate and was not converted again to keep to it, the cache's
+    /// drive having no room for it: the disc was made with it as it came out.
+    pub kept_over: Vec<KeptOver>,
+}
+
+/// M6.1679: a clip's video that came out over the bit rate it was converted at and was not converted again to keep to it,
+/// as the cache's drive had no room for another copy of it (M6.1671): the disc was made with it as it came out, and may be
+/// larger than its estimate. The next build converts it again once the drive has the room.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeptOver {
+    /// The title.
+    pub timeline: TimelineId,
+    /// The clip's name.
+    pub clip: String,
+    /// What its video came out at, kilobits a second.
+    pub made_kbps: u32,
+    /// The bit rate it was converted at, kilobits a second.
+    pub target_kbps: u32,
+    /// The bytes the cache's drive needs free to convert it again: as many as converting it again holds
+    /// (`disccraft_transcode::hd::room_to_make_again_bytes`).
+    pub room: u64,
+}
+
+impl KeptOver {
+    /// What is wrong with it, to follow the title's name. (The window takes the clip's name out of its first `"` and the
+    /// `" came out at` after it, and the room out of the `(… bytes free needed)` after that.)
+    #[must_use]
+    pub fn problem(&self) -> String {
+        format!(
+            "\"{}\" came out at {} kbit/s, over the {} kbit/s it was converted at, and was not converted again to keep to \
+             it: the cache's drive had no room for another copy of it ({} bytes free needed), and the disc may be larger \
+             than estimated; free some space on that drive and build again",
+            self.clip, self.made_kbps, self.target_kbps, self.room
+        )
+    }
 }
 
 /// Build a BDMV folder using a cache directory inside `out_dir`.
@@ -195,14 +231,24 @@ pub fn transcode_now(
     if project.settings.kind != DiscKind::BluRay {
         return Err(invalid("project is not a Blu-ray project"));
     }
+    // M6.1655: what each title is made of, as the build notes it ([`build_bdmv_with`]): the room the next build asked for
+    // counted again the SD titles' video joined, and the black of those it encodes, that this made.
+    let notes = disccraft_dvd::title_notes_of(project, cache_dir);
+    let black_notes = disccraft_dvd::hd_black_notes_of(project, cache_dir);
     // M6.1335: a sound-only timeline plays over black; M6.1336: a still clip plays a video of its picture.
     let sounded = disccraft_dvd::as_built(project, cache_dir, &hd::still_format)
         .map_err(|error| BdError::Prepare(error.to_string()))?;
+    // M6.1633: and the videos that play in place of parental chapters as hidden titles, as the build has them: the rates are
+    // worked out with them, and they are made too. Without them a disc they made too tight had its titles converted at a
+    // higher rate than the build's, which converted them all again, and the videos were left to the build.
+    let (sounded, _) = sounded
+        .with_parental_clips()
+        .map_err(|error| invalid(&error.to_string()))?;
     let project: &Project = &sounded;
     // An SD disc's MPEG-2 is a DVD's; HD and SD H.264 (M10.41) are made here, and (M6.1321) the HD titles of an SD disc.
     let sd = !project.settings.bd_encodes_titles();
     if sd {
-        disccraft_dvd::transcode_now(project, cache_dir, only, progress)
+        disccraft_dvd::transcode_bd_titles_now(project, cache_dir, (only, &notes), progress)
             .map_err(|error| BdError::Prepare(error.to_string()))?;
         if !disccraft_dvd::has_hd_on_sd(project) {
             return Ok(());
@@ -226,7 +272,20 @@ pub fn transcode_now(
     }
     let titles = load_title_streams_for_hd(&wanted, cache_dir, progress)
         .map_err(|error| BdError::Prepare(error.to_string()))?;
-    hd::encode_titles(&wanted, &titles, cache_dir, hd_budget.as_ref(), progress)
+    let made = hd::encode_titles(&wanted, &titles, cache_dir, hd_budget.as_ref(), progress)?;
+    let black = |id: u64| {
+        let (title, made) = titles
+            .iter()
+            .zip(&made)
+            .find(|(title, _)| title.source == TitleSource::Timeline(id))?;
+        let made = made.as_ref().filter(|made| !made.black.is_empty())?;
+        Some((
+            hd::title_rates(&wanted, title, hd_budget.as_ref()),
+            made.black.clone(),
+        ))
+    };
+    disccraft_dvd::note_hd_blacks(&black_notes, black, cache_dir);
+    Ok(())
 }
 
 /// File ▸ Render ▸ Slideshow on a Blu-ray: transcodes the slideshows (`only`: one of them) into `cache_dir` as a
@@ -377,6 +436,11 @@ fn build(
             "keeping source video needs an HD Blu-ray video profile",
         ));
     }
+    // M6.1650: what each SD title in MPEG-2 is made of, for the room the next build asks for to know its joined video (as
+    // a DVD's build notes it).
+    let notes = disccraft_dvd::title_notes_of(project, cache_dir);
+    // (M6.1650: and of the black of each title it encodes.)
+    let black_notes = disccraft_dvd::hd_black_notes_of(project, cache_dir);
     // M6.1335: a sound-only timeline plays over black; M6.1336: a still clip plays a video of its picture.
     let sounded = disccraft_dvd::as_built(project, cache_dir, &hd::still_format)
         .map_err(|error| BdError::Prepare(error.to_string()))?;
@@ -405,6 +469,7 @@ fn build(
         load_title_streams(project, cache_dir, progress)
     }
     .map_err(|error| BdError::Prepare(error.to_string()))?;
+    disccraft_dvd::note_titles(&notes, &titles, cache_dir);
 
     // The HD video's bitrate: the format's usual one, or less when the titles would not fit the disc at it (each
     // title at its own format's codec's).
@@ -412,6 +477,23 @@ fn build(
         disccraft_dvd::hd_budget(project).map_err(|error| BdError::Prepare(error.to_string()))?;
     let (hd_titles, late) =
         hd::hd_titles(project, &titles, cache_dir, hd_budget.as_ref(), progress)?;
+    // M6.1679: what of it was kept over its bit rate for want of room.
+    let kept_over: Vec<KeptOver> = (hd_titles.iter().flatten())
+        .flat_map(|title| title.kept_over.iter().cloned())
+        .collect();
+    // M6.1650: the files of the black each title encoded has, for the room the next build asks for to leave them out.
+    let black = |id: u64| {
+        let (title, hd) = titles
+            .iter()
+            .zip(&hd_titles)
+            .find(|(title, _)| title.source == TitleSource::Timeline(id))?;
+        let hd = hd.as_ref().filter(|hd| !hd.black.is_empty())?;
+        Some((
+            hd::title_rates(project, title, hd_budget.as_ref()),
+            hd.black.clone(),
+        ))
+    };
+    disccraft_dvd::note_hd_blacks(&black_notes, black, cache_dir);
     // M6.829: the sound and the chapters of a title whose clips go on the disc as they are, where its pictures are.
     let titles = titles
         .into_iter()
@@ -509,6 +591,19 @@ fn build(
             .filter_map(|list| Some((list.id, u32::try_from(list.chapters.len()).ok()?)))
             .collect(),
         disc_age: disccraft_project::bd_parental_age(project.settings.parental_level),
+        // M6.1680: Resume in a menu a timeline or a slideshow ended into plays it again from its start.
+        starting_again: output
+            .timeline_titles
+            .values()
+            .chain(output.slideshow_titles.values())
+            .copied()
+            .collect(),
+        ending_menus: project
+            .menus
+            .keys()
+            .filter(|id| project.bd_menu_ends(**id))
+            .map(|id| id.0)
+            .collect(),
     };
     let first_streams = stream_commands(
         project.settings.audio_default,
@@ -551,6 +646,7 @@ fn build(
         titles: output.reports,
         total_bytes: output.total_bytes,
         late,
+        kept_over,
     };
     Ok((report, output.later.unwrap_or_default().1))
 }

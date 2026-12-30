@@ -89,6 +89,23 @@ pub struct TitleModel {
     /// M6.718: the cell commands of the title's PGC, in cell order: when the title plays to its end, those of the cells
     /// from the current chapter on run, each as its cell ends, then the post commands.
     pub cell_commands: Vec<CellCommand>,
+    /// M6.1668: the first cell of each chapter (program), from 1, as the PGC's program map has them: the chapter a
+    /// `CallSS`'s resume cell is in. Only of a title one of whose `CallSS` resumes past its first cell (none of
+    /// DiscCraft's discs nor Encore's, which resume at cell 1: the project preview's model has none, its cells being
+    /// laid out by the build). Empty: every cell is in chapter 1.
+    pub chapter_cells: Vec<u8>,
+}
+
+impl TitleModel {
+    /// The chapter of the title's cell `cell` (from 1): of the last chapter that starts at or before it, 1 at least.
+    pub fn chapter_of_cell(&self, cell: u8) -> u16 {
+        let before = self
+            .chapter_cells
+            .iter()
+            .filter(|&&first| first <= cell)
+            .count();
+        u16::try_from(before.max(1)).unwrap_or(u16::MAX)
+    }
 }
 
 /// Navigation model for one VIDEO_TS folder.
@@ -424,7 +441,21 @@ fn load_title(dir: &DiscFiles, entry: &TitleEntry) -> Result<TitleModel, VmError
             .unwrap_or_default(),
         prohibited_ops: pgc.prohibited_ops,
         cell_commands: cell_commands(pgc),
+        chapter_cells: if resumes_past_the_first_cell(pgc) {
+            pgc.program_entry_cells.clone()
+        } else {
+            Vec::new()
+        },
     })
+}
+
+/// M6.1668: whether a `CallSS` of `pgc` (in its pre, post or cell commands) resumes the title past its first cell.
+fn resumes_past_the_first_cell(pgc: &Pgc) -> bool {
+    pgc.pre
+        .iter()
+        .chain(&pgc.post)
+        .chain(&pgc.cell_commands)
+        .any(|command| command.0[0] == 0x30 && command.0[1] & 0x0F == 0x08 && command.0[4] > 1)
 }
 
 /// M6.718: the cell commands of `pgc`'s cells (C_PBI byte 3, a number from 1 into its cell commands), with the program

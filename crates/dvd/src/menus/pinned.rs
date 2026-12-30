@@ -1,7 +1,8 @@
 //! M6.1564: what a motion menu's play is made of, pinned beside [`super::MOTION_CACHE_VERSION`]: the cache keeps a play
-//! under a key of the project, its files and that version, and a build (and the preview) takes it from there while the
-//! program would make the same. When the program draws or codes another play of the same menu, the version must be
-//! raised, or a build goes on taking what the program made before. The test fails when it is not.
+//! under a key of the project, its files and that version (M6.1672: a key that points to the play by what it is made
+//! of), and a build (and the preview) takes it from there while the program would make the same. When the program draws
+//! or codes another play of the same menu, the version must be raised, or a build goes on taking what the program made
+//! before. The test fails when it is not.
 
 use std::error::Error;
 use std::path::Path;
@@ -80,8 +81,8 @@ fn what_a_motion_menu_makes_is_pinned_beside_the_version() -> Result<(), Box<dyn
         (super::MOTION_CACHE_VERSION, found),
         (1, pinned),
         "a motion menu's play is another of the same menu: the plays kept in a cache are not what the program makes \
-         now. Raise MOTION_CACHE_VERSION in crates/dvd/src/menus.rs (also when only the picture drawn is another: the \
-         plays are kept by what they are made of, not by their pictures), and pin with it in \
+         now. Raise MOTION_CACHE_VERSION in crates/dvd/src/menus.rs (also when only the picture drawn is another: a \
+         build takes the play the project's key points to without drawing it), and pin with it in \
          crates/dvd/src/menus/pinned.rs (on Windows on x86-64 with AVX2 and FMA): ({:#018x}, {:#018x}, {:#018x}, {}). \
          When the first number (the movie's hash) is another, the movie is written otherwise: pin the numbers alone.",
         found.0,

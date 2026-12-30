@@ -429,24 +429,27 @@ impl DiscCraftApp {
         }
     }
 
-    /// M6.1467: what is dragged onto `menu` at `at` from the Project panel makes the default button of the set shown there,
-    /// linked to `link`, as in Encore: with the button's own text, not the name of what it plays. Whether there is one:
-    /// `false` makes nothing.
+    /// M6.1467: what is dragged onto `menu` at `at` (M6.1687: or pasted, `None`) from the Project panel makes the default
+    /// button of the set shown there, linked to `link`, as in Encore: with the button's own text, not the name of what it
+    /// plays. Whether there is one: `false` makes nothing.
     pub(crate) fn drop_as_default_button(
         &mut self,
         menu: MenuId,
         link: &Link,
-        at: (u16, u16),
+        at: Option<(u16, u16)>,
     ) -> bool {
         let Some(copy) = self.default_copy(DefaultOf::Button) else {
             return false;
         };
         match copy.kind {
             UserItemKind::Button(spec) => {
-                let placed = self.run_command(
-                    "library.place",
-                    json!({ "menu": menu.0, "button": spec, "x": at.0, "y": at.1 }),
-                );
+                // M6.1687: pasted (`None`), where the Library's Place puts it.
+                let mut params = json!({ "menu": menu.0, "button": spec });
+                if let (Some((x, y)), Some(map)) = (at, params.as_object_mut()) {
+                    let _ = map.insert("x".to_owned(), json!(x));
+                    let _ = map.insert("y".to_owned(), json!(y));
+                }
+                let placed = self.run_command("library.place", params);
                 self.link_dropped_button(menu, placed.as_ref(), link);
                 true
             }

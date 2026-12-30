@@ -265,7 +265,7 @@ When you select a subtitle clip, the **Subtitle Clip** sheet appears in Properti
 
 | Item | Description |
 |---|---|
-| Text / Duration / In Point / Out Point | Characters and times |
+| Text / Duration / In Point / Out Point | Characters and times. A **Duration** typed makes the clip that long from where it starts (12 frames at least, at 29.97), and an **Out point** ends it there, both up to the start of the next clip on the track; an **In point** moves it there, or, where it would overlap another clip, to the nearest place that holds it (past other clips too), as in Encore. With several subtitle clips chosen, a **Duration** goes to each, and an **In point** puts them one after another from there, each as long as it is, in the same way; the **Out point** is set for one alone. Clips chosen on several tracks all move, or none of them where one cannot. One **Edit ▸ Undo** takes it back (**Change Subtitle Times**) |
 | Highlight | Groups 1–3 (color sets). Selecting **Track Setting** follows the track's group |
 | Stroke | None / Thin / Medium / Thick / Extra Thick |
 | Vertical Alignment | Vertical position in the subtitle's frame (100 % is bottom) |

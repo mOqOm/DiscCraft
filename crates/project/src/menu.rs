@@ -854,7 +854,8 @@ pub const MAX_MENU_LOOPS: u16 = 9999;
 pub enum MenuLoops {
     /// Once (Encore's なし: no repeat).
     Once,
-    /// This many times in all (2 to [`MAX_MENU_LOOPS`]), then the end action.
+    /// The first play and this many more (Encore's 2 to [`MAX_MENU_LOOPS`]: 2 is three plays in all, M6.1668), then the
+    /// end action. [`Menu::effective_plays`] counts the first one too.
     Times(u16),
     /// Forever (Encore's 無限): the end action is never reached.
     Forever,
@@ -2137,10 +2138,10 @@ impl Menu {
                     .map_or(f64::from(seconds), |point| {
                         f64::from(seconds) - point.seconds()
                     });
-                let total = match self.effective_loops() {
+                let total = match self.effective_plays() {
                     MenuLoops::Once => f64::from(seconds),
-                    MenuLoops::Times(times) => {
-                        f64::from(seconds) + later * f64::from(times.saturating_sub(1))
+                    MenuLoops::Times(plays) => {
+                        f64::from(seconds) + later * f64::from(plays.saturating_sub(1))
                     }
                     MenuLoops::Forever => return None,
                 };
@@ -2193,10 +2194,21 @@ impl Menu {
     /// How many times the motion menu plays: its own setting, or once with an end action and forever without.
     pub fn effective_loops(&self) -> MenuLoops {
         match self.loops {
-            Some(MenuLoops::Times(n)) if n <= 1 => MenuLoops::Once,
+            Some(MenuLoops::Times(0)) => MenuLoops::Once,
             Some(loops) => loops,
             None if self.end_action == Link::NotSet => MenuLoops::Forever,
             None => MenuLoops::Once,
+        }
+    }
+
+    /// [`Self::effective_loops`] as the disc plays it: [`MenuLoops::Times`] is the plays in all here, the first one
+    /// too. M6.1668: Encore CS6's ループ回数 of 2 plays the menu three times (to the end, then twice from its loop point)
+    /// in its preview and on its DVD and Blu-ray Discs: its count goes back so many times after the first play.
+    /// DiscCraft played it twice.
+    pub fn effective_plays(&self) -> MenuLoops {
+        match self.effective_loops() {
+            MenuLoops::Times(loops) => MenuLoops::Times(loops.saturating_add(1)),
+            loops => loops,
         }
     }
 
@@ -3424,8 +3436,50 @@ mod tests {
         menu.duration_seconds = Some(8);
         assert_eq!(menu.motion_seconds(), Some(8));
         assert_eq!(menu.hold_seconds(), Some(8));
-        menu.loops = Some(crate::MenuLoops::Times(3));
+        menu.loops = Some(crate::MenuLoops::Times(2));
         assert_eq!(menu.hold_seconds(), Some(24));
+        Ok(())
+    }
+
+    /// M6.1668: Encore CS6's ループ回数 is the plays after the first (docs/encore-behavior.md 9.153): 2 shows a menu of a
+    /// 12 second video with its loop point at 4 seconds for 28 seconds before its end action (0 to 12, then 4 to 12
+    /// twice), in its preview and on its DVD and Blu-ray Discs. DiscCraft showed it for 20.
+    #[test]
+    fn a_loop_count_is_the_plays_after_the_first() -> Result<(), Box<dyn Error>> {
+        use crate::MenuLoops;
+        let mut project = Project::default();
+        let id = project.add_menu(None)?;
+        let menu = project.menu_mut(id).ok_or("menu")?;
+        menu.background = super::MenuBackground::Video {
+            asset: crate::AssetId(1),
+            seconds: 12,
+            layers: None,
+        };
+        menu.loop_point = Some(crate::Tick(4 * 254_016_000_000));
+        menu.end_action = crate::Link::Stop;
+        let mut found = Vec::new();
+        for loops in [
+            MenuLoops::Times(0),
+            MenuLoops::Once,
+            MenuLoops::Times(1),
+            MenuLoops::Times(2),
+            MenuLoops::Times(3),
+        ] {
+            menu.loops = Some(loops);
+            found.push((menu.effective_plays(), menu.hold_seconds()));
+        }
+        assert_eq!(
+            found,
+            [
+                (MenuLoops::Once, Some(12)),
+                (MenuLoops::Once, Some(12)),
+                (MenuLoops::Times(2), Some(20)),
+                (MenuLoops::Times(3), Some(28)),
+                (MenuLoops::Times(4), Some(36)),
+            ]
+        );
+        menu.loops = Some(MenuLoops::Forever);
+        assert_eq!(menu.hold_seconds(), None);
         Ok(())
     }
 

@@ -396,17 +396,38 @@ mod tests {
         );
         drop(again);
 
-        // Taken by another thread just then (here: being opened): kept, and let go of the next time.
-        let (source, reading) = to_convert(&film).unwrap();
-        let _ = source.video_frame(filmcraft_time::Tick(0)).unwrap();
-        drop((source, reading));
-        assert!(noted());
-        let slot = crate::media_cache::slot(&key);
-        let taken = slot.lock().unwrap();
-        let_go_of(vec![key.clone()]);
-        assert!(noted(), "noted again while it is taken");
-        drop(taken);
-        assert!(crate::media_cache::media_holds_pictures(&film));
+        // Taken by another thread just then (here: being opened): kept, and let go of the next time. M6.1688: taken before
+        // the conversion is done, and seen kept while it is taken: the tests beside this one open files meanwhile, and the
+        // media cache lets the least recently used of more than 8 that hold pictures go (`media_cache::slot`), this one among
+        // them, which it can while it is not taken. It went before it was taken (the slot taken was then a new one, empty),
+        // or once it was let go, before it was looked at, and was seen not kept. (Converted again where it went before it
+        // was taken.)
+        let mut tries = 0;
+        let slot = loop {
+            tries += 1;
+            assert!(tries <= 10, "let go of by the other tests ten times");
+            let (source, reading) = to_convert(&film).unwrap();
+            let _ = source.video_frame(filmcraft_time::Tick(0)).unwrap();
+            let slot = crate::media_cache::slot(&key);
+            let taken = slot.lock().unwrap();
+            let holds = taken.as_ref().is_some_and(Source::has_shown);
+            // (Its readers do not take the slot.)
+            drop((source, reading));
+            let converted = noted();
+            if !holds {
+                continue;
+            }
+            assert!(converted);
+            let_go_of(vec![key.clone()]);
+            assert!(noted(), "noted again while it is taken");
+            assert!(
+                taken.as_ref().is_some_and(Source::has_shown),
+                "let go of while it is taken"
+            );
+            drop(taken);
+            break slot;
+        };
+        drop(slot);
         let_go_of(vec![key.clone()]);
         assert!(!crate::media_cache::media_holds_pictures(&film));
 

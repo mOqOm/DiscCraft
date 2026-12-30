@@ -236,11 +236,13 @@ pub(crate) fn run(launch: Launch) -> ExitCode {
         };
         // (The first window is made at once, as it always was.)
         let made = if ctx.is_some() {
+            while_tried_is_kept(&kept);
             Graphics::try_out(made_by)
         } else {
             Ok(())
         }
         .and_then(|()| {
+            while_tried_is_kept(&kept);
             one_window(
                 (&kept, &trial),
                 ctx,
@@ -358,6 +360,15 @@ fn options(place: WindowPlace, wgpu_options: eframe::WgpuConfiguration) -> efram
         viewport,
         wgpu_options,
         ..Default::default()
+    }
+}
+
+/// M6.1637: while the device of the last trial is kept ([`Graphics::tried_gone`], some seconds after it was made), the jobs
+/// go on and no new device is made.
+fn while_tried_is_kept(kept: &RefCell<Kept>) {
+    while !Graphics::tried_gone() {
+        let _ = go_on(kept);
+        std::thread::sleep(LOOK_AGAIN);
     }
 }
 

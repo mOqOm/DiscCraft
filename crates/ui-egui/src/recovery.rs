@@ -443,7 +443,7 @@ impl DiscCraftApp {
     }
 
     /// M6.968: removes, on a thread of its own, the temporary files that DiscCrafts which crashed left, except those of
-    /// a project whose copy is still in the recovery folder.
+    /// a project whose copy is still in the recovery folder ([`clean_up_left_in`]).
     pub fn clean_up_left_files(&self) {
         // Where the copies are is not known: nothing is taken away.
         let Some(dir) = recovery_dir() else {
@@ -451,10 +451,24 @@ impl DiscCraftApp {
         };
         let _ = std::thread::Builder::new()
             .name("left-files".to_owned())
-            .spawn(move || {
-                disccraft_engine::clean_up_left_files(&|folder| names(&dir, folder, COPIES_DEEP));
-            });
+            .spawn(move || clean_up_left_in(&dir));
     }
+}
+
+/// [`DiscCraftApp::clean_up_left_files`] on this thread, the copies being in `dir`. M6.1678: and the program's caches in
+/// the temporary folder that went only when they were used again ([`disccraft_engine::tidy_temporary_caches`]).
+fn clean_up_left_in(dir: &std::path::Path) {
+    clean_up_left_of(dir, &|_| true);
+    disccraft_engine::tidy_temporary_caches();
+}
+
+/// M6.1685: clears away the left-over folders `ours` names (a start: all of them) that no copy in `dir` needs
+/// ([`names`]). A test names its own alone: one that cleared all away took those the copies in the user's own recovery
+/// folder need, when it was run with the user's temporary folder (as a plain `cargo test` runs it).
+fn clean_up_left_of(dir: &std::path::Path, ours: &dyn Fn(&str) -> bool) {
+    disccraft_engine::clean_up_left_files(&|folder| {
+        !ours(folder) || names(dir, folder, COPIES_DEEP)
+    });
 }
 
 /// M6.1510: the most copies of one name [`Recovery::put_aside`] looks for a free name among.
@@ -463,21 +477,34 @@ const MOST_PUT_ASIDE: u32 = 1_000;
 /// How many folders deep the copies in the recovery folder are looked for.
 const COPIES_DEEP: u32 = 4;
 
-/// Whether a file in `dir` or its folders holds `text`, or one cannot be read.
+/// Whether a file in `dir` or its folders holds `text`, or one cannot be read. M6.1678: but for the locks that mark the
+/// runs that go on ([`is_a_runs_lock`]): a run holds its own locked from its start, and on Windows nobody can read it
+/// then, so each folder that a DiscCraft which crashed left was taken for one a copy needs, at every start, and none was
+/// cleared away. M6.1685: and when `dir` or a folder of it cannot be looked into, there too (it was not when it was not
+/// found: a recovery folder on a drive or a share not there then, or not made yet, took every folder for one no copy
+/// needs).
 fn names(dir: &std::path::Path, text: &str, deep: u32) -> bool {
     let entries = match std::fs::read_dir(dir) {
         Ok(entries) => entries,
-        Err(error) => return error.kind() != std::io::ErrorKind::NotFound,
+        Err(_) => return true,
     };
     entries.into_iter().any(|entry| {
         let Ok(entry) = entry else { return true };
         match entry.file_type() {
             Ok(kind) if kind.is_dir() => deep == 0 || names(&entry.path(), text, deep - 1),
+            Ok(_) if is_a_runs_lock(&entry.path()) => false,
             Ok(_) => std::fs::read(entry.path())
                 .map_or(true, |bytes| String::from_utf8_lossy(&bytes).contains(text)),
             Err(_) => true,
         }
     })
+}
+
+/// M6.1678: whether `file` of the recovery folder is the lock that marks a run as alive (craft-platform's
+/// `instance-….lock`), which holds no copy.
+fn is_a_runs_lock(file: &std::path::Path) -> bool {
+    file.extension()
+        .is_some_and(|extension| extension == "lock")
 }
 
 #[cfg(test)]
@@ -530,6 +557,92 @@ mod tests {
         assert!(!run.exists());
     }
 
+    /// M6.1678: a start clears away the folder that a DiscCraft which crashed left a day ago or more, with its own
+    /// recovery folder open (the lock of its run in it, which on Windows nobody can read then), and leaves the one that
+    /// an autosaved copy needs. Every start took the unread lock for a copy that might need each folder: none went, and
+    /// they piled up in the temporary folder. M6.1685: the copy is one the autosave wrote, as a run that crashed left it,
+    /// and the test clears away its own folders alone: run with the user's temporary folder (a plain `cargo test`), it
+    /// cleared away every folder there that no copy of its own named, those that the copies in the user's own recovery
+    /// folder need too.
+    #[test]
+    fn a_start_clears_away_what_a_crash_left_beside_the_lock_of_its_own_run() {
+        let dir = disccraft_test_support::TempDir::new("recovery-left-files").unwrap();
+        let recovery = dir.join("Recovery");
+        let ctx = egui::Context::default();
+        let (left, needed, other) = (crashed("a.wav"), crashed("film.wav"), crashed("b.wav"));
+        // A run that autosaved a project using a file of the second folder, and crashed.
+        let mut before = app_in(&recovery, &ctx);
+        frame(&mut before, &ctx);
+        let own = before.session.menu_folder().parent().unwrap().to_path_buf();
+        let used = needed.join("subtitles").join("film.wav");
+        let _ = before
+            .session
+            .execute("asset.import", &json!({ "path": &used }))
+            .unwrap();
+        assert!(before.keep_a_copy().unwrap());
+        dropped_in_a_crash(before);
+        // A start: the recovery folder open, with the lock of its run.
+        let mut app = app_in(&recovery, &ctx);
+        frame(&mut app, &ctx);
+        let mine = [folder_name(&left), folder_name(&needed)];
+        super::clean_up_left_of(&recovery, &|folder| mine.iter().any(|mine| mine == folder));
+        let found = (
+            left.exists(),
+            used.is_file(),
+            other.join("subtitles").join("b.wav").is_file(),
+        );
+        for folder in [&left, &needed, &other, &own] {
+            let _ = std::fs::remove_dir_all(folder);
+        }
+        app.recovery_exiting();
+        assert_eq!(
+            found,
+            (false, true, true),
+            "the folder a crash left, the one the autosaved copy needs, one not the test's"
+        );
+    }
+
+    /// M6.1685: a start clears nothing away while the copies cannot be looked at: the recovery folder not there (a drive
+    /// or a share not there then, or a start before it was made), or one of its files not to be read. A recovery folder
+    /// not found was taken for one without copies, and every folder went.
+    #[test]
+    fn nothing_is_cleared_away_while_the_copies_cannot_be_looked_at() {
+        let dir = disccraft_test_support::TempDir::new("recovery-unread").unwrap();
+        let left = crashed("film.wav");
+        let file = left.join("subtitles").join("film.wav");
+        let mine = folder_name(&left);
+        let ours = |folder: &str| folder == mine;
+        super::clean_up_left_of(&dir.join("not there"), &ours);
+        let not_there = file.is_file();
+        #[cfg(windows)]
+        let unread = {
+            use std::os::windows::fs::OpenOptionsExt;
+            let copy = dir.join("Recovery").join("copy.dcproj");
+            std::fs::create_dir_all(copy.parent().unwrap()).unwrap();
+            // Held open by another program that lets nobody read it.
+            let held = std::fs::File::options()
+                .write(true)
+                .create_new(true)
+                .share_mode(0)
+                .open(&copy)
+                .unwrap();
+            super::clean_up_left_of(&dir.join("Recovery"), &ours);
+            drop(held);
+            file.is_file()
+        };
+        #[cfg(not(windows))]
+        let unread = true;
+        // Looked at, with no copy that needs it, it goes.
+        super::clean_up_left_of(dir.path(), &ours);
+        let gone = !left.exists();
+        let _ = std::fs::remove_dir_all(&left);
+        assert_eq!(
+            (not_there, unread, gone),
+            (true, true, true),
+            "the recovery folder not there, a copy that cannot be read, none"
+        );
+    }
+
     #[test]
     fn the_interval_follows_the_stored_minutes() {
         assert_eq!(interval(None), Some(Duration::from_secs(600)));
@@ -548,6 +661,38 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    /// M6.1685: the folder of a session's files that a crash left two days ago, with `name` made in its subtitles.
+    fn crashed(name: &str) -> PathBuf {
+        let session = disccraft_engine::Session::new();
+        let subtitles = session.subtitle_folder();
+        let run = subtitles.parent().unwrap().to_path_buf();
+        std::fs::create_dir_all(&subtitles).unwrap();
+        let file = subtitles.join(name);
+        std::fs::write(&file, "sound").unwrap();
+        session.made_file(&file);
+        dropped_in_a_crash(session);
+        let list = std::fs::File::options()
+            .append(true)
+            .open(run.join("files.txt"))
+            .unwrap();
+        let two_days = std::time::SystemTime::now() - Duration::from_secs(2 * 24 * 60 * 60);
+        list.set_modified(two_days).unwrap();
+        run
+    }
+
+    /// `value` as a crash drops it: what a session or a window clears away as it goes stays.
+    fn dropped_in_a_crash<T>(value: T) {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _value = value;
+            std::panic::resume_unwind(Box::new("crash"));
+        }));
+    }
+
+    /// The name of `folder`.
+    fn folder_name(folder: &Path) -> String {
+        folder.file_name().unwrap().to_string_lossy().into_owned()
     }
 
     /// One pass of the app's UI.
@@ -634,6 +779,49 @@ mod tests {
         assert_eq!(copies(&dir.join("Recovery")).len(), 1);
         app.recovery_exiting();
         assert!(copies(&dir.join("Recovery")).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// M6.1663: the autosave copies the project as it is while an edit is put off until its files are read (it does not wait
+    /// for them, as a save does not), and again once it is made.
+    #[test]
+    fn the_autosave_copies_the_project_while_an_edit_is_put_off() {
+        let dir = scratch("put-off");
+        let ctx = egui::Context::default();
+        let mut app = app_in(&dir.join("Recovery"), &ctx);
+        frame(&mut app, &ctx);
+        let _ = app
+            .session
+            .execute("disc.setBlurayCodec", &json!({"codec": "h264"}))
+            .unwrap();
+        // (An edit put off: what the window makes once its files are read; not made in these passes.)
+        app.put_off(vec![dir.join("never read.m2v")], |app| {
+            app.session
+                .execute("disc.setName", &json!({"name": "Made"}))
+                .map(|_| ())
+                .map_err(|_| Vec::new())
+        });
+        app.recovery.timer.autosave_now();
+        frame(&mut app, &ctx);
+        let copied = copies(&dir.join("Recovery"));
+        let copy = copied
+            .first()
+            .and_then(|copy| std::fs::read_to_string(copy).ok())
+            .unwrap_or_default();
+        assert_eq!(copied.len(), 1, "{}", app.status);
+        assert!(copy.contains("h264") && !copy.contains("Made"), "{copy}");
+        assert_eq!(app.put_off.len(), 1);
+        // Made: copied again.
+        app.make_put_off(true);
+        app.recovery.timer.autosave_now();
+        frame(&mut app, &ctx);
+        let copied = copies(&dir.join("Recovery"));
+        let copy = copied
+            .first()
+            .and_then(|copy| std::fs::read_to_string(copy).ok())
+            .unwrap_or_default();
+        assert!(copy.contains("Made"), "{copy}");
+        app.recovery_exiting();
         let _ = std::fs::remove_dir_all(&dir);
     }
 

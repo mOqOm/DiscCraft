@@ -13,7 +13,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use craft_audio::aac::{AudioSpecificConfig, SAMPLE_RATES};
-use filmcraft_media::reader::{ByteReader, FileReader, SharedReader};
+use filmcraft_media::reader::{ByteReader, SharedReader};
 
 use crate::avi::{code_at, read};
 use crate::own_sound::{Chunks, caf_chunk};
@@ -380,7 +380,7 @@ pub fn priming_was_heard(path: &Path) -> bool {
         .extension()
         .is_some_and(|extension| extension.eq_ignore_ascii_case("caf"));
     let sound = || {
-        let reader: SharedReader = Arc::new(FileReader::open(path).ok()?);
+        let reader: SharedReader = Arc::new(crate::read_trouble::file_reader(path).ok()?);
         open(&reader)
     };
     is_caf && sound().is_some_and(|sound| sound.priming > 0)

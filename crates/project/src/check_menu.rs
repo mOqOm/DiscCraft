@@ -114,10 +114,11 @@ fn check_menu(project: &Project, menu: &Menu, problems: &mut Vec<Problem>) {
 }
 
 /// M6.529: a menu's Resume (a button's, or its end action) goes back to a title only when the menu is shown from
-/// one. On a DVD that is a title's Menu button (its menu remote: this menu, or the last menu, as a slideshow's) or the
-/// Title button; on a Blu-ray, a pop-up over the title, or the menu the Top Menu key opens (the Title button's, the
-/// first menu when it names nothing, none when it plays a title or stops). Shown any other way, Resume does nothing
-/// there.
+/// one. On a DVD that is a title's Menu button (its menu remote: this menu, or the last menu, as a slideshow's), the
+/// Title button, or (M6.1668) the end of a title or of a chapter of it ([`title_end_links`]); on a Blu-ray, a pop-up
+/// over the title, the menu the Top Menu key opens (the Title button's, the first menu when it names nothing, none
+/// when it plays a title or stops), or (M6.1680) the end of a timeline, of a chapter of it or of a slideshow that calls
+/// the menu ([`bd_title_end_links`]). Shown any other way, Resume does nothing there.
 fn check_resume(project: &Project, menu: &Menu, problems: &mut Vec<Problem>) {
     let resumes = menu.end_action == Link::Resume
         || menu
@@ -142,13 +143,18 @@ fn check_resume(project: &Project, menu: &Menu, problems: &mut Vec<Problem>) {
                 .is_some_and(|first| project.menu_root(*first) == root),
             _ => false,
         };
-        menu.popup || top_menu
+        // M6.1680: a timeline's or a slideshow's end calls the menu it goes to (Resume plays it again from its start).
+        let called = bd_title_end_links(project).any(|link| {
+            (shows_this(link) || *link == Link::LastMenu) && project.bd_end_calls_menu(link)
+        });
+        menu.popup || top_menu || called
     } else {
         let timelines = project.timelines.values().map(|found| &found.menu_remote);
         let slideshows = project.slideshows.values().map(|found| &found.menu_remote);
         shows_this(&project.settings.title_remote)
             || timelines
                 .chain(slideshows)
+                .chain(title_end_links(project))
                 .any(|remote| shows_this(remote) || *remote == Link::LastMenu)
     };
     if !reached {
@@ -160,6 +166,63 @@ fn check_resume(project: &Project, menu: &Menu, problems: &mut Vec<Problem>) {
             ),
         ));
     }
+}
+
+/// M6.1680: where a Blu-ray's timelines and slideshows go as they or a chapter of them end (their end actions; not
+/// their overrides, nor the ends of playlists and chapter playlists): a menu there that never ends by itself is called
+/// from the title ([`Project::bd_end_calls_menu`]).
+fn bd_title_end_links(project: &Project) -> impl Iterator<Item = &Link> {
+    let timelines = project.timelines.values().flat_map(|timeline| {
+        std::iter::once(&timeline.end_action)
+            .chain(timeline.chapters.iter().map(|chapter| &chapter.end_action))
+    });
+    timelines.chain(project.slideshows.values().map(|show| &show.end_action))
+}
+
+/// M6.1668: where a DVD goes as a title or a chapter of it ends (end actions, and overrides, which replace a title's
+/// end action): a menu there is called from the title (resume cell 1, as Encore CS6's), and Resume plays the title
+/// again from its start. M6.1685: an override only where the disc has it ([`applied`]): one of a link that plays no
+/// title, the first play's when it plays none and shows no menu that ends, and a button's past those a DVD's menu page
+/// holds go nowhere, and Resume of a menu only they show does nothing (it was not said).
+fn title_end_links(project: &Project) -> Vec<&Link> {
+    let mut links = vec![];
+    links.extend(project.first_play_override_in_use());
+    for timeline in project.timelines.values() {
+        links.push(&timeline.end_action);
+        links.extend(applied(
+            &timeline.end_action,
+            timeline.override_link.as_ref(),
+        ));
+        for chapter in &timeline.chapters {
+            links.push(&chapter.end_action);
+            links.extend(applied(&chapter.end_action, chapter.override_link.as_ref()));
+        }
+    }
+    for show in project.slideshows.values() {
+        links.push(&show.end_action);
+        links.extend(applied(&show.end_action, show.override_link.as_ref()));
+    }
+    for list in project.chapter_playlists.values() {
+        links.push(&list.end_action);
+        links.extend(applied(&list.end_action, list.override_link.as_ref()));
+    }
+    links.extend(project.playlists.values().map(|list| &list.end_action));
+    for menu in project.menus.values() {
+        links.extend(applied(&menu.end_action, menu.override_link.as_ref()));
+        links.extend(
+            project
+                .buttons_on_disc(menu)
+                .iter()
+                .filter_map(|button| applied(&button.link, button.override_link.as_ref())),
+        );
+    }
+    links
+}
+
+/// M6.1685: the override `override_link` of `link` (an end action or a button's link) as the disc has it: where the title
+/// `link` plays goes as it ends, when it plays one and the override is set (as the DVD's navigation takes it).
+fn applied<'a>(link: &Link, override_link: Option<&'a Link>) -> Option<&'a Link> {
+    override_link.filter(|target| link.plays_title() && !target.is_not_set())
 }
 
 /// Menu audio must be an audio asset, or (M6.430) the video of the menu's motion background, whose sound it is (a
@@ -547,6 +610,222 @@ mod tests {
     use crate::model::Project;
     use std::error::Error;
     use std::path::Path;
+
+    /// M6.1668: on a DVD a title's end, or a chapter's, that shows the menu is a way to it from the title too: the
+    /// title calls it, and Resume there plays the title again from its start. (It warned.) M6.1680: so on a Blu-ray
+    /// ([`resume_after_an_end_action_goes_back_on_a_blu_ray_unless_the_menu_ends`]).
+    #[test]
+    fn resume_after_an_end_action_goes_back_on_a_dvd() -> Result<(), Box<dyn Error>> {
+        let mut project = Project::default();
+        let asset = project.add_asset(Path::new("movie.mp4"))?;
+        let timeline = project.add_timeline(asset, None)?;
+        // (The first menu, that a Blu-ray's Top Menu key shows.)
+        project.add_menu(Some("Main".to_string()))?;
+        let menu = project.add_menu(Some("Pause".to_string()))?;
+        project.add_button(menu, "Back".to_string(), None, Link::Resume)?;
+        let to_menu = Link::Menu {
+            id: menu,
+            button: None,
+        };
+        let mut found = Vec::new();
+        for (blu_ray, end, chapter_end) in [
+            (false, Link::NotSet, Link::NotSet),
+            (false, to_menu.clone(), Link::NotSet),
+            (false, Link::NotSet, Link::LastMenu),
+            (true, Link::NotSet, Link::NotSet),
+        ] {
+            project.settings.kind = if blu_ray {
+                crate::model::DiscKind::BluRay
+            } else {
+                crate::model::DiscKind::Dvd
+            };
+            let timeline = project.timeline_mut(timeline).ok_or("timeline")?;
+            timeline.menu_remote = Link::NotSet;
+            timeline.end_action = end;
+            timeline.chapters.first_mut().ok_or("chapter")?.end_action = chapter_end;
+            found.push(has_warning_code(
+                &problems_for(&project),
+                "resumeUnreachable",
+            ));
+        }
+        assert_eq!(found, [true, false, false, true]);
+        Ok(())
+    }
+
+    /// M6.1685: on a DVD an override shows its menu as a title ends only where the disc has it: of an end action, or of
+    /// a button, that plays a title, of the first play when it plays one, and of a button the menu page holds. One that
+    /// goes nowhere (of an end action that shows a menu or is not set, of a first play that shows a menu which does not
+    /// end, of a button past those a DVD's menu page holds) shows no menu: Resume of a menu only it would show does
+    /// nothing, and that is told. (It was not.)
+    #[test]
+    fn an_override_that_goes_nowhere_is_no_way_to_resume() -> Result<(), Box<dyn Error>> {
+        let mut project = Project::default();
+        let asset = project.add_asset(Path::new("movie.mp4"))?;
+        let timeline = project.add_timeline(asset, None)?;
+        let other = project.add_timeline(asset, None)?;
+        let first = project.add_menu(Some("Main".to_string()))?;
+        let menu = project.add_menu(Some("Pause".to_string()))?;
+        project.add_button(menu, "Back".to_string(), None, Link::Resume)?;
+        let to_menu = Link::Menu {
+            id: menu,
+            button: None,
+        };
+        let plays = Link::Timeline {
+            id: other,
+            chapter: 0,
+        };
+        let shows_first = Link::Menu {
+            id: first,
+            button: None,
+        };
+        for id in [timeline, other] {
+            project.timeline_mut(id).ok_or("timeline")?.menu_remote = Link::NotSet;
+        }
+        // The first menu's buttons stop, but for one past those its page holds, which plays a title and has an override.
+        for index in 0..MAX_BUTTONS {
+            project.add_button(first, format!("{index}"), None, Link::Stop)?;
+        }
+        let past = project.add_button(first, "Past".to_string(), None, plays.clone())?;
+        // (The timeline's end action and override, the first play and its override, the override of the button past the
+        // page.)
+        let cases = [
+            (
+                plays.clone(),
+                Some(&to_menu),
+                shows_first.clone(),
+                None,
+                None,
+            ),
+            (
+                shows_first.clone(),
+                Some(&to_menu),
+                shows_first.clone(),
+                None,
+                None,
+            ),
+            (
+                Link::NotSet,
+                Some(&to_menu),
+                shows_first.clone(),
+                None,
+                None,
+            ),
+            (Link::NotSet, None, plays.clone(), Some(&to_menu), None),
+            (
+                Link::NotSet,
+                None,
+                shows_first.clone(),
+                Some(&to_menu),
+                None,
+            ),
+            (
+                Link::NotSet,
+                None,
+                shows_first.clone(),
+                None,
+                Some(&to_menu),
+            ),
+        ];
+        let mut found = Vec::new();
+        for (end, over, first_play, first_override, past_override) in cases {
+            let found_timeline = project.timeline_mut(timeline).ok_or("timeline")?;
+            found_timeline.end_action = end;
+            found_timeline.override_link = over.cloned();
+            project.settings.first_play = first_play;
+            project.settings.first_play_override = first_override.cloned();
+            let button = project
+                .menu_mut(first)
+                .and_then(|found| found.buttons.get_mut(past))
+                .ok_or("button")?;
+            button.override_link = past_override.cloned();
+            found.push(has_warning_code(
+                &problems_for(&project),
+                "resumeUnreachable",
+            ));
+        }
+        assert_eq!(found, [false, true, true, false, true, true]);
+        Ok(())
+    }
+
+    /// M6.1680: on a Blu-ray the end of a timeline, of a chapter of it or of a slideshow that shows the menu calls it, and
+    /// Resume there plays the title again from its start: no warning. A menu that can end by itself is not called, nor
+    /// is the last menu when one can; the ends of a playlist and of a chapter playlist, and an override, call no menu.
+    #[test]
+    fn resume_after_an_end_action_goes_back_on_a_blu_ray_unless_the_menu_ends()
+    -> Result<(), Box<dyn Error>> {
+        let mut project = Project::default();
+        project.settings.kind = crate::model::DiscKind::BluRay;
+        let asset = project.add_asset(Path::new("movie.mp4"))?;
+        let timeline = project.add_timeline(asset, None)?;
+        let show = project.add_slideshow(None)?;
+        let list = project.add_playlist(None)?;
+        let chapters = project.add_chapter_playlist(timeline, None)?;
+        // (The first menu, that the Top Menu key shows.)
+        let main = project.add_menu(Some("Main".to_string()))?;
+        let menu = project.add_menu(Some("Pause".to_string()))?;
+        project.add_button(menu, "Back".to_string(), None, Link::Resume)?;
+        let to_menu = Link::Menu {
+            id: menu,
+            button: None,
+        };
+        let mut found = Vec::new();
+        // Where the end goes from: 0 the timeline, 1 its chapter, 2 the slideshow, 3 the playlist, 4 the chapter playlist,
+        // 5 the timeline's override (to a title, over its end action); and whether Pause, and Main, end by themselves.
+        for (from, link, pause_ends, main_ends) in [
+            (0, to_menu.clone(), false, false),
+            (1, to_menu.clone(), false, false),
+            (2, to_menu.clone(), false, false),
+            (1, Link::LastMenu, false, false),
+            (0, to_menu.clone(), true, false),
+            (2, Link::LastMenu, false, true),
+            (3, to_menu.clone(), false, false),
+            (4, to_menu.clone(), false, false),
+            (5, to_menu.clone(), false, false),
+        ] {
+            let timed = |ends: bool| {
+                if ends {
+                    (Some(5), Link::Stop)
+                } else {
+                    (None, Link::NotSet)
+                }
+            };
+            for (id, ends) in [(menu, pause_ends), (main, main_ends)] {
+                let found = project.menu_mut(id).ok_or("menu")?;
+                (found.duration_seconds, found.end_action) = timed(ends);
+            }
+            let timeline = project.timeline_mut(timeline).ok_or("timeline")?;
+            timeline.menu_remote = Link::NotSet;
+            timeline.end_action = if from == 0 { link.clone() } else { Link::Stop };
+            timeline.override_link = (from == 5).then(|| link.clone());
+            timeline.chapters.first_mut().ok_or("chapter")?.end_action = if from == 1 {
+                link.clone()
+            } else {
+                Link::NotSet
+            };
+            let slideshow = project.slideshows.get_mut(&show).ok_or("slideshow")?;
+            slideshow.end_action = if from == 2 { link.clone() } else { Link::Stop };
+            slideshow.menu_remote = Link::NotSet;
+            project
+                .playlists
+                .get_mut(&list)
+                .ok_or("playlist")?
+                .end_action = if from == 3 { link.clone() } else { Link::Stop };
+            project
+                .chapter_playlists
+                .get_mut(&chapters)
+                .ok_or("chapter playlist")?
+                .end_action = if from == 4 { link.clone() } else { Link::Stop };
+            found.push(has_warning_code(
+                &problems_for(&project),
+                "resumeUnreachable",
+            ));
+        }
+        assert_eq!(
+            found,
+            [false, false, false, false, true, true, true, true, true]
+        );
+        Ok(())
+    }
 
     /// M6.529: Resume on a DVD menu that no title's Menu button nor the Title button shows does nothing: a warning,
     /// gone once a title's menu remote shows it. On a Blu-ray a pop-up resumes, and so does the menu the Top Menu

@@ -22,26 +22,34 @@ use disccraft_udf::tree::{
 };
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Condvar, Mutex, PoisonError};
 use std::time::Instant;
 
-/// M6.1447: the user operations a Blu-ray's UO mask table prohibits (a playlist imported before a menu).
-pub use disccraft_bd::prohibited_by;
+/// M6.1671: what follows a step's name while its video is encoded again to keep to its bit rate.
+pub use disccraft_bd::STEP_AGAIN;
 use disccraft_bd::{BdBuildReport, build_bdmv_for_image, build_bdmv_with};
 /// A Blu-ray menu's pages built as one interactive composition (M10.26), for the preview.
 /// A pop-up menu's pages built as one composition over the title (GitHub issue #13), for the preview.
 pub use disccraft_bd::{PAGE_PICTURE_BUTTON, menu_page_groups, popup_page_groups};
+/// M6.1447: the user operations a Blu-ray's UO mask table prohibits (a playlist imported before a menu).
+pub use disccraft_bd::{prohibited_by, uo_mask};
 /// M6.1348: the frames of black a chapter past the end of the rest of a title gets (the timeline shows them too).
 pub use disccraft_dvd::CHAPTER_TAIL_FRAMES;
 /// M6.1300: what of a slideshow is rendered ([`rendered_slideshows`]).
 pub use disccraft_dvd::RenderedShow;
 pub use disccraft_dvd::TranscodeStatus;
+/// M6.1673: closes the media files kept open in a folder (the project preview's cache): see
+/// `disccraft_transcode::close_media_in`.
+pub use disccraft_dvd::close_media_in;
 /// M6.1415: whether a file is film, if that is known without reading it (for `asset_timecode_rate_by`).
 pub use disccraft_dvd::known_film;
 /// How long one play of a moving menu is on the disc (the preview plays its sound that long).
 pub use disccraft_dvd::menu_play_seconds;
 /// Whether the titles play pictures of a video that are of another kind than its first ones (why it is transcoded).
 pub use disccraft_dvd::plays_other_kinds;
+/// M6.1661: how many frames a sound lasts in its title, as Encore CS6 counts them (the screen shows a timeline of sound
+/// that long).
+pub use disccraft_dvd::sound_frames_at;
 /// M6.1354: whether a timeline's subtitles need five frames between them (Fix Gaps), the frames they are counted in, and
 /// the gaps that are less.
 pub use disccraft_dvd::streams::{
@@ -49,8 +57,16 @@ pub use disccraft_dvd::streams::{
 };
 /// Whether a video asset would fit a Blu-ray title in a format as it is (for a format being chosen).
 pub use disccraft_dvd::video_fits_bluray_as;
+/// M6.1674: whether it would but for its pictures changing on the way (which only then is looked for).
+pub use disccraft_dvd::video_fits_bluray_but_for_kinds;
 /// Whether a video asset would fit a disc of a kind as it is (for the column of the other kind of disc).
 pub use disccraft_dvd::video_fits_disc;
+/// M6.1416: whether a media file is open (its length known), opening it on a thread of its own, and whether it is still
+/// being opened so: the window makes a timeline of it once it is. M6.1660: what the window asks of a file's headers, asked
+/// ahead of it on a thread of its own, and whether it is open as media (told without reading it).
+pub use disccraft_dvd::{
+    Ahead, ask_ahead, asked_ahead, asking_ahead, media_open, probe_ready, warm, warming,
+};
 /// The usual target and peak bitrate (kbit/s) of HD video, MPEG-2 or H.264 (the New Project dialog says them).
 pub use disccraft_dvd::{
     BdBuffer, BdLongGop, BdMisfit, BdMismatch, BdVideoFormat, bd_misfit, bd_mismatch,
@@ -106,9 +122,8 @@ pub use disccraft_dvd::{
 /// M6.1412: an asset's titles' Blu-ray format from what the window keeps of the files, which it does not read (M6.1414: and
 /// of the titles' clips).
 pub use disccraft_dvd::{format_of_its_own, known_file_format, titles_clips_behind};
-/// M6.1416: whether a media file is open (its length known), opening it on a thread of its own, and whether it is still
-/// being opened so: the window makes a timeline of it once it is.
-pub use disccraft_dvd::{probe_ready, warm, warming};
+/// M6.1663: whether reading a file failed after a moment (an edit put off waits for it no more).
+pub use disccraft_dvd::{reading_failed_since, reading_failures};
 /// M6.1283: the parts of a slideshow's transitions as the build draws them (the preview draws them the same way).
 pub use disccraft_dvd::{slide_transition, slide_transition_options, slide_transitions};
 
@@ -121,7 +136,15 @@ pub fn transcode_status(
     cache_dir: Option<&Path>,
 ) -> std::collections::BTreeMap<disccraft_project::AssetId, TranscodeStatus> {
     let _joined = disccraft_dvd::sync_media_choices(project);
-    let mut all = disccraft_dvd::transcode_status(project, cache_dir);
+    // M6.1636: of what the build made, at the rates it works out ([`as_rated`]; M6.1633: they had a Blu-ray's parental
+    // versions alone). The project's own assets (a transcode located with its sound has the sound as another).
+    let rated = match cache_dir {
+        Some(_) => as_rated(project),
+        None => std::borrow::Cow::Borrowed(project),
+    };
+    let rated = rated.as_ref();
+    let mut all = disccraft_dvd::transcode_status(rated, cache_dir);
+    all.retain(|asset, _| project.assets.contains_key(asset));
     // HD, or SD H.264 (M10.41), or (M6.1321) video an SD disc keeps HD: the Blu-ray build's own encodes.
     if let Some(cache) = cache_dir {
         for (asset, status) in &mut all {
@@ -129,9 +152,9 @@ pub fn transcode_status(
                 .assets
                 .get(asset)
                 .is_some_and(|asset| asset.kind == disccraft_project::AssetKind::Video)
-                && disccraft_dvd::encodes_asset(project, *asset);
+                && disccraft_dvd::encodes_asset(rated, *asset);
             if video && *status == TranscodeStatus::Untranscoded {
-                if disccraft_bd::hd_transcoded(project, cache, *asset) {
+                if disccraft_bd::hd_transcoded(rated, cache, *asset) {
                     *status = TranscodeStatus::Transcoded;
                 }
             } else if video && *status == TranscodeStatus::Transcoded {
@@ -181,12 +204,14 @@ pub fn disc_video(
         return Some((PathBuf::from(&located.video), DiscVideoStart::File));
     }
     let _joined = disccraft_dvd::sync_media_choices(project);
+    // (M6.1636: at the rates the build works out, [`as_rated`].)
+    let rated = as_rated(project);
     // (M6.1321: and an HD title of an SD Blu-ray.)
     if disccraft_dvd::encodes_title(project, project.timeline(timeline)?) {
-        return disccraft_bd::hd_clip_video(project, cache_dir, timeline, clip)
+        return disccraft_bd::hd_clip_video(&rated, cache_dir, timeline, clip)
             .map(|es| (es, DiscVideoStart::InPoint));
     }
-    disccraft_dvd::transcoded_video(project, cache_dir, asset)
+    disccraft_dvd::transcoded_video(&rated, cache_dir, asset)
         .map(|path| (path, DiscVideoStart::File))
 }
 
@@ -199,6 +224,32 @@ fn for_build(project: &Project) -> Result<(Project, Vec<LeftOff>), String> {
         // A title of several clips without audio tracks plays its clips' own sound (M6.378).
         .map(|(located, left)| (disccraft_dvd::with_clip_sounds(&located), left))
         .map_err(|error| error.to_string())
+}
+
+/// M6.1636: `project` as its build works the rates of its titles out of it: as the build sees it ([`for_build`]: the
+/// buttons' transitions as hidden titles, without what is left off), with a Blu-ray's versions of the titles whose chapters
+/// have parental alternatives ([`with_parental`]). What is looked for in the build's cache is looked for so: the transcode
+/// status, the Project Preview's disc video, Revert to Original, the slideshows' render and whether they are rendered, and
+/// the room a build asks for. They looked at the project as it is, whose titles had the room the hidden ones take: of a disc
+/// that the hidden titles made tight, the build's encodes were not found (Revert to Original took none away, the preview
+/// played the footage), a Blu-ray's build rendered its slideshows again, and the room asked for was that of the titles
+/// alone. `project` itself when the build cannot see it (the build says why).
+fn as_rated(project: &Project) -> std::borrow::Cow<'_, Project> {
+    for_build(project).map_or(std::borrow::Cow::Borrowed(project), |(disc, _)| {
+        std::borrow::Cow::Owned(with_parental(disc))
+    })
+}
+
+/// M6.1636: `project` with the hidden titles a Blu-ray's build adds for the versions of its titles whose chapters have
+/// parental alternatives (`disccraft_dvd::with_parental_titles`, M6.1633), as their rates are counted; `project` as it is
+/// without them, and when they cannot be made (the build says why).
+fn with_parental(project: Project) -> Project {
+    let parental = project.settings.kind == DiscKind::BluRay
+        && (project.timelines.values()).any(|timeline| !timeline.parental_chapters.is_empty());
+    if !parental {
+        return project;
+    }
+    disccraft_dvd::with_parental_titles(project.clone()).unwrap_or(project)
 }
 
 /// The project for a job on one item of it: as the build sees it, so that the build takes what the job makes; the whole of
@@ -236,7 +287,11 @@ fn plays(project: &Project, asset: disccraft_project::AssetId) -> bool {
     project.timelines.values().any(|timeline| {
         timeline.video == asset
             || timeline.more_video.contains(&asset)
-            || timeline.audio.iter().any(|track| track.asset == asset)
+            // (M6.1662: any clip of an audio track, not only its first.)
+            || timeline
+                .audio
+                .iter()
+                .any(|track| track.assets().any(|played| played == asset))
     })
 }
 use disccraft_project::{BD_ROOT_NAMES, DiscKind, Problem, Project, Severity};
@@ -336,6 +391,11 @@ pub struct BuildReport {
 /// M6.1569: the code of the [`BuildReport::warnings`] of a disc that came out larger than the one the project is for.
 pub const DISC_TOO_LARGE: &str = "discTooLarge";
 
+/// M6.1679: the code of the [`BuildReport::warnings`] of a clip's video that came out over its bit rate and was not
+/// converted again to keep to it, as the cache's drive had no room for another copy of it (`timeline N "clip" came out
+/// at …`: [`disccraft_bd::KeptOver`]).
+pub const VIDEO_KEPT_OVER: &str = "videoKeptOver";
+
 /// M6.1569: what a build says at its end when the disc it made takes `bytes` as it is written, its file system and its
 /// layers' padding too, and the project's disc holds fewer. Only the estimate was held against the capacity: one that
 /// counted too little made a disc that could not be written, and nothing said so before the writing. The disc is made all
@@ -372,10 +432,68 @@ fn rom_file_bytes(rom: &TreeContent) -> u64 {
 
 /// Asks the transcodes of the running build or Transcode Now to stop (Encore's Progress panel ▸ Stop). The job
 /// ends with an error that [`was_stopped`] tells from a failure; what it had transcoded so far stays in the cache.
+/// M6.1631: the request is the running jobs', and ends with them: with none running it does nothing. (It stayed asked
+/// until the next job began, and stopped meanwhile what codes or converts without a job: the estimate's menus whose
+/// still picture plays under a sound coded nothing until then.)
 pub fn request_stop() {
+    let mut jobs = JOBS.lock().unwrap_or_else(PoisonError::into_inner);
+    if jobs.running == 0 {
+        return;
+    }
+    jobs.asked = true;
     disccraft_dvd::request_stop();
     // An image that is being written stops at its next chunk (M6.278).
     disccraft_udf::request_cancel();
+}
+
+/// M6.1631: the builds, Transcode Nows and Renders that run: how many, and whether they are asked to stop
+/// ([`request_stop`]).
+struct Jobs {
+    running: usize,
+    asked: bool,
+}
+
+/// The jobs that run.
+static JOBS: Mutex<Jobs> = Mutex::new(Jobs {
+    running: 0,
+    asked: false,
+});
+/// Told when one of them ends.
+static JOB_ENDED: Condvar = Condvar::new();
+
+/// M6.1631: a build, Transcode Now or Render that runs: the stop asked of it ends when it does, with the others that
+/// run with it. One begun while the ones that run are asked to stop waits until they have ended: the request is not
+/// taken back from under them (they would run on), nor does it stop the new one.
+pub(crate) struct Job;
+
+impl Job {
+    /// The job begins, once the ones that are asked to stop have ended.
+    pub(crate) fn begin() -> Self {
+        let mut jobs = JOBS.lock().unwrap_or_else(PoisonError::into_inner);
+        while jobs.running > 0 && jobs.asked {
+            jobs = JOB_ENDED.wait(jobs).unwrap_or_else(PoisonError::into_inner);
+        }
+        if jobs.running == 0 {
+            // (Nor does a request made by other means than [`request_stop`] stop it.)
+            disccraft_dvd::clear_stop();
+            disccraft_udf::clear_cancel();
+        }
+        jobs.running = jobs.running.saturating_add(1);
+        Self
+    }
+}
+
+impl Drop for Job {
+    fn drop(&mut self) {
+        let mut jobs = JOBS.lock().unwrap_or_else(PoisonError::into_inner);
+        jobs.running = jobs.running.saturating_sub(1);
+        if jobs.running == 0 {
+            jobs.asked = false;
+            disccraft_dvd::clear_stop();
+            disccraft_udf::clear_cancel();
+        }
+        JOB_ENDED.notify_all();
+    }
 }
 
 /// Whether `error` (of [`build`], [`build_with_progress`] or [`transcode_now`]) says the job was stopped.
@@ -570,11 +688,18 @@ impl CacheInUse {
 
 impl Drop for CacheInUse {
     fn drop(&mut self) {
-        {
+        let last = {
             let mut in_use = locked(&CACHES_IN_USE);
             if let Some(at) = in_use.iter().position(|dir| *dir == self.0) {
                 let _ = in_use.swap_remove(at);
             }
+            !in_use.contains(&self.0)
+        };
+        // M6.1673: the files of the cache that the jobs opened are closed when the last of them ends: the folder (and the
+        // output folder a project not saved yet has it in) could not be moved, renamed or deleted on Windows until
+        // DiscCraft quit.
+        if last {
+            disccraft_dvd::close_media_in(&self.0);
         }
         make_waiting_moves();
     }
@@ -622,8 +747,10 @@ fn make_waiting_moves() {
 }
 
 /// Renames the folder `from` to `to`, making `to`'s parent. M6.1189: again while another program reads a file in it for
-/// a moment (Windows renames no folder with a file open in it, however it was opened).
+/// a moment (Windows renames no folder with a file open in it, however it was opened). M6.1673: the files in it that
+/// DiscCraft keeps open to read them again are closed first (what still reads one keeps it until it is done).
 fn move_folder(from: &Path, to: &Path) -> bool {
+    disccraft_dvd::close_media_in(from);
     to.parent()
         .is_none_or(|parent| std::fs::create_dir_all(parent).is_ok())
         && disccraft_project::rename(from, to).is_ok()
@@ -821,8 +948,7 @@ pub fn transcode_now(
     progress: &mut dyn FnMut(&str, f32),
 ) -> Result<(), String> {
     let _lets_go = LetsGoOfPictures;
-    disccraft_dvd::clear_stop();
-    disccraft_udf::clear_cancel();
+    let _job = Job::begin();
     let _joined = disccraft_dvd::sync_media_choices(project);
     let expanded = for_job(project, |disc, _| {
         only.is_some_and(|asset| !plays(disc, asset))
@@ -892,11 +1018,15 @@ pub fn rendered_slideshows(
     let Ok((disc, left)) = for_build(project) else {
         return found;
     };
-    let rendered = |project: &Project| match project.settings.kind {
-        DiscKind::Dvd => disccraft_dvd::rendered_slideshows(project, &cache),
-        DiscKind::BluRay => disccraft_bd::rendered_slideshows(project, &cache),
+    // (M6.1636: at the rates the build works out, with a Blu-ray's parental versions too: [`as_rated`].)
+    let rendered = |project: Project| {
+        let project = with_parental(project);
+        match project.settings.kind {
+            DiscKind::Dvd => disccraft_dvd::rendered_slideshows(&project, &cache),
+            DiscKind::BluRay => disccraft_bd::rendered_slideshows(&project, &cache),
+        }
     };
-    found.extend(rendered(&disc));
+    found.extend(rendered(disc));
     let alone: Vec<u64> = found
         .keys()
         .copied()
@@ -905,7 +1035,7 @@ pub fn rendered_slideshows(
     if !alone.is_empty()
         && let Ok(whole) = for_job(project, |_, _| true)
     {
-        let mut whole = rendered(&whole);
+        let mut whole = rendered(whole);
         for show in alone {
             if let Some(rendered) = whole.remove(&show) {
                 found.insert(show, rendered);
@@ -931,16 +1061,22 @@ pub fn render(
     if what == Render::Project {
         return transcode_now(project, options, None, progress).map(|()| 0);
     }
-    disccraft_dvd::clear_stop();
-    disccraft_udf::clear_cancel();
+    let _job = Job::begin();
     let _joined = disccraft_dvd::sync_media_choices(project);
     let expanded = for_job(project, |_, left| match what {
         Render::Project => false,
         Render::MotionMenus(only) => only.is_some_and(|menu| menu_left_off(left, menu)),
         Render::Slideshows(only) => only.is_some_and(|show| slideshow_left_off(left, show)),
     })?;
+    // M6.1676: the project as the project preview finds its motion menus ([`rendered_motion_menu`]).
+    let previewed = expanded.clone();
+    // M6.1636: at the rates its build works out, with a Blu-ray's parental versions ([`as_rated`]): its build took no
+    // slideshow rendered for a disc they made tight.
+    let expanded = with_parental(expanded);
     let cache = ready_cache(options);
     let _in_use = CacheInUse::new(&cache);
+    // M6.1676: the menus it makes are named in the cache by that project too (it is another with parental versions).
+    let _preview_names = disccraft_dvd::PreviewNames::of(previewed, &cache);
     match what {
         Render::Project => Ok(0),
         Render::MotionMenus(only) => match expanded.settings.kind {
@@ -973,10 +1109,20 @@ pub fn revert_to_original(
     asset: disccraft_project::AssetId,
 ) -> Result<usize, String> {
     let cache = cache_dir(options);
+    // (M6.1636: what the build made, at the rates it works out: [`as_rated`]. Of a video whose transcoded file is located,
+    // what was made of its own file, as before: the build has the located file in its place.)
+    let located = (project.assets.get(&asset))
+        .and_then(|found| found.located(project.settings.kind))
+        .is_some_and(|located| Path::new(&located.video).is_file());
+    let rated = if located {
+        std::borrow::Cow::Borrowed(project)
+    } else {
+        as_rated(project)
+    };
     match project.settings.kind {
-        DiscKind::Dvd => disccraft_dvd::revert_transcodes(project, &cache, asset)
+        DiscKind::Dvd => disccraft_dvd::revert_transcodes(&rated, &cache, asset)
             .map_err(|error| error.to_string()),
-        DiscKind::BluRay => disccraft_bd::revert_transcodes(project, &cache, asset)
+        DiscKind::BluRay => disccraft_bd::revert_transcodes(&rated, &cache, asset)
             .map_err(|error| error.to_string()),
     }
 }
@@ -993,13 +1139,15 @@ pub fn build_with_progress(
 ) -> Result<BuildReport, String> {
     let _lets_go = LetsGoOfPictures;
     let started = Instant::now();
-    disccraft_dvd::clear_stop();
-    disccraft_udf::clear_cancel();
+    let _job = Job::begin();
     // M6.1616: the keys of the rates the build works out, and what they take off, for a disc that comes out too large.
     let _fit_watch = disccraft_dvd::FitWatch::new();
+    let _ = layer::too_large_image();
     let asked = project;
     let _joined = disccraft_dvd::sync_media_choices(project);
     let (mut expanded, left_off) = for_build(project)?;
+    // M6.1676: the project as the project preview finds its motion menus ([`rendered_motion_menu`]).
+    let previewed = expanded.clone();
     if expanded.settings.audio_language.is_none() {
         expanded
             .settings
@@ -1008,6 +1156,9 @@ pub fn build_with_progress(
     }
     let cache = ready_cache(options);
     let _in_use = CacheInUse::new(&cache);
+    // M6.1676: the motion menus it makes are named in its cache by that project too: the preview did not find them once
+    // the build gave the audio a language, or a timeline of sound alone black.
+    let _preview_names = disccraft_dvd::PreviewNames::of(previewed, &cache);
     // M6.1499: another build that writes the same disc now stops this one; what builds that ended with their program left
     // half made in the cache goes.
     let _writing = writing::Writing::take(options, None)?;
@@ -1041,6 +1192,21 @@ pub fn build_with_progress(
                 watched.told(error)
             }
         });
+    // M6.1633: an image or a DDP image larger than two layers is not made, and so there was no Build Again to Fit (a folder
+    // had it): the lower rates that make the disc fit are worked out as for one that came out larger than the project's,
+    // here (on the build's thread), and kept for its error ([`fit_after`]).
+    if let Err(error) = &built
+        && let Some(bytes) = layer::too_large_image()
+    {
+        let holds = asked
+            .settings
+            .capacity
+            .bytes()
+            .min(two_layer_sectors() * 2048);
+        if let Some(fit) = disccraft_dvd::disc_fit(asked, bytes.saturating_sub(holds)) {
+            keep_fit(error, fit);
+        }
+    }
     if built.is_ok()
         && let Some(tracking) = tracking
     {
@@ -1050,6 +1216,75 @@ pub fn build_with_progress(
         }
     }
     built
+}
+
+/// M6.1633: the lower rates that would make the discs of the builds that stopped as their DVD image is larger than two
+/// layers fit, by the error each ended with, the latest last.
+static STOPPED_FITS: std::sync::Mutex<Vec<(String, disccraft_dvd::DiscFit)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// How many of [`STOPPED_FITS`] are kept (a few builds side by side).
+const STOPPED_FITS_KEPT: usize = 8;
+
+/// M6.1633: keeps `fit` for the build that ended with `error` ([`fit_after`]).
+fn keep_fit(error: &str, fit: disccraft_dvd::DiscFit) {
+    if let Ok(mut kept) = STOPPED_FITS.lock() {
+        kept.retain(|(said, _)| said != error);
+        kept.push((error.to_owned(), fit));
+        let over = kept.len().saturating_sub(STOPPED_FITS_KEPT);
+        kept.drain(..over);
+    }
+}
+
+/// M6.1633: the lower rates that would make the disc of the build that ended with `error` fit, when it ended so as its
+/// DVD image or DDP image came out larger than a dual-layer DVD holds (which cannot be made, M6.1569), worked out as for a
+/// disc that came out larger than the project's ([`BuildReport::fit`]: [`disccraft_dvd::DiscFit::remember`] keeps them for
+/// the next build). `error` may say more after the build's words. `None` for any other error, and where lower rates would
+/// not make it fit.
+#[must_use]
+pub fn fit_after(error: &str) -> Option<disccraft_dvd::DiscFit> {
+    let kept = STOPPED_FITS.lock().ok()?;
+    let mut found = kept.iter().rev();
+    found
+        .find(|(said, _)| error.contains(said.as_str()))
+        .map(|(_, fit)| fit.clone())
+}
+
+/// [`fit_after`] says `fit` of `error` (for the tests of what shows it).
+#[doc(hidden)]
+pub fn keep_fit_for_tests(error: &str, fit: disccraft_dvd::DiscFit) {
+    keep_fit(error, fit);
+}
+
+/// M6.1616: [`build_with_progress`], built again at lower rates when the disc does not fit and they would make it
+/// ([`BuildReport::fit`]; M6.1633: or, of a DVD image larger than two layers, [`fit_after`] its error), at most `most`
+/// times (`build.start`'s `fit`, `disccraft-cli build --fit`). Each plan is kept for the project as it is
+/// ([`disccraft_dvd::DiscFit::remember`]). Returns the last build's report and how many times the disc was built again.
+///
+/// # Errors
+///
+/// The last build's, as [`build_with_progress`] says it.
+pub fn build_to_fit(
+    project: &Project,
+    options: &BuildOptions,
+    most: u64,
+    progress: &mut dyn FnMut(&str, f32),
+) -> Result<(BuildReport, u64), String> {
+    let mut rebuilt = 0;
+    loop {
+        let built = build_with_progress(project, options, progress);
+        let fit = match &built {
+            Ok(report) => report.fit.clone(),
+            Err(error) => fit_after(error),
+        };
+        match fit {
+            Some(fit) if rebuilt < most => {
+                fit.remember();
+                rebuilt += 1;
+            }
+            _ => return built.map(|report| (report, rebuilt)),
+        }
+    }
 }
 
 /// M6.633: a build whose cache is its project's leaves nothing beside the output: the cache earlier builds kept
@@ -1527,6 +1762,12 @@ fn report_from_bd(project: &Project, report: BdBuildReport, started: Instant) ->
                 code: "timelineBitrateTooHigh".to_owned(),
                 message: format!("timeline {} {}", late.timeline.0, late.problem(project)),
             })
+            // M6.1679: and the video kept over its bit rate for want of room.
+            .chain(report.kept_over.iter().map(|kept| Problem {
+                severity: Severity::Warning,
+                code: VIDEO_KEPT_OVER.to_owned(),
+                message: format!("timeline {} {}", kept.timeline.0, kept.problem()),
+            }))
             .collect(),
         other_discs: Vec::new(),
         over_bytes: 0,
@@ -2142,6 +2383,8 @@ mod tests {
         pub(crate) static IMAGES_WRITTEN: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
         /// M6.1483: the sectors a single layer holds for this thread's builds (none: a DVD's).
         pub(crate) static SINGLE_LAYER: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+        /// M6.1633: and two layers (none: a DVD's).
+        pub(crate) static TWO_LAYERS: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
     }
 
     /// `pictures` pictures of a moving pattern in a DVD's MPEG-2.
@@ -2327,6 +2570,121 @@ mod tests {
         }
         SINGLE_LAYER.with(|sectors| sectors.set(None));
         assert!(moved, "no title set had to be moved for the layer break");
+        Ok(())
+    }
+
+    /// M6.1633: a DVD image or DDP image larger than two layers is not made (M6.1569) and had no Build Again to Fit, which
+    /// a folder had: the build that stops there works out the lower rates that make the disc fit, as for a disc that came
+    /// out larger than the project's ([`super::fit_after`] its error, which says the size). Built again at them
+    /// ([`super::build_to_fit`]), the disc is made, as large as two layers at the most; another error has none. A layer
+    /// break set by hand says the size too: it was told to move the break, which no place put right. (Two layers
+    /// of this thread hold fewer sectors than the disc takes at its usual rate, 8 Mbit/s on a disc of room to spare: a
+    /// capacity of a tenth more than it takes, larger than two layers. The video is noise, of which the encoder spends the
+    /// whole rate it is given, as `tests/all/disc_fit.rs` makes it.)
+    #[test]
+    fn an_image_larger_than_two_layers_can_be_built_again_to_fit() -> Result<(), Box<dyn Error>> {
+        use disccraft_project::{Capacity, Link};
+        assert!(super::fit_after("the disc came out at 1 bytes").is_none());
+        let Some(ffmpeg) = disccraft_test_support::ffmpeg() else {
+            disccraft_test_support::skipped("ffmpeg not found: no noise to build");
+            return Ok(());
+        };
+        let movie = disccraft_test_support::fixtures().join("fit_noise_sd.mp4");
+        disccraft_test_support::make_fixture(&movie, |part| {
+            std::process::Command::new(&ffmpeg)
+                .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+                .arg("testsrc2=size=720x480:rate=30000/1001,noise=alls=40:allf=t")
+                .args(["-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000"])
+                .args([
+                    "-t", "10", "-c:v", "libx264", "-crf", "16", "-pix_fmt", "yuv420p",
+                ])
+                .args(["-c:a", "aac", "-shortest"])
+                .arg(part)
+                .status()
+                .is_ok_and(|status| status.success())
+        })?;
+        let dir = disccraft_test_support::TempDir::new("two-layers")?;
+        for output in [OutputKind::Iso, OutputKind::Ddp] {
+            let mut project = Project::default();
+            let asset = project.add_asset(&movie)?;
+            let timeline = project.add_timeline(asset, None)?;
+            project.settings.first_play = Link::Timeline {
+                id: timeline,
+                chapter: 0,
+            };
+            project.settings.capacity = Capacity::Custom { bytes: 50_000_000 };
+            let options = |name: &str| BuildOptions {
+                output,
+                path: dir.join(format!("{output:?}-{name}")),
+                cache: Some(dir.join(format!("{output:?}-cache"))),
+                audio_language: None,
+                project_cache: None,
+            };
+            TWO_LAYERS.with(|sectors| sectors.set(None));
+            let usual = build(&project, &options("usual"))?;
+            assert!(
+                usual.fit.is_none() && usual.warnings.is_empty(),
+                "{usual:?}"
+            );
+            project.settings.capacity = Capacity::Custom {
+                bytes: usual.total_bytes / 10 * 11,
+            };
+            let most = usual.total_bytes / 2048 - 40;
+            TWO_LAYERS.with(|sectors| sectors.set(Some(most)));
+            let Err(error) = build(&project, &options("larger")) else {
+                panic!("{output:?}: an image larger than two layers was made");
+            };
+            assert!(
+                error.contains("more than a dual-layer DVD holds"),
+                "{error}"
+            );
+            let fit = super::fit_after(&error).ok_or("no plan")?;
+            // (What the image takes more than two layers: about the 40 sectors, a DDP image's in whole ECC blocks.)
+            assert!((1..=56 * 2048).contains(&fit.over_bytes), "{fit:?}");
+            assert!(
+                0 < fit.bitrate_after && fit.bitrate_after < fit.bitrate_before,
+                "{fit:?}"
+            );
+            // (And what is said after it.)
+            assert_eq!(
+                super::fit_after(&format!("{error}; and more")),
+                Some(fit.clone())
+            );
+            let (made, rebuilt) =
+                super::build_to_fit(&project, &options("fitted"), 2, &mut |_, _| {})?;
+            assert_eq!(rebuilt, 1, "{made:?}");
+            assert!(made.total_bytes <= most * 2048, "{made:?}");
+            assert!(made.fitted_bytes > 0 && made.fit.is_none(), "{made:?}");
+            assert!(disccraft_dvd::forget_fit(&project));
+        }
+        let mut project = Project::default();
+        let asset = project.add_asset(&movie)?;
+        let timeline = project.add_timeline(asset, None)?;
+        project.settings.first_play = Link::Timeline {
+            id: timeline,
+            chapter: 0,
+        };
+        project.settings.capacity = Capacity::Dvd9;
+        project.settings.layer_break = Some(disccraft_project::LayerBreakPoint {
+            timeline,
+            time: disccraft_project::Tick(5 * 254_016_000_000),
+        });
+        TWO_LAYERS.with(|sectors| sectors.set(Some(1_000)));
+        let options = BuildOptions {
+            output: OutputKind::Iso,
+            path: dir.join("by-hand.iso"),
+            cache: Some(dir.join("Iso-cache")),
+            audio_language: None,
+            project_cache: None,
+        };
+        let Err(error) = build(&project, &options) else {
+            panic!("an image larger than two layers was made with its layer break set by hand");
+        };
+        assert!(
+            error.contains("more than a dual-layer DVD holds"),
+            "{error}"
+        );
+        TWO_LAYERS.with(|sectors| sectors.set(None));
         Ok(())
     }
 
@@ -3083,6 +3441,16 @@ fn single_layer_sectors() -> u32 {
 
 /// Largest layer-0 size of a dual-layer DVD±R in sectors.
 pub const LAYER0_MAX_SECTORS: u32 = 2_086_912;
+
+/// The sectors a dual-layer DVD holds (two layers of [`LAYER0_MAX_SECTORS`]), which a test of this crate may make fewer
+/// (M6.1633: a small disc larger than two layers).
+fn two_layer_sectors() -> u64 {
+    #[cfg(test)]
+    if let Some(sectors) = tests::TWO_LAYERS.with(std::cell::Cell::get) {
+        return sectors;
+    }
+    u64::from(LAYER0_MAX_SECTORS) * 2
+}
 
 /// Choose the layer break of a dual-layer image: the smallest cell start that keeps layer 0 at least as large as layer 1
 /// (break ≥ half of the image) and fits layer 0. `cell_starts` are absolute image sectors.

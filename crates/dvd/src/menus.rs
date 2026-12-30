@@ -31,6 +31,7 @@ use crate::thumbnails::{pictures, still_thumbnails};
 use crate::{DvdError, vm_commands};
 
 mod hd_cache;
+mod made;
 #[cfg(test)]
 mod pinned;
 mod play;
@@ -47,7 +48,7 @@ pub(crate) use room::{plays, sound_seconds, vob_bits};
 use run::Run;
 pub use shown::{MenuTimes, menu_plays_again, menu_times};
 pub use sources::{MenuBytes, MenuSound};
-pub(crate) use still_size::{StillVideo, still_video};
+pub(crate) use still_size::{StillVideo, still_videos};
 pub(crate) use still_size::{
     still_worked_out as still_menus_worked_out, working_out as still_menus_working_out,
     working_out_for as still_menu_working_out_for,
@@ -471,14 +472,14 @@ fn build_motion_menu_vob(
             built => return built,
         }
     }
-    let data = encode_run(context, menu, run)?;
+    let data = encode_run(context, menu, run, &play.first)?;
     input.build(context, menu, (&data, audio.as_ref()), back_to, sink)
 }
 
 /// How often the plays of `menu` are on a disc of `kind`, whose one play has `frames` at `rate`; `ends`: whether it goes on
 /// to something after the last of them.
 fn run_of(kind: DiscKind, (menu, ends): (&Menu, bool), frames: u64, rate: (u32, u32)) -> Run {
-    let loops = match menu.effective_loops() {
+    let loops = match menu.effective_plays() {
         disccraft_project::MenuLoops::Times(_) if !ends => disccraft_project::MenuLoops::Forever,
         loops => loops,
     };
@@ -515,7 +516,8 @@ pub(crate) fn seconds_on_disc(project: &Project, menu: &Menu, seconds: f64) -> f
 /// ([`encode_motion_menu`], [`encode_hd_motion_menu`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ClipPlays {
-    /// How often the clip plays: [`disccraft_project::MenuLoops::Times`] before the menu's end action.
+    /// How often the clip plays: [`disccraft_project::MenuLoops::Times`] in all (the first play too) before the menu's
+    /// end action.
     pub loops: disccraft_project::MenuLoops,
     /// Whether it plays from a mark within it after the first time: its `loop_start`.
     pub from_mark: bool,
@@ -550,45 +552,261 @@ fn run_sound(
         .map_err(|err| mux_menu_error(menu, err))
 }
 
-/// The video of all the plays of `menu` in `run`, coded as one and kept in the cache beside the one play.
-fn encode_run(context: &MenuContext<'_>, menu: &Menu, run: Run) -> Result<MenuBytes, DvdError> {
+/// The video of all the plays of `menu` in `run`, coded as one and kept in the cache beside the one play; `first`: the
+/// play's first picture drawn.
+fn encode_run(
+    context: &MenuContext<'_>,
+    menu: &Menu,
+    run: Run,
+    first: &RenderedMenu,
+) -> Result<MenuBytes, DvdError> {
     let source = motion_source(context.project, menu)?;
     let format = PlayFormat::Dvd(transcode_standard(context.standard));
     let play = Play::open(context.project, menu, source, format);
     let pieces: Vec<_> = run.pieces().collect();
-    coded_video(context, (menu, Some(run)), &play, &pieces, run.gop_starts())
+    coded_video(
+        context,
+        (menu, Some(run)),
+        (&play, first),
+        &pieces,
+        run.gop_starts(),
+    )
 }
 
 /// The MPEG-2 video of the `pieces` of `play`, one play of `menu` or all those of a run, with a GOP starting on the frames
-/// `gop_starts` of it: from the cache, or made and kept there.
+/// `gop_starts` of it: from the cache, or made and kept there. `first`: the play's first picture drawn. M6.1672: kept by
+/// what it is made of ([`made`]), which the name of the project's menu points to.
 fn coded_video(
     context: &MenuContext<'_>,
     (menu, run): (&Menu, Option<Run>),
-    play: &Play<'_>,
+    (play, first): (&Play<'_>, &RenderedMenu),
     pieces: &[Range<u64>],
     gop_starts: Vec<u64>,
 ) -> Result<MenuBytes, DvdError> {
-    let cached = motion_cache_path(context, menu, run);
-    if let Some(kept) = cached.as_ref().and_then(kept_video) {
+    let cache_dir = context.cache_dir;
+    let pointer = motion_pointer(context, menu, None, run);
+    let pointed = pointer.as_deref().and_then(made::pointed_to);
+    let for_preview =
+        |made| point_for_preview(context, (menu, None, run), pointer.as_deref(), made);
+    if let Some((made, kept)) =
+        pointed.and_then(|made| Some((made, kept_video(&made_paths(cache_dir, made))?)))
+    {
+        for_preview(made);
         return Ok(kept);
     }
-    let part = part_file(context, menu)?;
+    // One kept by an earlier version under the name of the project's menu.
+    let earlier = motion_cache_path(context, menu, run);
+    if let Some((earlier, kept)) = earlier
+        .as_ref()
+        .and_then(|earlier| Some((earlier, kept_video(earlier)?)))
+    {
+        // M6.1691: named by what it is made of too, as the build now names what it makes, so that the name of the
+        // project's menu and the preview's point to it.
+        let made = context.play(menu).ok().and_then(|found| {
+            let standard = transcode_standard(context.standard);
+            let coding = play
+                .dvd_coding((standard, found.rates), &gop_starts, MOTION_CACHE_VERSION)
+                .ok()?;
+            let frames: u64 = pieces.iter().map(|piece| piece.end - piece.start).sum();
+            let made = made::Made {
+                probe: made::probe(&coding, frames, &first.rgb),
+                whole: play.made_of(&coding, pieces, false).ok()?.whole(),
+            };
+            let (video, marker) = made_paths(cache_dir, made);
+            if !(video.is_file() && marker.is_file()) {
+                link_or_copy(&earlier.0, &video).ok()?;
+                std::fs::write(&marker, b"ok").ok()?;
+            }
+            Some(made)
+        });
+        if let Some(made) = made {
+            if let Some(pointer) = &pointer {
+                made::point(pointer, made);
+            }
+            for_preview(made);
+        }
+        return Ok(kept);
+    }
     let rates = context.play(menu)?.rates;
     let standard = transcode_standard(context.standard);
-    let made = write_video(&part, &mut |write| {
-        play.dvd_video((standard, rates), pieces, &gop_starts, write)
+    let coding = play
+        .dvd_coding((standard, rates), &gop_starts, MOTION_CACHE_VERSION)
+        .map_err(|err| unsupported_menu(menu, err))?;
+    let frames: u64 = pieces.iter().map(|piece| piece.end - piece.start).sum();
+    let probe = made::probe(&coding, frames, &first.rgb);
+    let kept = made::kept_of(cache_dir, "motion-", probe);
+    if !kept.is_empty() {
+        let found = play
+            .made_of(&coding, pieces, false)
+            .map_err(|err| unsupported_menu(menu, err))?;
+        let made = made::Made {
+            probe,
+            whole: found.whole(),
+        };
+        if kept.contains(&made.whole)
+            && let Some(video) = kept_video(&made_paths(cache_dir, made))
+        {
+            if let Some(pointer) = &pointer {
+                made::point(pointer, made);
+            }
+            for_preview(made);
+            return Ok(video);
+        }
+    }
+    let part = part_file(context, menu)?;
+    let mut made_of = made::MadeOf::new(&coding);
+    let written = write_video(&part, &mut |write| {
+        play.dvd_video((standard, rates), pieces, &gop_starts, &mut made_of, write)
     });
-    if let Err(err) = made {
+    if let Err(err) = written {
         let _ = std::fs::remove_file(&part);
         return Err(unsupported_menu(menu, err));
     }
     // (A cache that cannot be written only means the next build encodes it again.)
-    match &cached {
-        Some((video, marker)) if disccraft_project::finish_file(&part, video).is_ok() => {
-            let _ = std::fs::write(marker, b"ok");
-            sources::in_file(video)
+    let made = (made_of.pictures() == frames).then(|| made::Made {
+        probe,
+        whole: made_of.whole(),
+    });
+    match made.map(|made| (made, made_paths(cache_dir, made))) {
+        Some((made, (video, marker))) if disccraft_project::finish_file(&part, &video).is_ok() => {
+            if std::fs::write(&marker, b"ok").is_ok() {
+                if let Some(pointer) = &pointer {
+                    made::point(pointer, made);
+                }
+                for_preview(made);
+            }
+            sources::in_file(&video)
         }
         _ => sources::in_passing_file(part),
+    }
+}
+
+/// M6.1672: the video of a DVD's play `made` of what it is made of in `cache_dir`, and its marker.
+fn made_paths(cache_dir: &Path, made: made::Made) -> (PathBuf, PathBuf) {
+    let name = made.name("motion-");
+    (
+        crate::cache::file(cache_dir, &format!("{name}.m2v")),
+        crate::cache::file(cache_dir, &format!("{name}.ok")),
+    )
+}
+
+/// M6.1691: puts the file `from` also at `to`: a hard link, else a copy written whole under another name first.
+fn link_or_copy(from: &Path, to: &Path) -> std::io::Result<()> {
+    if std::fs::hard_link(from, to).is_ok() {
+        return Ok(());
+    }
+    let part = disccraft_project::part_of(to);
+    let copied = std::fs::copy(from, &part).and_then(|_| disccraft_project::finish_file(&part, to));
+    if copied.is_err() {
+        let _ = std::fs::remove_file(&part);
+    }
+    copied.map(|_| ())
+}
+
+/// M6.1672: the file that points from the name of one play of `menu` of the whole project ([`motion_cache_key`]; of a
+/// disc with HD menus encoded with `hd`), or of all the plays of `run`, to the play it is made of.
+fn motion_pointer(
+    context: &MenuContext<'_>,
+    menu: &Menu,
+    hd: Option<&disccraft_transcode::hd::HdOptions>,
+    run: Option<Run>,
+) -> Option<PathBuf> {
+    let key = motion_cache_key(context, menu, hd)?;
+    let prefix = if hd.is_some() {
+        "motion-hd-"
+    } else {
+        "motion-"
+    };
+    Some(crate::cache::file(
+        context.cache_dir,
+        &format!("{prefix}{key:016x}{}.made", run_name(run)),
+    ))
+}
+
+/// M6.1676: the projects the project preview names the motion menus by, each with the cache folder of the job that
+/// gave it, while it runs ([`PreviewNames`]).
+static PREVIEW_NAMES: std::sync::Mutex<Vec<(u64, PathBuf, std::sync::Arc<Project>)>> =
+    std::sync::Mutex::new(Vec::new());
+static NEXT_PREVIEW_NAMES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn preview_names() -> std::sync::MutexGuard<'static, Vec<(u64, PathBuf, std::sync::Arc<Project>)>> {
+    PREVIEW_NAMES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// M6.1676: while it lives, each motion menu (and each menu whose still picture plays under a sound) that a build or
+/// render with the cache `cache_dir` makes or takes from it is named in it by `project` too: the project as the
+/// project preview looks for it ([`rendered_motion_menu`], [`rendered_hd_motion_menu`]). The build makes the menus of
+/// the project as it builds it, with a black video for each timeline of sound alone (made in the cache), the language
+/// the window gives the audio and a Blu-ray's parental versions of its titles, which the preview cannot work out without
+/// making that black: it did not find them, said that the menu was not rendered and showed it standing still (since the
+/// language was given, M13.8, and the black, M6.1335). (Kept for the cache folder, not the thread: a Blu-ray's menus are
+/// made side by side. While jobs with other projects use the same cache, none is named.)
+#[must_use]
+pub struct PreviewNames(u64);
+
+impl PreviewNames {
+    /// The menus made in `cache_dir` are named by `project` too, until this goes.
+    pub fn of(project: Project, cache_dir: &Path) -> Self {
+        let id = NEXT_PREVIEW_NAMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = crate::cache::comparable(cache_dir);
+        preview_names().push((id, dir, std::sync::Arc::new(project)));
+        Self(id)
+    }
+}
+
+impl Drop for PreviewNames {
+    fn drop(&mut self) {
+        let mut names = preview_names();
+        if let Some(at) = names.iter().position(|(id, ..)| *id == self.0) {
+            let _ = names.swap_remove(at);
+        }
+    }
+}
+
+/// M6.1676: points the name the project preview gives `menu` ([`PreviewNames`]; of a disc with HD menus encoded with
+/// `hd`) to the play `made`, when it is another than `pointer`, the menu's name in the project it is made of. (The
+/// preview plays one play: not the plays a run makes together.)
+fn point_for_preview(
+    context: &MenuContext<'_>,
+    (menu, hd, run): (
+        &Menu,
+        Option<&disccraft_transcode::hd::HdOptions>,
+        Option<Run>,
+    ),
+    pointer: Option<&Path>,
+    made: made::Made,
+) {
+    if run.is_some() {
+        return;
+    }
+    let project = {
+        let names = preview_names();
+        if names.is_empty() {
+            return;
+        }
+        let dir = crate::cache::comparable(context.cache_dir);
+        let mut named = names
+            .iter()
+            .filter(|(_, at, _)| *at == dir)
+            .map(|(.., project)| project);
+        let Some(project) = named.next() else {
+            return;
+        };
+        if named.any(|other| other != project) {
+            return;
+        }
+        std::sync::Arc::clone(project)
+    };
+    let Some(found) = project.menu(menu.id) else {
+        return;
+    };
+    let other = MenuContext::new(&project, context.cache_dir);
+    if let Some(path) =
+        motion_pointer(&other, found, hd, None).filter(|path| Some(path.as_path()) != pointer)
+    {
+        made::point(&path, made);
     }
 }
 
@@ -776,7 +994,7 @@ pub fn encode_motion_menu(
         .transpose()?;
     let video = match again {
         Some((true, video)) => video,
-        _ => encode_run(&context, menu, run)?,
+        _ => encode_run(&context, menu, run, &play.first)?,
     };
     Ok(MotionMenu {
         first: play.first,
@@ -830,24 +1048,102 @@ pub fn encode_hd_motion_menu(
     let first = play.first().map_err(|err| unsupported_menu(menu, err))?;
     let loop_frame = play::loop_frame(menu, rate, frames);
     let encoded = |pieces: &[std::ops::Range<u64>], start: Option<u64>, run: Option<Run>| {
-        let cache = hd_motion_cache(&context, menu, options, run);
         // M6.1029: one from before with pictures a Blu-ray player gets late is made again.
+        let fits = |kept: &(MenuBytes, Vec<disccraft_transcode::hd::AccessUnit>)| {
+            run::fits_the_buffer((&kept.0, &kept.1), options)
+        };
+        let made_play =
+            |made: made::Made| hd_cache::HdMotionCache::new(cache_dir, &made.name("motion-hd-"));
+        // M6.1672: kept by what it is made of ([`made`]), which the name of the project's menu points to.
+        let pointer = motion_pointer(&context, menu, Some(options), run);
+        let pointed = pointer.as_deref().and_then(made::pointed_to);
+        let for_preview = |made| {
+            point_for_preview(
+                &context,
+                (menu, Some(options), run),
+                pointer.as_deref(),
+                made,
+            );
+        };
+        if let Some((made, kept)) =
+            pointed.and_then(|made| Some((made, made_play(made).read().filter(fits)?)))
+        {
+            for_preview(made);
+            return Ok::<_, DvdError>(kept);
+        }
+        // One kept by an earlier version under the name of the project's menu.
+        let cache = hd_motion_cache(&context, menu, options, run);
         let kept = cache
             .as_ref()
             .and_then(hd_cache::HdMotionCache::read)
-            .filter(|(data, units)| run::fits_the_buffer((data, units), options));
-        if let Some(kept) = kept {
-            return Ok::<_, DvdError>(kept);
+            .filter(fits);
+        if let (Some(kept), Some(earlier)) = (kept, cache.as_ref()) {
+            // M6.1691: named by what it is made of too, as `coded_video` does with a DVD's.
+            let made = play
+                .hd_coding(options, start, MOTION_CACHE_VERSION)
+                .ok()
+                .and_then(|coding| {
+                    let frames: u64 = pieces.iter().map(|piece| piece.end - piece.start).sum();
+                    let made = made::Made {
+                        probe: made::probe(&coding, frames, &first.rgb),
+                        whole: play.made_of(&coding, pieces, true).ok()?.whole(),
+                    };
+                    let named = made_play(made);
+                    (named.is_ready() || named.take_from(earlier)).then_some(made)
+                });
+            if let Some(made) = made {
+                if let Some(pointer) = &pointer {
+                    made::point(pointer, made);
+                }
+                for_preview(made);
+            }
+            return Ok(kept);
+        }
+        let coding = play
+            .hd_coding(options, start, MOTION_CACHE_VERSION)
+            .map_err(|err| unsupported_menu(menu, err))?;
+        let frames: u64 = pieces.iter().map(|piece| piece.end - piece.start).sum();
+        let probe = made::probe(&coding, frames, &first.rgb);
+        let kept = made::kept_of(cache_dir, "motion-hd-", probe);
+        if !kept.is_empty() {
+            let found = play
+                .made_of(&coding, pieces, true)
+                .map_err(|err| unsupported_menu(menu, err))?;
+            let made = made::Made {
+                probe,
+                whole: found.whole(),
+            };
+            if kept.contains(&made.whole)
+                && let Some(kept) = made_play(made).read().filter(fits)
+            {
+                if let Some(pointer) = &pointer {
+                    made::point(pointer, made);
+                }
+                for_preview(made);
+                return Ok(kept);
+            }
         }
         let part = part_file(&context, menu)?;
-        let made = play.hd_video(options, pieces, start, &part);
-        let units = made.map_err(|err| {
+        let mut made_of = made::MadeOf::new(&coding);
+        let written = play.hd_video(options, pieces, start, (&part, &mut made_of));
+        let units = written.map_err(|err| {
             let _ = std::fs::remove_file(&part);
             unsupported_menu(menu, err)
         })?;
         let data = sources::in_passing_file(part)?;
-        if let Some(cache) = &cache {
-            cache.store(options.codec, data.as_ref(), &units);
+        if made_of.pictures() == frames {
+            let made = made::Made {
+                probe,
+                whole: made_of.whole(),
+            };
+            let kept = made_play(made);
+            kept.store(options.codec, data.as_ref(), &units);
+            if kept.is_ready() {
+                if let Some(pointer) = &pointer {
+                    made::point(pointer, made);
+                }
+                for_preview(made);
+            }
         }
         Ok((data, units))
     };
@@ -962,7 +1258,7 @@ fn motion_parts(context: &MenuContext<'_>, menu: &Menu) -> Result<MotionMenu, Dv
     let video = coded_video(
         context,
         (menu, None),
-        &play,
+        (&play, &first),
         std::slice::from_ref(&(0..frames)),
         loop_frame.into_iter().collect(),
     )?;
@@ -1120,6 +1416,10 @@ fn motion_cache_key(
         && let Some(asset) = context.project.assets.get(asset)
     {
         hash_background_pace(&asset.media_file(), rate, interlaced, &mut hasher);
+    }
+    // M6.1656: a menu longer than its video went on with its last picture (it is black there).
+    if goes_past_its_video(context.project, menu) {
+        "black after its video".hash(&mut hasher);
     }
     hash_shorter_play(context.project, menu, &mut hasher);
     hash_place_on_disc(context, menu, &mut hasher);
@@ -1404,8 +1704,16 @@ pub fn rendered_motion_menu(
         return None;
     }
     let context = MenuContext::new(project, cache_dir);
-    let (video, marker) = motion_cache_path(&context, found, None)?;
-    (video.is_file() && marker.is_file()).then_some(video)
+    // M6.1672: where the name of the project's menu points, else one kept by an earlier version under that name.
+    let pointed = motion_pointer(&context, found, None, None)
+        .as_deref()
+        .and_then(made::pointed_to)
+        .map(|made| made_paths(cache_dir, made));
+    [pointed, motion_cache_path(&context, found, None)]
+        .into_iter()
+        .flatten()
+        .find(|(video, marker)| video.is_file() && marker.is_file())
+        .map(|(video, _)| video)
 }
 
 /// The motion menu `menu` of an HD Blu-ray disc whose menus are encoded with `options`, rendered into `cache_dir`
@@ -1423,8 +1731,16 @@ pub fn rendered_hd_motion_menu(
         return None;
     }
     let context = MenuContext::new(project, cache_dir);
-    let cache = hd_motion_cache(&context, found, options, None)?;
-    cache.is_ready().then_some(cache.stream)
+    // M6.1672: as `rendered_motion_menu`.
+    let pointed = motion_pointer(&context, found, Some(options), None)
+        .as_deref()
+        .and_then(made::pointed_to)
+        .map(|made| hd_cache::HdMotionCache::new(cache_dir, &made.name("motion-hd-")));
+    [pointed, hd_motion_cache(&context, found, options, None)]
+        .into_iter()
+        .flatten()
+        .find(hd_cache::HdMotionCache::is_ready)
+        .map(|cache| cache.stream)
 }
 
 /// File ▸ Render ▸ Motion Menu: encodes the motion menus (`only`: one of them) into `cache_dir`, where a build
@@ -1523,13 +1839,31 @@ fn menu_audio(
         return Ok(None);
     }
     let source = menu_audio_path(context.project, menu)?;
-    std::fs::create_dir_all(context.cache_dir)
-        .map_err(|err| crate::io_error(context.cache_dir, err))?;
-    let wav = context
-        .cache_dir
-        .join(format!("menu-{}-audio.wav", menu.id.0));
-    disccraft_transcode::transcode_audio(source, &wav, Some(seconds))
-        .map_err(|err| unsupported_menu(menu, err))?;
+    let dir = context.cache_dir;
+    std::fs::create_dir_all(dir).map_err(|err| crate::io_error(dir, err))?;
+    // M6.1657: named by the sound and its length, and made once. Before, by the menu's number alone: every build made it
+    // again, and two projects with one cache wrote over each other's.
+    let samples = (seconds.max(0.0) * 48_000.0).round() as u64;
+    let name = format!(
+        "{}.menu{samples}.wav",
+        crate::prepare::decoded_sound_key(source)?
+    );
+    let wav = crate::cache::file(dir, &name);
+    let lock = crate::cache::making(&wav);
+    let _alone = crate::cache::alone(&lock);
+    if !wav.is_file() {
+        let part = crate::cache::file(dir, &format!("{name}.{}.part", crate::prepare::part_tag()));
+        let made = disccraft_transcode::transcode_audio(source, &part, Some(seconds))
+            .map_err(|err| unsupported_menu(menu, err))
+            .and_then(|_| {
+                disccraft_project::finish_file(&part, &wav)
+                    .map_err(|err| crate::io_error(&wav, err))
+            });
+        if let Err(err) = made {
+            let _ = std::fs::remove_file(&part);
+            return Err(err);
+        }
+    }
     MenuSound::open(&wav).map(Some)
 }
 
@@ -1552,6 +1886,19 @@ pub(crate) fn background_seconds(
         .map(|frames| frames as f64 / rate)
         .filter(|length| *length > 0.0 && *length < whole && whole - *length < 1.0)
         .unwrap_or(whole)
+}
+
+/// M6.1656: whether a play of `menu` goes on past the end of its background video, where it is black (as Encore CS6's:
+/// docs/encore-behavior.md 9.151).
+fn goes_past_its_video(project: &Project, menu: &Menu) -> bool {
+    let MenuBackground::Video { asset, seconds, .. } = &menu.background else {
+        return false;
+    };
+    let rate = project.settings.frame_rate().as_f64();
+    let play = background_seconds(project, menu, *asset, *seconds);
+    // `as` is exact: a length in frames.
+    crate::prepare::video_frames(project, *asset)
+        .is_some_and(|frames| (frames as f64 + 0.5) / rate < play)
 }
 
 /// The loop a menu gets with `video` as its background: the video's length, as Encore sets it (M6.1145), in whole seconds

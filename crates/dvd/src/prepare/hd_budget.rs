@@ -217,6 +217,12 @@ impl HdBudget {
     }
 }
 
+/// M6.1658: `bytes` of a title's streams, in the transport stream's packets ([`PACKET_SHARE`]).
+pub(super) fn packets_of(bytes: u64) -> u64 {
+    // `as` saturates; bytes of a disc.
+    (bytes as f64 * PACKET_SHARE) as u64
+}
+
 /// M6.1423: the bytes on a Blu-ray of titles with `seconds` of video encoded at `target_kbps` (as much more as the encoder
 /// makes of it: [`HdBudget::over`]), `other_bits` of sound and of video kept as it is, and `wrap_bytes` that their transport
 /// streams add besides their packets ([`title_wrap`]): each 192-byte source packet carries 184 bytes of them. They were
@@ -234,6 +240,62 @@ fn on_disc_bytes((seconds, other_bits, wrap_bytes): (f64, f64, f64), target_kbps
 fn title_wrap(seconds: f64, pictures: f64, sounds: &[SoundRate]) -> f64 {
     let sound: f64 = sounds.iter().map(|sound| sound_wrap(*sound, seconds)).sum();
     seconds * (TABLES_BYTES + pictures * PICTURE_BYTES * PACKET_SHARE) + sound + CLIP_BYTES
+}
+
+/// M6.1650: where the title of `timeline` of `project` plays black and the coding of its last clip that goes on the disc as
+/// it is ([`Played`]), as its budget reads them; `None` when a clip's length cannot be read.
+pub(super) fn black_spans(
+    project: &Project,
+    timeline: &Timeline,
+) -> Option<(Vec<(f64, f64)>, Option<bool>)> {
+    let probe = |path: &Path| {
+        super::probe_seconds(path)
+            .map_err(|err| DvdError::Unsupported(format!("probe {}: {err}", path.display())))
+    };
+    let kept = |path: &Path| kept_bytes(project, path);
+    let played = timeline_seconds(
+        project,
+        timeline,
+        &super::held_probe(project, &probe),
+        &kept,
+    );
+    played.ok().map(|played| (played.black, played.kept_mpeg2))
+}
+
+/// M6.1650: how long the sound of the title of `timeline` that plays as `played` goes on, seconds: all of it, but the
+/// video's own sound (a timeline without audio tracks), which ends with the video, before the black after it. It was
+/// counted to the end of the title: 50 seconds of black a timeline kept after a clip of 10, 1.5 MB more than its title of 34.
+fn sound_seconds(timeline: &Timeline, played: &Played) -> f64 {
+    let own = played.seconds - played.after;
+    if timeline.audio.is_empty() && played.after > 0.0 && own > 0.0 {
+        own
+    } else {
+        played.seconds
+    }
+}
+
+/// M6.1650: [`title_wrap`] of the title of `timeline` that plays as `played`, with `sounds` for `seconds` of it: each of
+/// its black pictures, which a transport packet or so carries (with the PES packet's header: [`super::hd_black`]), for the
+/// bytes it takes instead of a picture of the title's rate (whose bits the black has none of).
+fn played_wrap(
+    project: &Project,
+    timeline: &Timeline,
+    played: &Played,
+    (seconds, sounds): (f64, &[SoundRate]),
+) -> f64 {
+    let video = crate::asset_bd_video(project, timeline.video);
+    let pictures = pictures_of(project, video);
+    let sound: f64 = sounds.iter().map(|sound| sound_wrap(*sound, seconds)).sum();
+    let wrap = played.seconds * (TABLES_BYTES + pictures * PICTURE_BYTES * PACKET_SHARE)
+        + sound
+        + CLIP_BYTES;
+    if played.black.is_empty() {
+        return wrap;
+    }
+    let black = super::hd_black::black_of(project, timeline, &played.black, played.kept_mpeg2);
+    // `as`: pictures and bytes of a title, far inside an `f64`'s whole numbers.
+    let instead = black.pictures as f64 * PICTURE_BYTES * PACKET_SHARE;
+    (wrap - instead).max(0.0) + black.packets as f64
 }
 
 /// M6.1423: what the transport stream adds for `sound` in a title of `seconds`, bytes, beside its bits' packets: each frame
@@ -428,18 +490,18 @@ pub(super) fn hd_on_sd_part(
     {
         part.count += 1;
         part.mpeg2 = crate::asset_bd_mpeg2(project, timeline.video);
-        let (seconds, encoded, kept_bytes) = timeline_seconds(project, timeline, probe, &kept)?;
+        let played = timeline_seconds(project, timeline, probe, &kept)?;
         // (M6.1414: a title in the other TV standard's SD takes as much of the disc as one of its own SD titles.)
-        let encoded = encoded * title_share(project, timeline, false);
-        let kept_bits = kept_bytes as f64 * 8.0;
-        let sounds = title_sounds(project, timeline, seconds)?;
-        let sound = title_sound(project, timeline, seconds)?;
+        let encoded = played.encoded * title_share(project, timeline, false);
+        let kept_bits = played.kept_bytes as f64 * 8.0;
+        let sound_seconds = sound_seconds(timeline, &played);
+        let sounds = title_sounds(project, timeline, sound_seconds)?;
+        let sound = title_sound(project, timeline, sound_seconds)?;
         part.most_sound = part.most_sound.max(sound_in_stream(timeline, sound));
         let room = super::over_room::stream_peak_kbps(project, timeline, buffer(part.mpeg2));
         part.least_room = part.least_room.min(room);
-        let sound_bits = f64::from(sound.average) * seconds;
-        let video = crate::asset_bd_video(project, timeline.video);
-        let wrap = title_wrap(seconds, pictures_of(project, video), &sounds);
+        let sound_bits = f64::from(sound.average) * sound_seconds;
+        let wrap = played_wrap(project, timeline, &played, (sound_seconds, &sounds));
         part.encoded += encoded;
         part.kept_bits += kept_bits;
         part.sound_bits += sound_bits;
@@ -558,17 +620,17 @@ fn hd_budget_with(
         let weight = f64::from(hd_default_kbps(title_mpeg2).0)
             / f64::from(hd_default_kbps(mpeg2).0)
             * title_share(project, timeline, sd_disc);
-        let (seconds, encoded, kept_bytes) = timeline_seconds(project, timeline, probe, kept)?;
-        let encoded = encoded * weight;
-        let kept_bits = kept_bytes as f64 * 8.0;
-        let sounds = title_sounds(project, timeline, seconds)?;
-        let sound = title_sound(project, timeline, seconds)?;
+        let played = timeline_seconds(project, timeline, probe, kept)?;
+        let encoded = played.encoded * weight;
+        let kept_bits = played.kept_bytes as f64 * 8.0;
+        let sound_seconds = sound_seconds(timeline, &played);
+        let sounds = title_sounds(project, timeline, sound_seconds)?;
+        let sound = title_sound(project, timeline, sound_seconds)?;
         most_sound = most_sound.max(sound_in_stream(timeline, sound));
         let peak = super::over_room::stream_peak_kbps(project, timeline, buffer(title_mpeg2));
         least_room = least_room.min(peak);
-        let bits = f64::from(sound.average) * seconds + kept_bits;
-        let video = crate::asset_bd_video(project, timeline.video);
-        let wrap = title_wrap(seconds, pictures_of(project, video), &sounds);
+        let bits = f64::from(sound.average) * sound_seconds + kept_bits;
+        let wrap = played_wrap(project, timeline, &played, (sound_seconds, &sounds));
         video_seconds += encoded;
         audio_bits += bits;
         passthrough_bits += kept_bits;
@@ -774,24 +836,56 @@ pub(super) fn frame_seconds(project: &Project) -> f64 {
     }
 }
 
+/// What the title of a timeline plays ([`timeline_seconds`]).
+struct Played {
+    /// How long it plays, seconds.
+    seconds: f64,
+    /// How much of that is video that is encoded.
+    encoded: f64,
+    /// The bytes of the video that goes on the disc as it is.
+    kept_bytes: u64,
+    /// M6.1650: where it plays black (seconds from its start, from and to): the gaps in front of its clips, the black a
+    /// timeline of sound alone was given ([`super::is_built_black`]) and the black after its video.
+    black: Vec<(f64, f64)>,
+    /// M6.1650: how long the black after its video plays, seconds (the video's own sound does not go on over it).
+    after: f64,
+    /// M6.1650: whether the last of its clips that goes on the disc as it is is MPEG-2 (else H.264), when it has one: the
+    /// black the build makes for the title is in its coding (`disccraft_bd`'s `title_codec`).
+    kept_mpeg2: Option<bool>,
+}
+
 /// How long `timeline` plays (its clips, each with its trim in frames of the disc's standard rate, and the empty
 /// stretches in front of them), how much of that is encoded, and the bytes of the clips whose video goes on the
-/// disc as it is: a clip that `kept` knows and its title keeps ([`Title::keeps`]).
+/// disc as it is: a clip that `kept` knows and its title keeps ([`Title::keeps`]). M6.1650: and where it plays black, which
+/// the build makes in the title's coding and which takes next to nothing ([`super::hd_black`]): a gap was counted as
+/// video encoded at the title's rate (50 seconds between two clips of 10 and 6 seconds on a 720p disc: an estimate of 185 MB
+/// for a title of 48, and a rate lowered for it on a full disc), and a timeline of sound alone that a build was given a
+/// black video for was counted as that much video, though the estimate of the project counts none: the build's rates were
+/// lower than the estimate's.
 fn timeline_seconds(
     project: &Project,
     timeline: &Timeline,
     probe: &dyn Fn(&Path) -> Result<f64, DvdError>,
     kept: &dyn Fn(&Path) -> Option<u64>,
-) -> Result<(f64, f64, u64), DvdError> {
+) -> Result<Played, DvdError> {
     let frame = frame_seconds(project);
     let mut seconds = 0.0_f64;
     let mut encoded = 0.0_f64;
     let mut kept_bytes = 0u64;
+    let mut black = Vec::new();
+    let mut kept_mpeg2 = None;
+    // (The frames of the title so far as the build counts them, each clip's whole: a gap's black is from there, and the
+    // black after the video from where the last clip's pictures end.)
+    let mut frames = 0.0_f64;
     let title = Title::of(project, timeline);
     for (clip, video) in timeline.videos().into_iter().enumerate() {
         let path = asset_path(project, video)?;
         let path: &Path = &path;
-        let whole = positive_seconds(probe(path)?)?;
+        // (M6.1650: the black of sound alone that a title the Blu-ray build encodes was given is not written.)
+        let whole = match super::built_black_seconds(path) {
+            Some(seconds) => seconds,
+            None => positive_seconds(probe(path)?)?,
+        };
         let trim = timeline.video_trim(clip);
         let start = (f64::from(trim.start) * frame).min(whole);
         let end = trim
@@ -804,7 +898,18 @@ fn timeline_seconds(
             end
         };
         let gap = f64::from(timeline.video_gap(clip)) * frame;
+        let from = seconds;
         seconds += end - start + gap;
+        let before = frames;
+        frames += f64::from(timeline.video_gap(clip));
+        if gap > 0.0 {
+            black.push((before * frame, frames * frame));
+        }
+        frames += ((end - start) / frame).round();
+        if super::is_built_black(path) {
+            black.push((from + gap, seconds));
+            continue;
+        }
         // A clip encoded at a bit rate of its own (M6.251) takes that much, whatever is left for the others.
         let fixed = super::fixed_video_bitrate(project, video);
         match (kept(path).filter(|_| title.keeps(project, path)), fixed) {
@@ -812,7 +917,6 @@ fn timeline_seconds(
                 // `as` saturates; the bytes of a clip.
                 let bytes = ((end - start) * f64::from(rate) / 8.0).round() as u64;
                 kept_bytes = kept_bytes.saturating_add(bytes);
-                encoded += gap;
             }
             (Some(bytes), _) => {
                 // A trimmed clip keeps its part of the file (cut at key pictures: about this much).
@@ -820,14 +924,28 @@ fn timeline_seconds(
                 // `as` saturates; a share of a file's size.
                 let bytes = (bytes as f64 * share).round() as u64;
                 kept_bytes = kept_bytes.saturating_add(bytes);
-                encoded += gap;
+                let format = crate::BdVideoFormat::of_path(project, path);
+                kept_mpeg2 = Some(format.is_some_and(|format| crate::mpeg2_fits_bd(path, format)));
             }
-            (None, None) => encoded += end - start + gap,
+            (None, None) => encoded += end - start,
         }
     }
-    // M6.1344: and the black after its video, to the end of its sound (its pictures take next to nothing).
-    seconds += super::black_seconds(project, timeline);
-    Ok((positive_seconds(seconds)?, encoded, kept_bytes))
+    // M6.1344: and the black after its video, to the end of its sound (the frame the title ends at).
+    let after = super::black_seconds(project, timeline);
+    if timeline.is_sound_only() && after > 0.0 {
+        black.push((0.0, after));
+    } else if let Some((_, end)) = super::black_after_video(project, timeline) {
+        black.push((seconds, f64::from(end) * frame));
+    }
+    seconds += after;
+    Ok(Played {
+        seconds: positive_seconds(seconds)?,
+        encoded,
+        kept_bytes,
+        black,
+        after,
+        kept_mpeg2,
+    })
 }
 
 #[cfg(test)]
@@ -1260,21 +1378,36 @@ pub(super) mod tests {
         Ok(())
     }
 
+    /// M6.1650: the gap is black, which the build makes in the title's coding and which takes far less than video at
+    /// the title's rate: it was counted as that (30 frames of 1080i: 4 MB at 32 Mbit/s).
     #[test]
     fn trims_and_gaps_count() -> Result<(), Box<dyn std::error::Error>> {
         let mut project = project(BdVideo::Hd1080i59)?;
         let id = *project.timelines.keys().next().ok_or("no timeline")?;
-        // 100 s of the 3600 s clip (frames 300 to 3297 of 29.97), then 30 frames of black before nothing more.
+        // 100 s of the 3600 s clip (frames 300 to 3297 of 29.97), after 30 frames of black.
         let timeline = project.timeline_mut(id).ok_or("no timeline")?;
         timeline.video_trims = vec![ClipTrim {
             start: 300,
             end: Some(3297),
         }];
         timeline.video_gaps = vec![30];
-        let budget = budget(&project, 3600.0)?.ok_or("no budget")?;
-        let expected = f64::from(3297 - 300 + 30) * 1001.0 / 30_000.0;
-        assert!((budget.video_seconds - expected).abs() < 1e-6, "{budget:?}");
-        assert_eq!(budget.timelines.len(), 1);
+        let with_gap = budget(&project, 3600.0)?.ok_or("no budget")?;
+        let expected = f64::from(3297 - 300) * 1001.0 / 30_000.0;
+        assert!(
+            (with_gap.video_seconds - expected).abs() < 1e-6,
+            "{with_gap:?}"
+        );
+        assert_eq!(with_gap.timelines.len(), 1);
+        project.timeline_mut(id).ok_or("no timeline")?.video_gaps = Vec::new();
+        let without = budget(&project, 3600.0)?.ok_or("no budget")?;
+        assert!(
+            (without.video_seconds - expected).abs() < 1e-6,
+            "{without:?}"
+        );
+        // (Its black, two I pictures of 43 KB (a group is 28 pictures) and 28 of less than a kilobyte, each in packets of
+        // its own, and a second of the tables and of the sound's packets.)
+        let black = with_gap.wrap_bytes - without.wrap_bytes;
+        assert!((60_000.0..160_000.0).contains(&black), "{black}");
         Ok(())
     }
 

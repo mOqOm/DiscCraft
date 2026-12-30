@@ -37,7 +37,7 @@ pub fn ts_stream_types(path: &Path) -> Option<Vec<u8>> {
 /// cannot be read.
 pub(crate) fn head_of(path: &Path) -> Option<Vec<u8>> {
     let mut head = Vec::new();
-    let file = std::fs::File::open(path).ok()?;
+    let file = crate::read_trouble::open_file(path).ok()?;
     let _ = file.take(PACKETS_SEEN).read_to_end(&mut head).ok()?;
     // (Most files asked about are something else: the rest of the head is read of a transport stream only.)
     if packet_layout(&head).is_none() {

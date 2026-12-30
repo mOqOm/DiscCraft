@@ -36,11 +36,47 @@ const BARS: [[u8; 3]; 7] = [
 /// 4:3, interlaced with the top field first, closed GOPs of 15 pictures, coded for 4 Mb/s (the bars take about 0.8);
 /// colour bars that move 4 pixels to the right a picture. A DVD and a Blu-ray Disc take it as it is.
 pub fn video(path: &Path) -> io::Result<()> {
+    write(path, video_made())
+}
+
+/// The bytes of [`video`].
+fn video_made() -> &'static Result<Vec<u8>, String> {
+    static MADE: OnceLock<Result<Vec<u8>, String>> = OnceLock::new();
+    MADE.get_or_init(|| encode(VIDEO_FRAMES, Some(true), 4_000_000, 4))
+}
+
+/// Writes [`video`] with other pictures after its first GOP to `path` (M6.1672): its first 15 pictures are [`video`]'s,
+/// byte for byte, and from the 16th on the bars move the other way, 4 pixels to the left a picture.
+pub fn video_turned(path: &Path) -> io::Result<()> {
     static MADE: OnceLock<Result<Vec<u8>, String>> = OnceLock::new();
     write(
         path,
-        MADE.get_or_init(|| encode(VIDEO_FRAMES, Some(true), 4_000_000, 4)),
+        MADE.get_or_init(|| {
+            let first = video_made().clone()?;
+            // (4 pixels to the left: round again from the right.)
+            let other = encode(VIDEO_FRAMES, Some(true), 4_000_000, 716)?;
+            let kept = second_gop(&first).and_then(|at| first.get(..at));
+            let then = second_gop(&other).and_then(|at| other.get(at..));
+            match (kept, then) {
+                (Some(kept), Some(then)) => Ok([kept, then].concat()),
+                _ => Err("the video has one GOP".to_string()),
+            }
+        }),
     )
+}
+
+/// Where the headers of the second GOP of the MPEG-2 video `video` start: at the first sequence or GOP header after its
+/// first picture.
+fn second_gop(video: &[u8]) -> Option<usize> {
+    let mut pictures = false;
+    for (at, code) in video.windows(4).enumerate() {
+        match code {
+            [0, 0, 1, 0] => pictures = true,
+            [0, 0, 1, 0xB3 | 0xB8] if pictures => return Some(at),
+            _ => {}
+        }
+    }
+    None
 }
 
 /// Writes 4 s of still colour bars to `path` (M6.1575: the UI sweep's `bars.m2v`): MPEG-2, NTSC, 720 × 480, 4:3,
@@ -178,6 +214,24 @@ mod tests {
         assert_eq!(moved.y.get(..4), Some(&[35, 35, 35, 35][..]));
         assert_eq!(moved.cb.get(2), Some(&128));
         assert_eq!(moved.cb.get(..2), Some(&[212, 212][..]));
+    }
+
+    /// The turned video is the video up to its second GOP, byte for byte, and another after it (M6.1672).
+    #[test]
+    fn the_turned_video_is_the_video_up_to_its_second_gop() {
+        let dir = crate::TempDir::new("made-turned").unwrap();
+        let (video, turned) = (dir.join("video.m2v"), dir.join("turned.m2v"));
+        super::video(&video).unwrap();
+        super::video_turned(&turned).unwrap();
+        let (video, turned) = (
+            std::fs::read(video).unwrap(),
+            std::fs::read(turned).unwrap(),
+        );
+        let at = super::second_gop(&video).unwrap();
+        assert_eq!(super::second_gop(&turned), Some(at));
+        assert!(at > 1000 && at < video.len() / 4, "{at} of {}", video.len());
+        assert_eq!(turned.get(..at), video.get(..at));
+        assert_ne!(turned.get(at..at + 1000), video.get(at..at + 1000));
     }
 
     /// The tone is a WAV of 20 s that a reader of its header takes as 48 kHz stereo 16-bit, at an eighth of full scale.

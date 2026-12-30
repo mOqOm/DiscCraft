@@ -60,7 +60,8 @@ disccraft-cli --version
   the bit rate of video on it, a note says what lower rate makes it fit (`note: building again with --fit lowers the bit
   rate DiscCraft chose for the video from 6740 to 6340 kbit/s, so that the disc fits`). With `--fit`, the build is made
   again at that rate (at most twice), as **Build Again to Fit** does in the window
-  ([14.6](14-build.md#146-about-output)). While the lower rate is used for the project, each build says so (`note: the
+  ([14.6](14-build.md#146-about-output)). A DVD image or DDP image larger than a dual-layer DVD is not made: the build
+  ends with an error that says its size (exit code 1), the same note follows it, and `--fit` builds it again as well. While the lower rate is used for the project, each build says so (`note: the
   bit rate DiscCraft chose for the video is lowered to take 1 MiB off the disc, as a build came out larger than the disc
   (built again once); …`), and `exec <project.dcproj> disc.forgetFit` takes it back.
 - `build-from` makes a disc from a disc made before, without a project (as the Build panel's **Source**: [14.6](14-build.md#146-about-output)): from a disc folder (a folder holding `VIDEO_TS` or `BDMV`, that folder, or a drive) an image with `--iso` or a DVD's DDP image with `--ddp`; from an image (`.iso`) a disc folder with `--out` or a DVD's DDP image with `--ddp`. A DVD or a Blu-ray, as the source is. `--name` gives the volume name of an image made from a folder (else it is made from the image's file name). A folder made from an image in a folder that holds a disc of the other kind made before leaves it as it is, and a warning says so after the build, as `build` does
@@ -90,7 +91,9 @@ disccraft-cli --version
   >   time maps, the jumps and links of the commands and menu buttons (titles, menus, PGCs, programs, lines, buttons),
   >   and in an image where each title set and VOB lies.
   > - Blu-ray: `index.bdmv`, `MovieObject.bdmv`, each playlist and clip information file (there, every block inside
-  >   the file, the same as its copy under `BACKUP`), First Playback, Top Menu and each title to a movie object, the
+  >   the file, the same as its copy under `BACKUP`), First Playback and Top Menu to a movie object or to none
+  >   (0xFFFF, as Encore writes a disc whose First Play stops or whose Title Button is not set), each title to a
+  >   movie object, the
   >   commands' movie objects, titles, playlists and marks, each play item's clip information and stream file and its
   >   IN and OUT inside the clip, each chapter mark inside its play item, each stream file as long as its clip says,
   >   the menus' buttons (default buttons, neighbors, pictures and commands), and whether the buttons of a menu that plays

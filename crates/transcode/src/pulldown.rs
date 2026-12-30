@@ -463,7 +463,8 @@ pub(crate) fn scan_elementary_stream(path: &Path) -> std::io::Result<Option<Vec<
 
 /// [`scan_elementary_stream`], with the frame rate code.
 pub(crate) fn scan(path: &Path) -> std::io::Result<Option<Scanned>> {
-    let mut file = std::io::BufReader::with_capacity(1 << 20, std::fs::File::open(path)?);
+    let mut file =
+        std::io::BufReader::with_capacity(1 << 20, crate::read_trouble::open_file(path)?);
     let mut scanner = Scanner::default();
     let mut window: Vec<u8> = Vec::new();
     let mut chunk = vec![0u8; 1 << 20];

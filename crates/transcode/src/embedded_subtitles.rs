@@ -76,8 +76,23 @@ pub struct EmbeddedSubtitle {
 /// The subtitle tracks of the video file `path` that can be taken out, in file order; empty for a file that is not
 /// Matroska, MP4, MOV or a television recording (a transport stream, M6.1125), or has none. Only the file's headers are
 /// read, but for a recording whose tables name subtitles ([`crate::ts_index`]).
+///
+/// M6.1660: kept while the file stays as it is ([`crate::Answers::of_read`]): the window asks it of a video whenever it
+/// tells what the video is (`asset.probe`) and makes a timeline of it, and each time read the file's headers (some 25
+/// readings of a transport stream, on the window's thread).
 #[must_use]
 pub fn embedded_subtitles(path: &Path) -> Vec<EmbeddedSubtitle> {
+    static KNOWN: crate::Answers<(), Vec<EmbeddedSubtitle>> = crate::Answers::new();
+    let ask = || {
+        // (One that cannot be opened now has none for now.)
+        let _file = crate::read_trouble::open_file(path).ok()?;
+        Some(embedded_now(path))
+    };
+    KNOWN.of_read(path, (), ask).unwrap_or_default()
+}
+
+/// [`embedded_subtitles`] from the file.
+fn embedded_now(path: &Path) -> Vec<EmbeddedSubtitle> {
     let Some(demuxer) = open(path, false) else {
         return mp4_subtitles(path)
             .or_else(|| Some(Recording::open(path)?.subtitles()))
@@ -125,6 +140,104 @@ pub fn extract_counting_unknown(
     folder: &Path,
     unknown: &mut usize,
 ) -> Result<PathBuf, TranscodeError> {
+    let taken = taken::out(path, stream)?;
+    *unknown += taken.unknown;
+    let files: Vec<(&str, &[u8])> = taken
+        .files
+        .iter()
+        .map(|(extension, content)| (*extension, content.as_slice()))
+        .collect();
+    write_beside(path, folder, (stream, taken.language.as_deref()), &files)
+}
+
+/// M6.1660: a subtitle track taken out of a video file ([`extract_counting_unknown`]), before its files are written.
+#[derive(Debug)]
+struct Taken {
+    /// The language its files are named for.
+    language: Option<String>,
+    /// Its files' extensions and contents.
+    files: Vec<(&'static str, Vec<u8>)>,
+    /// How many characters of it were written as a mark.
+    unknown: usize,
+}
+
+impl Taken {
+    /// Its bytes.
+    fn bytes(&self) -> usize {
+        self.files.iter().map(|(_, content)| content.len()).sum()
+    }
+}
+
+/// M6.1660: the subtitle tracks taken out of video files, kept for a while ([`taken::out`]): a timeline made of a video takes
+/// its subtitles out ([`crate::ask_ahead`] does it first, off the window's thread, which then finds them taken). All of a
+/// Matroska file was read for each track, on the window's thread: 11 seconds for a 20-second file read a tenth of a second
+/// at a time.
+mod taken {
+    use std::collections::VecDeque;
+    use std::path::Path;
+    use std::sync::{Arc, Mutex, PoisonError};
+
+    use super::Taken;
+    use crate::TranscodeError;
+    use crate::media_cache::FileKey;
+
+    /// The most bytes of the tracks kept (the oldest go first); a track larger is not kept.
+    const KEPT_BYTES: usize = 64 << 20;
+
+    /// The tracks kept: each file's as it was, and the track's number.
+    static KEPT: Mutex<VecDeque<((FileKey, usize), Arc<Taken>)>> = Mutex::new(VecDeque::new());
+
+    /// Subtitle track `stream` of `path` taken out: as it was when the file is as it was, else from the file (kept when
+    /// no reading of a file failed meanwhile, and nothing was not waited for: [`crate::Answers::of_read`]; M6.1681: of the
+    /// file's own or this thread's, [`crate::read_trouble::Failures`]).
+    pub(super) fn out(path: &Path, stream: usize) -> Result<Arc<Taken>, TranscodeError> {
+        let key = FileKey::of(path).map(|file| (file, stream));
+        let kept = || KEPT.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(key) = &key
+            && let Some((_, taken)) = kept().iter().find(|(known, _)| known == key)
+        {
+            return Ok(Arc::clone(taken));
+        }
+        let before = (
+            crate::read_trouble::failures_for(path),
+            crate::not_waited(),
+            crate::asked_unread(),
+        );
+        let taken = Arc::new(super::take_out(path, stream)?);
+        let now = (
+            crate::read_trouble::failures_for(path),
+            crate::not_waited(),
+            crate::asked_unread(),
+        );
+        if let Some(key) = key
+            && now == before
+            && taken.bytes() <= KEPT_BYTES
+        {
+            let mut kept = kept();
+            kept.retain(|(known, _)| *known != key);
+            kept.push_back((key, Arc::clone(&taken)));
+            let mut bytes: usize = kept.iter().map(|(_, taken)| taken.bytes()).sum();
+            while bytes > KEPT_BYTES {
+                let Some((_, gone)) = kept.pop_front() else {
+                    break;
+                };
+                bytes = bytes.saturating_sub(gone.bytes());
+            }
+        }
+        Ok(taken)
+    }
+}
+
+/// M6.1660: takes out ahead each subtitle track of the video file `path` that a timeline made of it takes out
+/// ([`extract_counting_unknown`]), kept for a while.
+pub(crate) fn take_out_ahead(path: &Path) {
+    for subtitle in embedded_subtitles(path) {
+        let _ = taken::out(path, subtitle.stream);
+    }
+}
+
+/// [`extract_counting_unknown`]'s subtitle track, from the file.
+fn take_out(path: &Path, stream: usize) -> Result<Taken, TranscodeError> {
     let fail = |message: String| TranscodeError::Decode(format!("{}: {message}", path.display()));
     let Some(demuxer) = open(path, true) else {
         return match Recording::open(path) {
@@ -132,17 +245,20 @@ pub fn extract_counting_unknown(
                 let taken = recording.take_out(stream).map_err(fail)?;
                 let nothing = || fail(format!("subtitle stream {} holds nothing", stream + 1));
                 let content = taken.content.ok_or_else(nothing)?;
-                let files = [(taken.extension, content.as_slice())];
-                *unknown += taken.unknown;
-                write_beside(path, folder, (stream, taken.language.as_deref()), &files)
+                Ok(Taken {
+                    language: taken.language,
+                    files: vec![(taken.extension, content)],
+                    unknown: taken.unknown,
+                })
             }
-            None => extract_mp4_text(path, stream, folder),
+            None => take_mp4_text(path, stream),
         };
     };
+    let mut unknown = 0;
     let (_, track, format) = usable_tracks(demuxer.tracks())
         .nth(stream)
         .ok_or_else(|| fail(format!("no subtitle stream {}", stream + 1)))?;
-    let mut file = std::fs::File::open(path).map_err(|error| fail(error.to_string()))?;
+    let mut file = crate::read_trouble::open_file(path).map_err(|error| fail(error.to_string()))?;
     let (num, den) = track.timebase;
     let seconds = |ticks: i64| -> f64 {
         if den == 0 {
@@ -209,7 +325,7 @@ pub fn extract_counting_unknown(
         }
         EmbeddedFormat::Text if track.codec_id == "S_ARIBSUB" => {
             let (text, marks) = crate::ts_subtitles::stored_captions(sent());
-            *unknown += marks;
+            unknown += marks;
             (text, "srt")
         }
         EmbeddedFormat::Text if track.codec_id.contains("WEBVTT") => {
@@ -251,11 +367,15 @@ pub fn extract_counting_unknown(
             stream + 1
         )));
     }
-    let pictures = pictures.as_deref().map(|sub| ("sub", sub));
-    let files: Vec<(&str, &[u8])> = std::iter::once((extension, content.as_slice()))
+    let pictures = pictures.map(|sub| ("sub", sub));
+    let files = std::iter::once((extension, content))
         .chain(pictures)
         .collect();
-    write_beside(path, folder, (stream, language.as_deref()), &files)
+    Ok(Taken {
+        language,
+        files,
+        unknown,
+    })
 }
 
 /// Writes `files` (extensions and contents) into `folder` as `<file>.<stream + 1>.<language>.<extension>` (`und` for
@@ -473,8 +593,8 @@ fn mp4_text_tracks(file: &isobmff::Mp4File) -> Vec<usize> {
         .collect()
 }
 
-pub(crate) fn open_mp4(path: &Path) -> Option<(std::fs::File, isobmff::Mp4File)> {
-    let source = std::fs::File::open(path).ok()?;
+pub(crate) fn open_mp4(path: &Path) -> Option<(crate::read_trouble::ReadFile, isobmff::Mp4File)> {
+    let source = crate::read_trouble::open_file(path).ok()?;
     let file = isobmff::open(&source).ok()?;
     Some((source, file))
 }
@@ -527,7 +647,7 @@ fn mp4_subtitles(path: &Path) -> Option<Vec<EmbeddedSubtitle>> {
 /// Takes the MP4 / MOV subtitle track `stream` out: text as a `.srt` (M6.542), each sample's text from its
 /// presentation time for its duration; VobSub as a `.idx` + `.sub` (M6.547), each sample a subpicture unit at its
 /// presentation time.
-fn extract_mp4_text(path: &Path, stream: usize, folder: &Path) -> Result<PathBuf, TranscodeError> {
+fn take_mp4_text(path: &Path, stream: usize) -> Result<Taken, TranscodeError> {
     let fail = |message: String| TranscodeError::Decode(format!("{}: {message}", path.display()));
     let (source, file) =
         open_mp4(path).ok_or_else(|| fail("not a Matroska, MP4 or MOV file".to_owned()))?;
@@ -535,7 +655,7 @@ fn extract_mp4_text(path: &Path, stream: usize, folder: &Path) -> Result<PathBuf
         .get(stream)
         .ok_or_else(|| fail(format!("no subtitle stream {}", stream + 1)))?;
     if format == EmbeddedFormat::VobSub {
-        return extract_mp4_vobsub(path, (&source, &file, index), (stream, folder));
+        return take_mp4_vobsub(path, (&source, &file, index), stream);
     }
     let track = file
         .tracks
@@ -576,21 +696,20 @@ fn extract_mp4_text(path: &Path, stream: usize, folder: &Path) -> Result<PathBuf
             stream + 1
         )));
     }
-    write_beside(
-        path,
-        folder,
-        (stream, mp4_language(track).as_deref()),
-        &[("srt", content.as_bytes())],
-    )
+    Ok(Taken {
+        language: mp4_language(track),
+        files: vec![("srt", content.into_bytes())],
+        unknown: 0,
+    })
 }
 
 /// Takes the MP4 VobSub track at `index` of `file` out as a `.idx` + `.sub` (M6.547), named for subtitle stream
 /// `stream`.
-fn extract_mp4_vobsub(
+fn take_mp4_vobsub(
     path: &Path,
-    (source, file, index): (&std::fs::File, &isobmff::Mp4File, usize),
-    (stream, folder): (usize, &Path),
-) -> Result<PathBuf, TranscodeError> {
+    (source, file, index): (&crate::read_trouble::ReadFile, &isobmff::Mp4File, usize),
+    stream: usize,
+) -> Result<Taken, TranscodeError> {
     let fail = |message: String| TranscodeError::Decode(format!("{}: {message}", path.display()));
     let track = file
         .tracks
@@ -643,12 +762,11 @@ fn extract_mp4_vobsub(
     );
     let language = mp4_language(track);
     let (idx, sub) = vobsub_files(&header, language.as_deref(), &units);
-    write_beside(
-        path,
-        folder,
-        (stream, language.as_deref()),
-        &[("idx", idx.as_bytes()), ("sub", &sub)],
-    )
+    Ok(Taken {
+        language,
+        files: vec![("idx", idx.into_bytes()), ("sub", sub)],
+        unknown: 0,
+    })
 }
 
 /// The palette a VobSub without one gets (M6.550): black, white, black and grey in turn, so that the usual
@@ -784,15 +902,15 @@ fn push_pts(out: &mut Vec<u8>, pts: u64) {
     out.push(0x01 | ((pts << 1) & 0xFE) as u8);
 }
 
-pub(crate) fn open(path: &Path, index: bool) -> Option<Demuxer<std::fs::File>> {
+pub(crate) fn open(path: &Path, index: bool) -> Option<Demuxer<crate::read_trouble::ReadFile>> {
     let mut head = [0u8; 4];
-    std::fs::File::open(path)
+    crate::read_trouble::open_file(path)
         .and_then(|mut file| file.read_exact(&mut head))
         .ok()?;
     if head != [0x1A, 0x45, 0xDF, 0xA3] {
         return None;
     }
-    let source = std::fs::File::open(path).ok()?;
+    let source = crate::read_trouble::open_file(path).ok()?;
     let options = OpenOptions {
         index,
         verify_crc: false,
@@ -1001,7 +1119,7 @@ const MATROSKA_WEBVTT: &str = "S_TEXT/WEBVTT";
 /// of its Block. They are in the BlockAdditions beside the Block (matroska.org, "Subtitles", WebVTT): the addition of
 /// the number 1 holds the settings in its first line, then the cue's identifier and the comments in front of it. Empty
 /// when there are none.
-fn cue_settings(file: &mut std::fs::File, at: u64) -> Vec<u8> {
+fn cue_settings(file: &mut crate::read_trouble::ReadFile, at: u64) -> Vec<u8> {
     const BLOCK_ADDITIONS: u32 = 0x75A1;
     const BLOCK_MORE: u32 = 0xA6;
     const BLOCK_ADD_ID: u32 = 0xEE;
@@ -1052,7 +1170,7 @@ const MOST_BESIDE: u64 = 64 << 10;
 
 /// The elements from `at` on that lie in the `size` bytes there: the ID, the place of the body and its size of each.
 fn elements(
-    file: &mut std::fs::File,
+    file: &mut crate::read_trouble::ReadFile,
     at: u64,
     size: u64,
 ) -> impl Iterator<Item = (u32, u64, u64)> + '_ {

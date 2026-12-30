@@ -5,9 +5,10 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use disccraft_engine::{Session, enable_media_cache};
-use disccraft_test_support::TempDir;
+use disccraft_test_support::{LONGEST_WAIT, TempDir};
 use serde_json::{Value, json};
 
 /// The start codes of an MPEG-2 video elementary stream of ten GOPs of 13 pictures.
@@ -49,6 +50,19 @@ fn chapter_at_a_second(path: &Path) -> Option<String> {
             &json!({ "timeline": timeline.0, "timecode": "00;00;01;00" }),
         )
         .unwrap();
+    // M6.1682: and what `asset.pending` began to read of the file on threads of its own is read before the test goes on (and
+    // before its folder is removed): the opening of the file goes on to ask what the window tells of it (M6.1660) after the
+    // chapter is added, and writes what it finds to the media cache in the folder. Written while the folder was removed, it
+    // left the folder behind (the cache's folder was not empty again).
+    let waited = Instant::now();
+    while disccraft_transcode::warming(path) || disccraft_transcode::reading_groups(path) {
+        assert!(
+            waited.elapsed() < LONGEST_WAIT,
+            "{} is read",
+            path.display()
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
     chapter
         .get("timecode")
         .and_then(Value::as_str)

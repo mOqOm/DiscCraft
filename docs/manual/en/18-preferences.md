@@ -63,8 +63,9 @@ As in Encore, the page has two groups.
     back on it after a moment, from the middle.
   - **Buffer Size**: **Samples:** sets how much sound the device holds ahead; **Default** gives it back to the device's
     own size (**The device's own**, at first). A larger buffer plays more smoothly on a busy computer and starts the
-    playback later: the picture waits for the sound, so that the two stay together. A device that does not take the size
-    chosen plays with its own.
+    playback later: the first picture stays up while it waits for the sound, which is heard from its start, so that the
+    two stay together. On a timeline of short clips, the Monitor also makes more of the clips ahead ready, as the output
+    takes their sound sooner, and takes more memory. A device that does not take the size chosen plays with its own.
 
   **OK** keeps the choice, **Cancel** leaves things as they were. Both take effect when playback starts next.
 - **Video Out**:
@@ -207,8 +208,9 @@ which computer builds it).
 - **Use the graphics card to scale and convert pictures** (Off by default): Pictures that cannot be passed to the
   encoder as they are (RGB sources, stills, a DVD's pictures) are scaled and converted to 4:2:0 on the graphics card,
   filtered much as Use Maximum Render Quality does (a little different from the default bilinear scaling used when it
-  is off). Faster mainly when small pictures are enlarged for a Blu-ray. Without a graphics card that opens, the
-  processor does it.
+  is off). Faster mainly when small pictures are enlarged for a Blu-ray. Without a graphics card that opens, or on
+  Windows where the window is drawn with OpenGL ([23.1](23-troubleshooting.md#231-screen-and-assets)), the processor
+  does it.
 
 > **Details**
 >

@@ -15,12 +15,13 @@ use crate::app::Selection;
 use crate::i18n::{tl, tlf};
 use crate::icons::{self, Icon};
 use crate::monitor::{MonitorZoom, RemoteKey, parse_preview_state};
-use crate::playback::{Ended, LEFT_BEHIND, READY_AHEAD, sound_follows};
+use crate::playback::{Ended, LEFT_BEHIND, MOST_READY, PREPARE_LEAST, READY_AHEAD, sound_follows};
 use crate::preview_playback::{TitleKind, title_kind};
 use crate::widgets::CraftMenuRows as _;
 use crate::widgets::CraftTips as _;
 use crate::widgets::CraftWidgets as _;
 use craft_theme::ColorToken;
+use disccraft_project::UserOp;
 
 use egui::{Context, Ui, ViewportBuilder, ViewportId};
 use serde_json::{Value, json};
@@ -69,6 +70,24 @@ pub(crate) struct ProjectPreview {
     rest: BarRest,
     /// M6.1168: what is left off the disc, as the status bar says it when the preview opens.
     left_off: Option<String>,
+    /// M6.1673: the build's cache it plays the rendered motion menus and the titles' converted video from.
+    cache: std::sync::Arc<PreviewCache>,
+}
+
+/// M6.1673: the build's cache that a project preview reads (the motion menus rendered there, the titles' video converted
+/// there for the disc), whose files are closed when the preview closes: its window closed, or another project took the
+/// place of its own. DiscCraft kept them open until it quit, also after File ▸ New, and the cache's folder (and, of a
+/// project not saved yet, the disc's folder it is in) could not be renamed, moved or deleted on Windows, nor its drive
+/// taken out.
+#[derive(Debug, Default)]
+struct PreviewCache(Option<std::path::PathBuf>);
+
+impl Drop for PreviewCache {
+    fn drop(&mut self) {
+        if let Some(cache) = &self.0 {
+            disccraft_build::close_media_in(cache);
+        }
+    }
 }
 
 /// How long the bar stays over a picture that fills its display, in seconds, while nothing is touched (M6.1142).
@@ -301,6 +320,7 @@ impl DiscCraftApp {
         // (Its plays are counted from the start again: the menu that was on screen is not taken for the one that starts.)
         self.preview_motion = None;
         self.preview_before = None;
+        self.preview_looks = PreviewLooks::default();
         self.preview_paused = false;
         self.preview_resume = None;
         self.preview_slides.clear();
@@ -321,6 +341,16 @@ impl DiscCraftApp {
             .project_preview
             .as_ref()
             .and_then(|open| open.fullscreen);
+        // (Started again from somewhere else, it keeps what it has open of the same cache.)
+        let cache = self
+            .cache_options()
+            .map(|options| disccraft_build::cache_dir(&options));
+        let cache = self
+            .project_preview
+            .as_ref()
+            .map(|open| std::sync::Arc::clone(&open.cache))
+            .filter(|open| open.0 == cache)
+            .unwrap_or_else(|| std::sync::Arc::new(PreviewCache(cache)));
         self.project_preview = Some(ProjectPreview {
             return_to,
             chapter_text: String::new(),
@@ -329,6 +359,7 @@ impl DiscCraftApp {
             fullscreen,
             rest: BarRest::default(),
             left_off: left_off_text(&state),
+            cache,
         });
         self.status = self
             .project_preview
@@ -728,6 +759,9 @@ impl DiscCraftApp {
         if to_go <= READY_AHEAD && play.goes_on.is_none() {
             self.make_menu_next_ready(ctx, end);
         }
+        if moving {
+            self.make_menu_plays_ready(ctx);
+        }
         let pass = if to_go > READY_AHEAD {
             to_go - READY_AHEAD
         } else {
@@ -824,12 +858,108 @@ impl DiscCraftApp {
             Some(crate::preview_playback::NextUp::of_menu(again))
         };
         if let Some(play) = self.preview_motion.as_mut() {
-            let next = next.unwrap_or_default();
-            if let Some(ready) = next.player() {
-                sound_follows(play.out.as_ref(), (end - play.from).max(0.0), ready);
-            }
+            let mut next = next.unwrap_or_default();
+            let length = (end - play.from).max(0.0);
+            let given = next
+                .player()
+                .is_some_and(|ready| sound_follows(play.out.as_ref(), length, ready));
+            next.given(given);
             play.goes_on = Some(next);
         }
+    }
+
+    /// M6.1684: makes the plays of a motion menu after the one made ready next ready too, one after the other, as the Monitor
+    /// does the clips after the next (M6.1643; M6.1654: only as they are needed): one after the last made ready, whose sound
+    /// was given to follow, once the output is to take the sound after that one in less time than making one ready takes and
+    /// the longest the window went without looking at the preview lately ([`PreviewLooks`]); [`MOST_READY`] ahead at most. The
+    /// play after the next was made ready only once the next one showed: a window held up at the end of a title (or of a play)
+    /// for most of a short play of the menu after it (a second, on a DVD) made the play after that ready as the output was to
+    /// take its sound, and on a busy computer that came late (12,336 frames of silence, with 1.2 s between two looks).
+    pub(crate) fn make_menu_plays_ready(&mut self, ctx: &Context) {
+        #[cfg(test)]
+        if crate::preview_playback::NOTHING_READY.with(std::cell::Cell::get) {
+            return;
+        }
+        let moving = self.preview_playback.is_some()
+            || self
+                .preview_motion
+                .as_ref()
+                .is_some_and(|play| play.player.is_some());
+        // (Not the time paused, or of a still menu, whose picture is not looked at until it ends.)
+        if self.preview_paused || !moving {
+            self.preview_looks.looked = None;
+            return;
+        }
+        self.preview_looks.look();
+        for _ in 0..MOST_READY {
+            let Some((first, left, rate)) = self.menu_plays_begin() else {
+                return;
+            };
+            let mut made = (self.preview_looks.took, 0.0_f64);
+            let Some((next, out)) = self.menu_plays_next() else {
+                return;
+            };
+            let lead = out.map_or(0.0, crate::audio_out::AudioOut::takes_ahead);
+            let (last, count, length) = next.last_ready(&mut made);
+            let open = last.given && last.goes_on.is_none();
+            let told = last.number.is_some();
+            let mut again = last.again();
+            self.preview_looks.took = made.0;
+            let takes = PREPARE_LEAST.max(made.0.max(made.1) + self.preview_looks.gap);
+            if count >= MOST_READY || !open || left + length - lead > takes {
+                return;
+            }
+            let after = if told {
+                let steps = std::iter::once(first).chain(std::iter::repeat_n(json!("end"), count));
+                let steps: Vec<Value> = steps.collect();
+                let state = self.run_query_quiet("preview.state", json!({ "next": steps }));
+                let Some(state) = state.map(|state| parse_preview_state(&state)) else {
+                    return;
+                };
+                self.preview_next_of(ctx, &state, rate)
+            } else {
+                // (Not told: again, from its loop point.)
+                again.ready_from(again.loop_from, rate);
+                crate::preview_playback::NextUp::of_menu(again)
+            };
+            if let Some((next, out)) = self.menu_plays_next() {
+                next.followed_by(out, after);
+            }
+        }
+    }
+
+    /// M6.1684: where the plays made ready after what the preview plays begin ([`Self::make_menu_plays_ready`]): the step of
+    /// the navigation to what comes after that, how long it plays on by the clock, seconds, and the rate of its sound.
+    fn menu_plays_begin(&self) -> Option<(Value, f64, Option<u32>)> {
+        if self.preview_playback.is_some() {
+            return self.title_steps_on();
+        }
+        let play = self.preview_motion.as_ref()?;
+        let told = self.preview.menu_play;
+        let end = told.map_or(play.seconds, |told| told.seconds)?;
+        let rate = play
+            .player
+            .as_ref()
+            .and_then(disccraft_engine::Player::audio);
+        let rate = rate.map(|feed| feed.rate());
+        Some((json!("end"), (end - play.place()).max(0.0), rate))
+    }
+
+    /// M6.1684: how many plays of menus are made ready after what the preview plays, one after the other.
+    #[cfg(test)]
+    pub(crate) fn menu_plays_made_ready(&mut self) -> usize {
+        self.menu_plays_next()
+            .map_or(0, |(next, _)| next.count_ready())
+    }
+
+    /// M6.1684: the first play of a menu made ready after what the preview plays, and the output of that one's sound.
+    fn menu_plays_next(
+        &mut self,
+    ) -> Option<(&mut MotionPlay, Option<&crate::audio_out::AudioOut>)> {
+        if self.preview_playback.is_some() {
+            return self.title_menu_next();
+        }
+        self.preview_motion.as_mut()?.menu_next()
     }
 
     /// Menu `menu` at `pgcn` for what comes next: the one that plays now again, or another, not started yet.
@@ -888,6 +1018,8 @@ impl DiscCraftApp {
             from: 0.0,
             shown: None,
             next: None,
+            made: None,
+            given: false,
             goes_on: None,
         }
     }
@@ -1343,7 +1475,8 @@ impl DiscCraftApp {
             if transport_button(ui, Icon::Type, open, tl!("Title")) {
                 key = Some(RemoteKey::Title);
             }
-            if transport_button(ui, Icon::ListView, playing, tl!("Menu")) {
+            // M6.1670: also in a menu, where it goes back to the title it was pressed in (Encore CS6's preview).
+            if transport_button(ui, Icon::ListView, open, tl!("Menu")) {
                 key = Some(RemoteKey::Menu);
             }
             // Blu-ray のリモコンのポップアップメニューのボタン（タイトルにポップアップがあるときだけ）。
@@ -1446,6 +1579,10 @@ impl DiscCraftApp {
                     .map(|preview| std::mem::take(&mut preview.chapter_text))
                     .unwrap_or_default();
                 match text.trim().parse::<u16>() {
+                    Ok(_)
+                        if [UserOp::ChapterPlay, UserOp::TimeSearch]
+                            .iter()
+                            .any(|operation| self.preview.prohibits(*operation)) => {}
                     Ok(chapter) => {
                         self.preview_paused = false;
                         if let Some(state) =
@@ -1457,6 +1594,9 @@ impl DiscCraftApp {
                     Err(_) => self.status = tl!("Enter a chapter number").to_owned(),
                 }
             }
+            // M6.1659: before, what the disc prohibits was done.
+            Some("stop") if self.preview.prohibits(UserOp::Stop) => {}
+            Some("pause") if self.preview.prohibits(UserOp::Pause) => {}
             Some("stop") => {
                 self.preview_paused = false;
                 self.close_preview();
@@ -1542,9 +1682,9 @@ impl DiscCraftApp {
         .into_iter()
         .find(|(key, _)| pressed(*key))
         .map(|(_, remote)| remote)
-        // As the buttons of the bar can be pressed: Menu and the end action belong to a title.
+        // As the buttons of the bar can be pressed: the end action belongs to a title (M6.1670: Menu works in a menu
+        // too).
         .filter(|remote| match remote {
-            RemoteKey::Menu => self.preview.menu.is_none(),
             RemoteKey::Finish => self.preview.title.is_some(),
             _ => true,
         });
@@ -1556,7 +1696,7 @@ impl DiscCraftApp {
                 self.preview_paused = false;
                 self.preview_resume = self.preview_position();
                 self.preview_playback = None;
-            } else {
+            } else if !self.preview.prohibits(UserOp::Pause) {
                 self.preview_paused = true;
             }
         }
@@ -1564,13 +1704,26 @@ impl DiscCraftApp {
 
     /// A key of the remote, by its button in the window or its key on the keyboard: a paused title plays on (M6.1621: from
     /// where it was, also when the key leaves it there).
+    ///
+    /// M6.1659: a key that the disc prohibits does nothing (a paused title stays so).
     pub(crate) fn press_remote(&mut self, key: RemoteKey) {
+        if self.preview.prohibits_key(key) {
+            return;
+        }
         self.preview_paused = false;
         self.send_remote(key);
     }
 
     /// A key of the player's remote that has no button of its own in [`RemoteKey`]: the chapters, the digits.
     fn press_preview_key(&mut self, key: &str) {
+        let operation = match key {
+            "next" => UserOp::NextChapter,
+            "previous" => UserOp::PreviousChapter,
+            _ => UserOp::ButtonSelect,
+        };
+        if self.preview.prohibits(operation) {
+            return;
+        }
         self.preview_paused = false;
         self.forget_preview_next();
         if let Some(state) = self.run_query("preview.key", json!({ "key": key })) {
@@ -1899,8 +2052,41 @@ pub(crate) struct MotionPlay {
     shown: Option<f64>,
     /// M6.1528: this play made ready, the rate its sound is decoded at and where it starts.
     next: Option<(disccraft_engine::Player, Option<u32>, f64)>,
+    /// M6.1684: when it was made ready, until its first picture was seen to be there ([`PreviewLooks::took`]).
+    made: Option<std::time::Instant>,
+    /// M6.1684: its sound was given to follow on the output of what plays before it ([`sound_follows`]), and so may be those of
+    /// the plays made ready after it ([`DiscCraftApp::make_menu_plays_ready`]): it goes on there as it is.
+    given: bool,
     /// What comes after it, once that was looked at to be made ready.
     goes_on: Option<crate::preview_playback::NextUp>,
+}
+
+/// M6.1684: how the window looks at what the preview plays, for the plays of menus made ready ahead
+/// ([`DiscCraftApp::make_menu_plays_ready`]), as the Monitor's (M6.1674, M6.1682).
+#[derive(Default)]
+pub(crate) struct PreviewLooks {
+    /// When it last looked (`None`: not while it was paused, or showed a still menu).
+    looked: Option<std::time::Instant>,
+    /// The longest it went without looking, kept for [`READY_AHEAD`] seconds after it (unless a longer one comes), and when.
+    gap: f64,
+    gap_at: Option<std::time::Instant>,
+    /// The longest that a play made ready took to have its first picture, seconds.
+    took: f64,
+}
+
+impl PreviewLooks {
+    /// It looks now.
+    fn look(&mut self) {
+        let now = std::time::Instant::now();
+        if let Some(before) = self.looked.replace(now) {
+            let gap = now.saturating_duration_since(before).as_secs_f64();
+            let since = |at: std::time::Instant| now.saturating_duration_since(at).as_secs_f64();
+            let kept = self.gap_at.is_some_and(|at| since(at) < READY_AHEAD);
+            if gap >= self.gap || !kept {
+                (self.gap, self.gap_at) = (gap, Some(now));
+            }
+        }
+    }
 }
 
 impl MotionPlay {
@@ -1921,9 +2107,95 @@ impl MotionPlay {
             over: false,
             failed: None,
             next: None,
+            made: None,
+            given: false,
             goes_on: None,
             ..*self
         }
+    }
+
+    /// M6.1684: says whether its sound was given to follow on the output of what plays before it.
+    pub(crate) fn given_as(&mut self, given: bool) {
+        self.given = given;
+    }
+
+    /// M6.1684: the number of the play it is, as the navigation tells of it (`None`: it does not), before it starts.
+    pub(crate) fn told_as(&mut self, number: Option<u64>) {
+        self.number = number;
+    }
+
+    /// M6.1684: the play of a menu made ready after it, and its output.
+    fn menu_next(&mut self) -> Option<(&mut Self, Option<&crate::audio_out::AudioOut>)> {
+        let next = self.goes_on.as_mut()?.menu.as_deref_mut()?;
+        Some((next, self.out.as_ref()))
+    }
+
+    /// M6.1684: the last of it and the plays of menus made ready after it, one after the other, how many they are, and how
+    /// long they play from where each was made ready, seconds. `made`: the longest that one made ready took to have its first
+    /// picture (and it is not taken again), and that one still to come has taken so far.
+    fn last_ready(&mut self, made: &mut (f64, f64)) -> (&mut Self, usize, f64) {
+        if let Some(at) = self.made {
+            let since = at.elapsed().as_secs_f64();
+            if self
+                .next
+                .as_ref()
+                .is_some_and(|(player, ..)| player.is_ready())
+            {
+                made.0 = made.0.max(since);
+                self.made = None;
+            } else {
+                made.1 = made.1.max(since);
+            }
+        }
+        let length = self.ready().map_or(0.0, |(_, length)| length);
+        match self.goes_on {
+            Some(crate::preview_playback::NextUp {
+                menu: Some(ref mut after),
+                ..
+            }) => {
+                let (last, count, rest) = after.last_ready(made);
+                (last, count + 1, length + rest)
+            }
+            _ => (self, 1, length),
+        }
+    }
+
+    /// M6.1684: the last of it and the plays of menus made ready after it.
+    fn last_mut(&mut self) -> &mut Self {
+        match self.goes_on {
+            Some(crate::preview_playback::NextUp {
+                menu: Some(ref mut after),
+                ..
+            }) => after.last_mut(),
+            _ => self,
+        }
+    }
+
+    /// M6.1684: how many they are.
+    #[cfg(test)]
+    fn count_ready(&self) -> usize {
+        match &self.goes_on {
+            Some(crate::preview_playback::NextUp {
+                menu: Some(after), ..
+            }) => after.count_ready() + 1,
+            _ => 1,
+        }
+    }
+
+    /// M6.1684: `after` comes after the last of it and the plays made ready after it, with its sound given to follow that one's
+    /// on `out`.
+    fn followed_by(
+        &mut self,
+        out: Option<&crate::audio_out::AudioOut>,
+        mut after: crate::preview_playback::NextUp,
+    ) {
+        let last = self.last_mut();
+        let length = last.ready().map_or(0.0, |(_, length)| length);
+        let given = after
+            .player()
+            .is_some_and(|ready| sound_follows(out, length, ready));
+        after.given(given);
+        last.goes_on = Some(after);
     }
 
     /// Where in the menu it is, seconds: the picture shown, or by the clock.
@@ -2013,13 +2285,32 @@ impl MotionPlay {
         };
         let rate = device.as_ref().map(crate::audio_out::AudioDevice::rate);
         let next = next.filter(|(_, ready, at)| *ready == rate && (at - from).abs() < 1e-6);
-        let out = Ended::output(&mut before, next.is_some());
+        // M6.1684: its sound was given to follow on the output it comes on, and so may be those of the plays made ready after
+        // it: the output goes on as it is (a play of it would let go of those). Else those are made ready again.
+        let on = before.as_ref().and_then(|before| before.out.as_ref());
+        let on = on
+            .zip(device.as_ref())
+            .is_some_and(|(out, device)| out.is_on(device));
+        let given = on && self.given && next.is_some();
+        if !given {
+            self.goes_on = None;
+        }
+        // M6.1635: after a title or a play that ended, what is left of its sound is heard before that of this play, which was not
+        // made ready (as after a clip, M6.1632). It was cut off where the output was.
+        let after = next.is_none()
+            && before
+                .as_ref()
+                .is_some_and(|before| before.player.is_some());
+        let out = Ended::output(&mut before, next.is_some() || after);
         let player = next.map_or_else(|| self.player_of(path, from, rate), |(player, ..)| player);
         let played = match (device, player.audio()) {
-            (Some(device), Some(feed)) => device.play_on(feed, out).map(Some),
+            (Some(_), Some(_)) if given => Ok(out),
+            (Some(device), Some(feed)) => device.play_on_as(feed, out, after).map(Some),
             _ => Ok(None),
         };
-        if let Ok(Some(out)) = &played {
+        if let Ok(Some(out)) = &played
+            && !given
+        {
             out.ends(self.length(from));
         }
         Ended::go_on(before, &player);
@@ -2083,6 +2374,7 @@ impl MotionPlay {
             })
         });
         self.next = Some((self.player_of(path, from, rate), rate, from));
+        self.made = Some(std::time::Instant::now());
     }
 
     /// Its play, when it was made ready, and how long that is.
@@ -2520,6 +2812,156 @@ mod rendered_menu_tests {
         crate::audio_out::written::open_on(None);
         assert_eq!(device.played.lock().unwrap().opened, 1);
     }
+
+    /// M6.1673: the preview closed closes the files of the build's cache that it played (a menu rendered there). They
+    /// stayed open until DiscCraft quit, also after File ▸ New, and on Windows the cache's folder (of a project not saved
+    /// yet, the disc's folder it is in) could not be renamed, moved or deleted, nor its drive taken out.
+    #[test]
+    fn the_preview_closed_lets_go_of_what_it_played_from_the_cache() {
+        let dir = disccraft_test_support::TempDir::new("preview-lets-go").unwrap();
+        let sound = dir.join("tone.wav");
+        tone(&sound);
+        let mut window = Window::new();
+        window.app.language = Language::En;
+        let disc = dir.join("disc");
+        window.app.build_path = disc.to_string_lossy().into_owned();
+        let video = dir.join("film.m2v");
+        crate::evening_tests::video(&video, 2);
+        let asset = window.run("asset.import", json!({ "path": video }))["asset"].clone();
+        let film = window.run("timeline.create", json!({ "asset": asset }))["timeline"].clone();
+        let menu = window.run("menu.create", json!({ "name": "Main" }))["menu"].clone();
+        let play =
+            json!({ "menu": menu, "label": "Play", "target": { "timeline": film, "chapter": 0 } });
+        let _ = window.run("menu.addButton", play);
+        let first = json!({ "target": { "menu": menu, "button": null } });
+        let _ = window.run("nav.setFirstPlay", first);
+        let asset = window.run("asset.import", json!({ "path": sound }))["asset"].clone();
+        let _ = window.run("menu.setAudio", json!({ "menu": menu, "asset": asset }));
+        let shown = |window: &Window| {
+            let play = window.app.preview_motion.as_ref()?;
+            play.shown()?;
+            play.path.clone()
+        };
+        window.app.open_project_preview(json!({}));
+        let _ = window.settle();
+        let _ = window.click("Render");
+        let started = Instant::now();
+        while shown(&window).is_none() && started.elapsed() < disccraft_test_support::LONGEST_WAIT {
+            std::thread::sleep(Duration::from_millis(20));
+            let _ = window.pass(Vec::new());
+        }
+        let rendered = shown(&window).expect("the rendered menu played");
+        assert!(rendered.starts_with(&disc), "{}", rendered.display());
+
+        let ctx = window.ctx.clone();
+        window.app.close_project_preview_window(&ctx);
+        for _ in 0..5 {
+            let _ = window.pass(Vec::new());
+        }
+        assert!(window.app.preview_motion.is_none());
+        assert!(!disccraft_transcode::media_open(&rendered));
+        let moved = dir.join("moved");
+        std::fs::rename(&disc, &moved).expect("the disc's folder with the cache in it moved");
+        std::fs::rename(&moved, &disc).unwrap();
+
+        // Opened again, the preview plays it again.
+        window.app.open_project_preview(json!({}));
+        let started = Instant::now();
+        while shown(&window).is_none() && started.elapsed() < disccraft_test_support::LONGEST_WAIT {
+            std::thread::sleep(Duration::from_millis(20));
+            let _ = window.pass(Vec::new());
+        }
+        assert_eq!(shown(&window), Some(rendered));
+    }
+
+    /// M6.1676: the preview plays the motion menu that a build in the window made, with a timeline of sound alone in the
+    /// project too. It said **Motion (not rendered)** and showed the menu standing still: the build named the menus in its
+    /// cache by the project as it built it, with the language the window gives the audio (and a black video for the
+    /// timeline of sound alone).
+    #[test]
+    fn the_preview_plays_the_motion_menu_a_build_in_the_window_made() {
+        use disccraft_project::{AudioTrack, Link};
+        let dir = disccraft_test_support::TempDir::new("preview-built-menu").unwrap();
+        let sound = dir.join("tone.wav");
+        tone(&sound);
+        let mut window = Window::new();
+        window.app.language = Language::En;
+        let disc = dir.join("disc");
+        window.app.build_output = disccraft_build::OutputKind::Folder;
+        window.app.build_path = disc.to_string_lossy().into_owned();
+        let video = dir.join("film.m2v");
+        crate::evening_tests::video(&video, 2);
+        let asset = window.run("asset.import", json!({ "path": video }))["asset"].clone();
+        let film = window.run("timeline.create", json!({ "asset": asset }))["timeline"].clone();
+        let menu = window.run("menu.create", json!({ "name": "Main" }))["menu"].clone();
+        let play =
+            json!({ "menu": menu, "label": "Play", "target": { "timeline": film, "chapter": 0 } });
+        let _ = window.run("menu.addButton", play);
+        let first = json!({ "target": { "menu": menu, "button": null } });
+        let _ = window.run("nav.setFirstPlay", first);
+        let asset = window.run("asset.import", json!({ "path": sound }))["asset"].clone();
+        let _ = window.run("menu.setAudio", json!({ "menu": menu, "asset": asset }));
+        let project = &mut window.app.session.project;
+        let sound = *project.assets.keys().last().unwrap();
+        let alone = project.add_empty_timeline(Some("Tone".to_owned())).unwrap();
+        project
+            .timeline_mut(alone)
+            .unwrap()
+            .audio
+            .push(AudioTrack::of(sound));
+        let film = *project.timelines.keys().next().unwrap();
+        project.timeline_mut(film).unwrap().end_action = Link::Timeline {
+            id: alone,
+            chapter: 0,
+        };
+
+        window.app.request_build();
+        let _ = window.settle();
+        if !window.app.build_job.is_running() {
+            assert!(window.shows("Ignore and Continue"), "{}", window.app.status);
+            let _ = window.click("Ignore and Continue");
+        }
+        assert!(window.app.build_job.is_running(), "{}", window.app.status);
+        let started = Instant::now();
+        while window.app.job_running() {
+            assert!(
+                started.elapsed() < disccraft_test_support::LONGEST_WAIT,
+                "{}",
+                window.app.status
+            );
+            let _ = window.pass(Vec::new());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            disc.join("VIDEO_TS").join("VIDEO_TS.IFO").is_file(),
+            "{}",
+            window.app.status
+        );
+
+        window.app.open_project_preview(json!({}));
+        let started = Instant::now();
+        let shown = |window: &Window| {
+            let play = window.app.preview_motion.as_ref()?;
+            play.shown()?;
+            play.path.clone()
+        };
+        while shown(&window).is_none() && started.elapsed() < disccraft_test_support::LONGEST_WAIT {
+            std::thread::sleep(Duration::from_millis(20));
+            let _ = window.pass(Vec::new());
+            if window.shows("Motion (not rendered)") {
+                break;
+            }
+        }
+        assert!(
+            !window.shows("Motion (not rendered)"),
+            "the preview did not find the menu the build made"
+        );
+        let played = shown(&window).expect("the menu the build made played");
+        assert!(played.starts_with(&disc), "{}", played.display());
+        assert!(window.shows("Motion"), "{:?}", window.shown);
+        // (The build ended, so nothing renders it.)
+        assert!(!window.app.transcode_job.is_running());
+    }
 }
 
 #[cfg(test)]
@@ -2530,7 +2972,7 @@ mod left_off_tests {
     use crate::i18n::Language;
     use crate::monitor::RemoteKey;
     use crate::ui_test::Window;
-    use disccraft_project::{Link, MenuBackground, MenuId, Tick, TimelineId};
+    use disccraft_project::{Link, MenuBackground, MenuId, Tick, TimelineId, UserOp};
     use serde_json::json;
 
     /// A window with a film of two seconds, and a menu that plays it, the disc's first. With `unused`, there are a slideshow
@@ -2703,11 +3145,11 @@ mod left_off_tests {
         window.app.open_project_preview(json!({}));
         window.ctx.enable_accesskit();
         let _ = window.settle();
-        // On the menu: nothing plays, the remote works.
+        // On the menu: nothing plays, the remote works (M6.1670: Menu too, as Encore's).
         let on_menu = [
             ("Where the picture is shown", true),
             ("Title", true),
-            ("Menu", false),
+            ("Menu", true),
             ("Pop-up Menu", false),
             ("Arrows and Enter of the remote", true),
             ("Previous Chapter", false),
@@ -2738,5 +3180,130 @@ mod left_off_tests {
             );
         }
         assert!(window.unnamed().is_empty(), "{:?}", window.unnamed());
+    }
+
+    /// M6.1670: Menu in a menu goes back to the title it was pressed in, as Encore CS6's preview does
+    /// (docs/encore-behavior.md 9.5, 9.151, 9.154), by the button and by the Insert key, for a DVD and a Blu-ray; in a
+    /// menu with no title to go back to it does nothing and says nothing. Before, neither the button nor the key worked
+    /// in a menu.
+    #[test]
+    fn menu_in_a_menu_goes_back_to_the_title() {
+        use egui::accesskit::Action;
+        for kind in ["dvd", "bluRay"] {
+            for key in [None, Some(egui::Key::Insert)] {
+                let dir = disccraft_test_support::TempDir::new("preview-menu-in-menu").unwrap();
+                let (mut window, _, _, _) = window(dir.path(), kind, false);
+                window.app.open_project_preview(json!({}));
+                window.ctx.enable_accesskit();
+                let _ = window.settle();
+                let press = |window: &mut Window| {
+                    if let Some(key) = key {
+                        crate::menu_bar_tests::key(window, key);
+                    } else {
+                        window.ask("Menu", Action::Click);
+                    }
+                    let _ = window.pass(Vec::new());
+                };
+                let shown = |window: &Window| window.app.preview_info_lines()[0].1.clone();
+                assert_eq!(shown(&window), "Main", "{kind} {key:?}");
+                let before = window.app.status.clone();
+                press(&mut window);
+                assert_eq!(shown(&window), "Main", "{kind} {key:?}");
+                assert_eq!(window.app.status, before, "{kind} {key:?}");
+
+                window.app.send_remote(RemoteKey::Enter);
+                // Paused: the title does not play to its end meanwhile.
+                window.app.preview_paused = true;
+                let _ = window.settle();
+                assert_eq!(shown(&window), "Film", "{kind} {key:?}");
+                window.app.send_remote(RemoteKey::Menu);
+                let _ = window.settle();
+                assert_eq!(shown(&window), "Main", "{kind} {key:?}");
+                press(&mut window);
+                assert_eq!(
+                    shown(&window),
+                    "Film",
+                    "{kind} {key:?}: {}",
+                    window.app.status
+                );
+                assert!(window.app.preview.title.is_some(), "{kind} {key:?}");
+            }
+        }
+    }
+
+    /// M6.1659: the preview's buttons and keys do nothing where the disc prohibits them, also on a paused title, which stays
+    /// paused; they work where it does not. Before, Stop closed the preview, Pause paused, the others went on, and a
+    /// prohibited Menu key said that the timeline had no menu.
+    #[test]
+    fn what_the_disc_prohibits_does_nothing_in_the_window() {
+        use egui::accesskit::Action;
+        let dir = disccraft_test_support::TempDir::new("preview-prohibited").unwrap();
+        let (mut window, film, main, _) = window(dir.path(), "dvd", false);
+        let ops = [
+            UserOp::Stop,
+            UserOp::Pause,
+            UserOp::NextChapter,
+            UserOp::PreviousChapter,
+            UserOp::ChapterPlay,
+            UserOp::TitleMenu,
+            UserOp::RootMenu,
+        ];
+        let project = &mut window.app.session.project;
+        project
+            .add_chapter(film, Tick(254_016_000_000), None)
+            .unwrap();
+        let remote = Link::Menu {
+            id: main,
+            button: None,
+        };
+        project.timeline_mut(film).unwrap().menu_remote = remote;
+        window.ctx.enable_accesskit();
+        for prohibited in [true, false] {
+            let ops = if prohibited { ops.to_vec() } else { Vec::new() };
+            let project = &mut window.app.session.project;
+            project.timeline_mut(film).unwrap().prohibited_ops = ops;
+            let mut wrong = Vec::new();
+            for (name, key) in [
+                ("Title", None),
+                ("Menu", None),
+                ("Previous Chapter", None),
+                ("Next Chapter", None),
+                ("Go to Chapter", None),
+                ("Stop", None),
+                ("Title", Some(egui::Key::Home)),
+                ("Menu", Some(egui::Key::Insert)),
+            ] {
+                window.app.open_project_preview(json!({}));
+                window.app.send_remote(RemoteKey::Enter);
+                // Paused: the title does not play on by itself meanwhile.
+                window.app.preview_paused = true;
+                let _ = window.settle();
+                assert!(window.app.preview.title.is_some(), "{name}");
+                let before = window.app.status.clone();
+                if let Some(key) = key {
+                    crate::menu_bar_tests::key(&mut window, key);
+                } else if name == "Go to Chapter" {
+                    let preview = window.app.project_preview.as_mut().unwrap();
+                    preview.chapter_text = "2".to_owned();
+                    let _ = window.settle();
+                    window.ask(name, Action::Click);
+                } else {
+                    window.ask(name, Action::Click);
+                }
+                let stays = window.app.preview_paused && window.app.preview.title.is_some();
+                if stays != prohibited || prohibited && window.app.status != before {
+                    wrong.push(format!("{name} {key:?}: {}", window.app.status));
+                }
+                window.app.preview_paused = false;
+            }
+            window.app.open_project_preview(json!({}));
+            window.app.send_remote(RemoteKey::Enter);
+            let _ = window.pass(Vec::new());
+            window.ask("Pause", Action::Click);
+            if window.app.preview.title.is_some() && window.app.preview_paused == prohibited {
+                wrong.push("Pause".to_owned());
+            }
+            assert!(wrong.is_empty(), "prohibited: {prohibited}: {wrong:#?}");
+        }
     }
 }

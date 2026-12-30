@@ -191,7 +191,7 @@ pub(crate) fn head_of(path: &Path) -> Option<Vec<u8>> {
 /// the last [`PART`] of the file: for a file without a list of its tracks, and how every file was read before M6.794
 /// ([`fields_were_misread`]).
 fn anywhere_at_the_ends(path: &Path) -> Option<Found> {
-    let mut file = std::fs::File::open(path).ok()?;
+    let mut file = crate::read_trouble::open_file(path).ok()?;
     let length = file.metadata().ok()?.len();
     let head = head_of(path)?;
     // DV before the others: its compressed bytes can hold anything, start codes too. In a MOV the sample

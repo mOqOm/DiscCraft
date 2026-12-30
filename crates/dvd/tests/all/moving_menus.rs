@@ -101,6 +101,11 @@ pub(crate) fn all_of(video: &disccraft_dvd::MenuBytes) -> Vec<u8> {
 
 /// The corner luma sample of each picture (the buttons are elsewhere), in display order.
 fn lumas(video: &[u8]) -> Vec<u8> {
+    lumas_at(video, 0)
+}
+
+/// The luma sample `at` of each picture, in display order.
+fn lumas_at(video: &[u8], at: usize) -> Vec<u8> {
     let mut decoder = craft_video::mpeg2::Decoder::new();
     let mut frames = Vec::new();
     for (at, range) in craft_video::mpeg2::access_units(video)
@@ -111,7 +116,7 @@ fn lumas(video: &[u8]) -> Vec<u8> {
     }
     frames.extend(decoder.flush());
     assert_eq!(decoder.errors(), 0, "{:?}", decoder.last_error());
-    frames.iter().map(|frame| frame.y[0]).collect()
+    frames.iter().map(|frame| frame.y[at]).collect()
 }
 
 /// A loop point that is no multiple of a GOP: the later plays had started at the nearest one, up to seven pictures
@@ -275,12 +280,13 @@ fn a_short_loop_is_on_the_disc_several_times() {
     // A play of three seconds: 75 pictures, the first 31 dark. With a loop point there, the later plays are the 44 bright.
     for (loop_point, loops, cells, runs) in [
         (false, MenuLoops::Forever, vec![(0, 300)], None),
-        (false, MenuLoops::Times(1), vec![(0, 75)], Some(1)),
-        (false, MenuLoops::Times(3), vec![(0, 225)], Some(1)),
-        (false, MenuLoops::Times(7), vec![(0, 525)], Some(1)),
+        // (M6.1668: a count is the plays after the first.)
+        (false, MenuLoops::Once, vec![(0, 75)], Some(1)),
+        (false, MenuLoops::Times(2), vec![(0, 225)], Some(1)),
+        (false, MenuLoops::Times(6), vec![(0, 525)], Some(1)),
         (
             false,
-            MenuLoops::Times(10),
+            MenuLoops::Times(9),
             vec![(0, 150), (150, 450)],
             Some(2),
         ),
@@ -784,5 +790,66 @@ fn each_button_plays_its_own_chapter() {
             let luma = frame.y[180 * 720 + x];
             assert!(luma.abs_diff(level) <= 4, "{index} at {x}: {luma}");
         }
+    }
+}
+
+/// M6.1656: a menu longer than its video (Encore CS6's, once its video is replaced by a shorter one) is black after the
+/// video's end, behind its buttons, as Encore CS6's DVD and Blu-ray are (docs/encore-behavior.md 9.151). It went on
+/// with the video's last picture. On a DVD, and in an HD Blu-ray's MPEG-2 at 720p.
+#[test]
+fn a_menu_longer_than_its_video_is_black_after_it() {
+    let dir = TempDir::new("moving-menus-black").unwrap();
+    // One second, bright from the 15th picture on, in a menu of 3 seconds.
+    let (mut project, menu, frames) = project(&dir, VideoStandard::Ntsc, 1, 15);
+    assert_eq!(frames, 30);
+    let found = project.menu_mut(menu).unwrap();
+    found.loop_point = None;
+    let MenuBackground::Video { seconds, .. } = &mut found.background else {
+        panic!("{:?}", found.background)
+    };
+    *seconds = 3;
+    let wanted = |index: usize, per_picture: usize| match index / per_picture {
+        0..15 => LEVELS[0],
+        15..30 => LEVELS[1],
+        _ => 16,
+    };
+    let (play, video) = encoded(&project, menu, &dir);
+    assert_eq!(video.pictures.len(), 90);
+    for (index, luma) in lumas(&all_of(&play.video)).into_iter().enumerate() {
+        let level = wanted(index, 1);
+        assert!(
+            luma.abs_diff(level) <= 3,
+            "DVD at {index}: {luma}, not {level}"
+        );
+    }
+    project.settings.kind = disccraft_project::DiscKind::BluRay;
+    project.settings.bd_video = disccraft_project::BdVideo::Hd720p59;
+    let options = HdOptions {
+        width: 1280,
+        height: 720,
+        fps_num: 60_000,
+        fps_den: 1001,
+        target_kbps: 12_000,
+        max_kbps: 20_000,
+        codec: HdCodec::Mpeg2,
+        quality: 3,
+        rendering: Rendering::default(),
+        mode: disccraft_transcode::RateMode::Vbr,
+        interlaced: false,
+        wide: true,
+        preset: Default::default(),
+    };
+    let found = project.menu(menu).unwrap();
+    let play = encode_hd_motion_menu(&project, found, &dir.join("hd-cache"), &options).unwrap();
+    // (Its 180 pictures again and again: a short play is in its clip several times over, M6.1180.)
+    // (Above the middle of the 4:3 picture between the bars.)
+    let pictures = lumas_at(&all_of(&play.data), 640 + 20 * 1280);
+    assert_eq!(pictures.len() % 180, 0);
+    for (index, luma) in pictures.into_iter().enumerate() {
+        let level = wanted(index % 180, 2);
+        assert!(
+            luma.abs_diff(level) <= 3,
+            "HD at {index}: {luma}, not {level}"
+        );
     }
 }

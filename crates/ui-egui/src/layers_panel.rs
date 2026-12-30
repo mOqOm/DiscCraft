@@ -836,10 +836,19 @@ impl DiscCraftApp {
         } else {
             tree
         };
+        // M6.1305: the bottom layer a motion video (or the black after it) takes the place of. M6.1512: the PSD's
+        // Background, and the one a picture set under all the layers is (added below), are locked too.
+        let replaced = project
+            .menu(root)
+            .is_some_and(|menu| menu.background.without_bottom_layer());
         // M6.1324: a picture set under all the PSD's layers is a locked Background layer of its own under them, as
-        // Encore's Set Background adds it.
+        // Encore's Set Background adds it. M6.1687 (Encore CS6, docs/encore-behavior.md 9.157): so is the video's (or
+        // the black's) when no layer is left at the bottom for it to take the place of, only groups (button sets).
+        let gone = |node: &PsdTreeNode| deleted_layer(&menu, node);
         let under;
-        let tree = if menu.background.picture_under_layers() {
+        let tree = if menu.background.picture_under_layers()
+            || (replaced && kept_bottom(tree, &gone).is_none_or(|bottom| bottom.group))
+        {
             let mut more = tree.to_vec();
             more.push(disccraft_photo::PsdTreeNode {
                 id: None,
@@ -889,14 +898,9 @@ impl DiscCraftApp {
                 .unwrap_or(node.page == Some(viewed_page))
         };
         let mut clicked = None;
-        // M6.1305: the bottom layer a motion video (or the black after it) takes the place of. M6.1512: the PSD's
-        // Background, and the one a picture set under all the layers is (added below), are locked too.
-        let replaced = project
-            .menu(root)
-            .is_some_and(|menu| menu.background.without_bottom_layer());
         let background = menu.background.picture_under_layers() || kept_psd_background(key);
-        let renamed = tree
-            .last()
+        // M6.1687: once the PSD's bottom layer is deleted, the one left at the bottom (Encore's).
+        let renamed = kept_bottom(tree, &gone)
             .filter(|bottom| replaced && !bottom.group)
             .map(|bottom| PsdTreeNode {
                 name: BACKGROUND.to_owned(),
@@ -909,7 +913,7 @@ impl DiscCraftApp {
             else {
                 continue;
             };
-            let background = psd_background(tree, &row.path, (replaced, background));
+            let background = psd_background(tree, &row.path, (replaced, background), &gone);
             if background == Some(true)
                 && let Some(renamed) = &renamed
             {
@@ -1269,18 +1273,30 @@ struct PsdEye {
 /// Background (`background`: without a transparency channel, as Photoshop keeps it) is locked from the start, and a
 /// bottom layer with one is not, whatever its name (Encore's Direct Selection picks it and Delete takes it away). Only
 /// the panel shows it so: the PSD and the menu stay as they are. `None`: not the bottom layer, or not locked.
+/// M6.1687 (9.157): the bottom one of the layers the menu has not deleted (`gone`), as the video takes the place of the
+/// next layer up once the PSD's bottom one is deleted (the menu draws it so, and Direct Selection does not pick it).
 pub(crate) fn psd_background(
     tree: &[PsdTreeNode],
     path: &[usize],
     (replaced, background): (bool, bool),
+    gone: &dyn Fn(&PsdTreeNode) -> bool,
 ) -> Option<bool> {
     let [index] = path else {
         return None;
     };
     let node = tree.get(*index)?;
-    let bottom = index.saturating_add(1) == tree.len() && !node.group;
+    let bottom = tree.iter().rposition(|node| !gone(node)) == Some(*index) && !node.group;
     let named = node.name.trim() == BACKGROUND;
     (bottom && (replaced || background)).then_some(replaced && !named)
+}
+
+/// M6.1687: the bottom one of the top level of `tree` that the menu has not deleted (`gone`, Encore CS6: the next layer
+/// up once the PSD's bottom one is deleted), a layer or a group; `None` when every one is deleted.
+fn kept_bottom<'a>(
+    tree: &'a [PsdTreeNode],
+    gone: &dyn Fn(&PsdTreeNode) -> bool,
+) -> Option<&'a PsdTreeNode> {
+    tree.iter().rev().find(|node| !gone(node))
 }
 
 /// The name Encore gives the background's layer (the PSD's word, not one of the interface).
@@ -1539,29 +1555,62 @@ mod tests {
     /// nor one in a group, nor a group at the bottom.
     #[test]
     fn a_psds_bottom_layer_is_encores_background() {
-        use super::psd_background;
+        use super::{kept_bottom, psd_background};
+        let kept = &|_: &PsdTreeNode| false;
         let tree = vec![
             node("(+) Play", vec![node("art", Vec::new())]),
             node("Deco", Vec::new()),
             node("Paper", Vec::new()),
         ];
-        assert_eq!(psd_background(&tree, &[2], (true, false)), Some(true));
-        assert_eq!(psd_background(&tree, &[2], (false, false)), None);
-        assert_eq!(psd_background(&tree, &[2], (false, true)), Some(false));
-        assert_eq!(psd_background(&tree, &[1], (true, true)), None);
-        assert_eq!(psd_background(&tree, &[0, 0], (true, true)), None);
+        assert_eq!(psd_background(&tree, &[2], (true, false), kept), Some(true));
+        assert_eq!(psd_background(&tree, &[2], (false, false), kept), None);
+        assert_eq!(
+            psd_background(&tree, &[2], (false, true), kept),
+            Some(false)
+        );
+        assert_eq!(psd_background(&tree, &[1], (true, true), kept), None);
+        assert_eq!(psd_background(&tree, &[0, 0], (true, true), kept), None);
         let named = vec![node("Deco", Vec::new()), node("Background", Vec::new())];
-        assert_eq!(psd_background(&named, &[1], (false, true)), Some(false));
-        assert_eq!(psd_background(&named, &[1], (true, false)), Some(false));
+        assert_eq!(
+            psd_background(&named, &[1], (false, true), kept),
+            Some(false)
+        );
+        assert_eq!(
+            psd_background(&named, &[1], (true, false), kept),
+            Some(false)
+        );
         // Named Background with a transparency channel: not locked (it was, by its name, before M6.1512).
-        assert_eq!(psd_background(&named, &[1], (false, false)), None);
+        assert_eq!(psd_background(&named, &[1], (false, false), kept), None);
         let grouped = vec![
             node("Deco", Vec::new()),
             node("Back", vec![node("sky", Vec::new())]),
         ];
-        assert_eq!(psd_background(&grouped, &[1], (true, true)), None);
-        assert_eq!(psd_background(&grouped, &[1, 0], (true, true)), None);
-        assert_eq!(psd_background(&[], &[0], (true, true)), None);
+        assert_eq!(psd_background(&grouped, &[1], (true, true), kept), None);
+        assert_eq!(psd_background(&grouped, &[1, 0], (true, true), kept), None);
+        assert_eq!(psd_background(&[], &[0], (true, true), kept), None);
+        // M6.1687 (Encore CS6, 9.157): once the bottom layer is deleted, the next one up is the bottom, locked.
+        let paper_gone = &|node: &PsdTreeNode| node.name == "Paper";
+        assert_eq!(
+            psd_background(&tree, &[1], (true, false), paper_gone),
+            Some(true)
+        );
+        assert_eq!(psd_background(&tree, &[2], (true, false), paper_gone), None);
+        assert_eq!(
+            psd_background(&tree, &[1], (false, false), paper_gone),
+            None
+        );
+        assert_eq!(
+            kept_bottom(&tree, paper_gone).map(|node| node.name.as_str()),
+            Some("Deco")
+        );
+        // Only the button sets left: the bottom is a group (the video goes under them all, a Background of its own).
+        let sets_kept = &|node: &PsdTreeNode| !node.group;
+        assert!(kept_bottom(&tree, sets_kept).is_some_and(|node| node.group));
+        assert_eq!(psd_background(&tree, &[0], (true, false), sets_kept), None);
+        assert_eq!(
+            kept_bottom(&tree, &|_: &PsdTreeNode| true).map(|node| node.name.as_str()),
+            None
+        );
     }
 
     /// M6.620: a PSD's layer tree is read once for every window while the file is as it was, and again once it is
@@ -1788,5 +1837,126 @@ mod tests {
             ]
         );
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod bottom_left_tests {
+    #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
+
+    use crate::app::Selection;
+    use crate::ui_test::Window;
+    use crate::workspace::Panel;
+    use disccraft_photo::PsdLayer;
+    use disccraft_project::MenuId;
+    use serde_json::json;
+
+    /// The rows the last pass told in the Layers panel, from the top: each one's name and marks (`locked`).
+    fn told_rows(window: &Window) -> Vec<String> {
+        let bodies = window.app.panel_bodies.iter();
+        let mut bodies = bodies.filter(|(drawn, _)| *drawn == Panel::Layers);
+        let (_, body) = *bodies.next().unwrap();
+        let mut rows: Vec<(f32, String)> = (window.told().iter())
+            .filter(|(_, node)| node.role() == egui::accesskit::Role::TreeItem)
+            .filter_map(|(_, node)| {
+                let at = node
+                    .bounds()
+                    .map(|b| egui::pos2(b.x0 as f32, b.y0 as f32))?;
+                let name = node.label().unwrap_or("").to_owned();
+                body.contains(at + egui::vec2(1.0, 1.0))
+                    .then_some((at.y, name))
+            })
+            .collect();
+        rows.sort_by(|a, b| a.0.total_cmp(&b.0));
+        rows.into_iter().map(|(_, name)| name).collect()
+    }
+
+    /// M6.1687, as Encore CS6 shows a PSD menu whose bottom layer was deleted before a video was set
+    /// (docs/encore-behavior.md 9.157): the video takes the place of the layer left at the bottom, which the Layers panel
+    /// calls Background and locks (it kept its own name, unlocked, and the deleted layer was taken for the bottom); with
+    /// only button sets left, the video goes under them all, a locked Background row of its own (there was none).
+    #[test]
+    fn the_video_takes_the_place_of_the_bottom_layer_left() {
+        let dir = disccraft_test_support::TempDir::new("layers-bottom-left").unwrap();
+        let (w, h) = (720_u32, 480_u32);
+        let fill = |(x0, y0, x1, y1): (u32, u32, u32, u32), colour: [u8; 4]| {
+            let mut rgba = vec![0_u8; (w * h * 4) as usize];
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let at = ((y * w + x) * 4) as usize;
+                    rgba[at..at + 4].copy_from_slice(&colour);
+                }
+            }
+            rgba
+        };
+        let raster = |name: &str, rgba: Vec<u8>| PsdLayer::Raster {
+            name: name.to_owned(),
+            rgba,
+            visible: true,
+        };
+        let psd = dir.join("Left.psd");
+        disccraft_photo::write_layered_psd(
+            &psd,
+            w,
+            h,
+            &[
+                raster("Paper", fill((0, 0, 720, 480), [20, 30, 90, 255])),
+                raster("Deco", fill((100, 220, 620, 240), [255, 255, 255, 255])),
+                PsdLayer::Group {
+                    name: "(+) One".to_owned(),
+                    id: None,
+                    children: vec![raster(
+                        "art",
+                        fill((100, 100, 300, 160), [220, 40, 40, 255]),
+                    )],
+                },
+            ],
+        )
+        .unwrap();
+        let bars = crate::sweep_tests::write_bars(&dir);
+        let tree = disccraft_photo::psd_layer_tree(&psd).unwrap();
+        let id_of = |name: &str| {
+            let found = tree.iter().find(|node| node.name == name);
+            found.and_then(|node| node.id).unwrap()
+        };
+        let (paper, deco) = (id_of("Paper"), id_of("Deco"));
+        let mut seen = Vec::new();
+        for deleted in [vec![paper], vec![paper, deco]] {
+            let mut window = Window::new();
+            window.ctx.enable_accesskit();
+            window.app.language = crate::i18n::Language::En;
+            let video = window.run("asset.import", json!({ "path": bars }))["asset"]
+                .as_u64()
+                .unwrap();
+            let imported = window.run("menu.import", json!({ "path": psd.to_string_lossy() }));
+            let menu = MenuId(imported["menu"].as_u64().unwrap());
+            let _ = window.run(
+                "menu.deletePsdLayers",
+                json!({ "menu": menu.0, "layers": deleted }),
+            );
+            let _ = window.run(
+                "menu.setBackground",
+                json!({ "menu": menu.0, "video": video, "seconds": 4 }),
+            );
+            window.app.select(Selection::Menu(menu));
+            window.app.show_panel(Panel::MenuViewer);
+            window.app.show_panel(Panel::Layers);
+            let _ = window.settle_media();
+            let _ = window.settle();
+            seen.push(told_rows(&window));
+        }
+        let locked = format!("Background, {}", crate::i18n::tl!("locked"));
+        let deco_gone = &seen[0];
+        assert!(
+            deco_gone.last() == Some(&locked)
+                && !deco_gone.iter().any(|row| row.starts_with("Deco")),
+            "the bottom one deleted: {deco_gone:?}"
+        );
+        let sets_left = &seen[1];
+        assert!(
+            sets_left.last() == Some(&locked)
+                && sets_left.iter().any(|row| row.starts_with("(+) One")),
+            "only a set left: {sets_left:?}"
+        );
     }
 }

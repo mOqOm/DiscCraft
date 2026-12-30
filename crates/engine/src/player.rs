@@ -43,6 +43,19 @@ const AUDIO_CHUNK: f64 = 0.1;
 /// How far the sound may lag the clock before the late samples are skipped, in seconds, when the output does not say
 /// when it plays them.
 const AUDIO_LATE: f64 = 0.08;
+/// M6.1643: how late after the clock the output's first callback may come, in seconds, with callbacks of `frames` frames at
+/// `rate`, for the clock to start that much later, where the sound starts ([`AudioFeed::fill_heard`], [`Clock::start_later`]):
+/// a callback and [`AUDIO_LATE_HEARD`]. Up to [`AUDIO_LATE`] the sound stays as late as it started, as before. Of an output
+/// that asks for a whole buffer at a time, the first callback after the clock started (the first picture is there) comes up to
+/// a callback after it, and a little less than that each time when the output calls as it starts (as the tests' does): the
+/// picture is decoded a moment after that. With a big buffer chosen (85 ms for 4,096 frames at 48 kHz, 171 ms for 8,192) that
+/// was more than AUDIO_LATE, and so much of the start of the sound was skipped at every start. M6.1674: while the picture
+/// stands at its first for the sound ([`AudioFeed::hold_picture`]), up to [`MOST_PICTURE_DELAY`], as long as it stands there.
+fn start_late(frames: usize, rate: f64) -> f64 {
+    // `as`: frames of one callback.
+    AUDIO_LATE.max(frames as f64 / rate.max(1.0) + AUDIO_LATE_HEARD)
+}
+
 /// How far the sound may fall behind after its start before the late samples are skipped at once, in seconds, when the
 /// output says when it plays them (M6.1481, [`AudioFeed::fill_heard`]): what it falls behind where the output says it
 /// played silence is skipped there ([`AUDIO_GAP`]); this is for the rest (the decoder too slow, so that the queue ran
@@ -62,6 +75,9 @@ const AUDIO_MOST_LATENCY: f64 = 1.0;
 const PICTURE_LAG: f64 = 0.05;
 /// The longest the picture waits for the sound, in seconds (M6.1484).
 const MOST_PICTURE_DELAY: f64 = 1.0;
+/// M6.1682: what [`Clock::later`] holds once the picture went on from its first without the sound: a time of nothing (it
+/// counts from its zero), but not 0, which [`Clock::start_later`] takes the place of.
+const GONE_ON: f64 = f64::MIN_POSITIVE;
 /// The latest that a playback made ready still goes on where the one before it ended (M6.1515), in seconds: one that is later
 /// starts with its first picture then, as one that was not ready.
 const JOIN_LATE: f64 = 0.1;
@@ -420,6 +436,12 @@ struct Clock {
     delay: AtomicU64,
     /// The picture's time last given, in seconds since the zero (the same): it does not go back when the delay grows.
     shown: AtomicU64,
+    /// M6.1643: how much later than when the first picture was ready the clock counts from, in seconds (the same): the output's
+    /// first callback came that much later ([`Self::start_later`]). M6.1682: [`GONE_ON`] once the picture went on from its
+    /// first without the sound ([`Self::picture`]): it does not start later then.
+    later: AtomicU64,
+    /// M6.1643: the picture stands at its first until the output's first callback ([`AudioFeed::hold_picture`]).
+    held: AtomicBool,
     /// M6.1495: the playback was made ready ahead of its time ([`Player::start_ready`]) and has not been let go: the clock
     /// does not start.
     kept_back: AtomicBool,
@@ -455,9 +477,22 @@ impl Clock {
         true
     }
 
-    /// Starts the clock, once (the first picture is ready). Its zero, also when it had started.
+    /// Starts the clock, once (the first picture is ready). Its zero, also when it had started (M6.1643: as the first picture was
+    /// ready, for [`Self::picture`]).
     fn start(&self) -> Instant {
         *self.zero.get_or_init(Instant::now)
+    }
+
+    /// M6.1643: has the clock start `seconds` later than its zero, once, where the sound starts (the output's first callback came
+    /// that much later, a callback of a big buffer): whether it does now. The picture's time stands until then.
+    fn start_later(&self, seconds: f64) -> bool {
+        seconds.is_finite()
+            && seconds > 0.0
+            && self.zero.get().is_some()
+            && self
+                .later
+                .compare_exchange(0, seconds.to_bits(), Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
     }
 
     /// M6.1515: goes on where the playback on `before` ends, `length` seconds after its zero, also when that is a moment
@@ -508,6 +543,10 @@ impl Clock {
     /// M6.1540: how many seconds ago the next picture of the file was to be there, which is still being decoded, on a playback of
     /// `length` seconds: 0 when it is not late, and for a playback without a file's pictures.
     fn late(&self, length: Option<f64>) -> f64 {
+        // (M6.1643: not while the picture stands for the sound.)
+        if self.zero.get().is_some_and(|zero| self.holds(*zero)) {
+            return 0.0;
+        }
         let handed = f64::from_bits(self.handed.load(Ordering::Relaxed));
         let delay = f64::from_bits(self.delay.load(Ordering::Relaxed));
         let now = self.seconds().map_or(0.0, |now| now - delay);
@@ -519,15 +558,49 @@ impl Clock {
         }
     }
 
-    /// The zero, once the clock has started.
-    fn get(&self) -> Option<Instant> {
-        self.zero.get().copied()
+    /// M6.1643: the picture stands for the sound ([`AudioFeed::hold_picture`]), on a clock whose zero was `started`: at most
+    /// [`MOST_PICTURE_DELAY`] (an output that does not call).
+    fn holds(&self, started: Instant) -> bool {
+        self.held.load(Ordering::Acquire) && started.elapsed().as_secs_f64() < MOST_PICTURE_DELAY
     }
 
-    /// The picture's time, in seconds since the zero `started`: the clock's less the delay, never back.
+    /// The zero, once the clock has started (M6.1643: that much later, [`Self::start_later`]).
+    fn get(&self) -> Option<Instant> {
+        let later = f64::from_bits(self.later.load(Ordering::Relaxed));
+        let zero = self.zero.get().copied()?;
+        Some(
+            Duration::try_from_secs_f64(later)
+                .ok()
+                .and_then(|later| zero.checked_add(later))
+                .unwrap_or(zero),
+        )
+    }
+
+    /// The picture's time, in seconds since the zero `started`: the clock's less the delay, never back. (M6.1643: `started` is
+    /// the zero as the first picture was ready.)
+    ///
+    /// M6.1682: a picture that stood at its first for the sound for MOST_PICTURE_DELAY, the output not having called, goes on
+    /// from the zero, and the clock does not start later from then on ([`GONE_ON`]): the output's first callback, its clock read
+    /// a moment before, had it start up to that much later after this, and the picture, which had gone on, stood where it
+    /// was, ahead of its sound, as long (up to a second). Its sound is skipped to the clock instead, as one that comes later.
     fn picture(&self, started: Instant) -> f64 {
+        let elapsed = started.elapsed().as_secs_f64();
+        let held = self.holds(started);
+        if !held && self.held.load(Ordering::Acquire) {
+            let _ = self.later.compare_exchange(
+                0,
+                GONE_ON.to_bits(),
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            );
+        }
         let delay = f64::from_bits(self.delay.load(Ordering::Relaxed));
-        let now = (started.elapsed().as_secs_f64() - delay).max(0.0);
+        let later = f64::from_bits(self.later.load(Ordering::Relaxed));
+        let now = if held {
+            0.0
+        } else {
+            (elapsed - delay - later).max(0.0)
+        };
         // The bits of times of 0 or more are in their order.
         let shown = f64::from_bits(self.shown.fetch_max(now.to_bits(), Ordering::Relaxed));
         now.max(shown)
@@ -567,6 +640,16 @@ impl AudioFeed {
         self.shared.waits.store(waits, Ordering::Relaxed);
     }
 
+    /// M6.1643: for the first sound an output plays (`holds`, its buffer chosen): the picture stands at its first until the
+    /// output's first callback after the clock started (up to a callback after it: 171 ms for 8,192 frames at 48 kHz), and then
+    /// waits for the sound from there. It went on from the clock's zero, and stood at the picture there while it waited: the first
+    /// pictures came up before their sound. (Not for a picture on for more than [`MOST_PICTURE_DELAY`].) M6.1674: and the sound
+    /// is heard from its start where that first callback comes up to MOST_PICTURE_DELAY late (an output held up as it starts,
+    /// on a busy computer), the clock starting as much later: the picture stood at its first for it, and the start was skipped.
+    pub fn hold_picture(&self, holds: bool) {
+        self.shared.clock.held.store(holds, Ordering::Release);
+    }
+
     /// Fills `out` (interleaved, `channels` per frame) with the next sound: left and right on the first two
     /// channels (their mix on a single one), silence on the rest and while nothing is decoded yet.
     pub fn fill(&self, out: &mut [f32], channels: usize) {
@@ -588,13 +671,29 @@ impl AudioFeed {
     }
 
     /// [`Self::fill_heard`] at `now` seconds on the clock, up to the sound's frame `end` when there is one (M6.1515): how many
-    /// frames of `out` are before it, once the sound has come there. The sound that ends sooner is silent up to there.
+    /// frames of `out` are before it, once the sound has come there. The sound that ends sooner is silent up to there. As for
+    /// the first sound the output plays ([`Self::fill_on`]).
     fn fill_at(
         &self,
         out: &mut [f32],
         channels: usize,
         heard: Option<OutputTime>,
         now: f64,
+        end: Option<u64>,
+    ) -> Option<usize> {
+        self.fill_on(out, channels, heard, (now, true), end)
+    }
+
+    /// [`Self::fill_at`]. M6.1635: when it is the `first` sound the output plays (not one that follows another), nothing of it
+    /// there yet is not said to be short: it starts that much later, which is no break in the sound (and is skipped of when it
+    /// is later than the clock allows, which is said). A playback that was not made ready had nothing decoded yet for the
+    /// output's first buffer after its first picture, also on a computer that keeps up.
+    fn fill_on(
+        &self,
+        out: &mut [f32],
+        channels: usize,
+        heard: Option<OutputTime>,
+        (mut now, first): (f64, bool),
         end: Option<u64>,
     ) -> Option<usize> {
         let mut queue = self.shared.queue.lock().ok()?;
@@ -626,6 +725,27 @@ impl AudioFeed {
         let mut heard_after: Option<(f64, u64)> = None;
         let skipped = match latency {
             Some(latency) => {
+                // M6.1643: the first sound the output plays, the first time it says, up to a callback late (more than
+                // AUDIO_LATE): the clock starts as much later, where the sound starts, and nothing of it is skipped. (With the
+                // buffer chosen, the picture stood at its first up to here, `hold_picture`; else it went on from the zero, and
+                // stands until the clock is there again.) Not for one that follows another, whose clock is where that one ends.
+                // M6.1674: with the picture held, up to as long as it stands there.
+                // `as`: frames of one callback; of a second.
+                let late_by = late as f64 / rate;
+                let held = self.shared.clock.held.load(Ordering::Acquire);
+                let most = if held {
+                    MOST_PICTURE_DELAY
+                } else {
+                    start_late(out.len() / channels, rate)
+                };
+                if first
+                    && queue.allowed.is_none()
+                    && late_by > AUDIO_LATE
+                    && late_by <= most
+                    && self.shared.clock.start_later(late_by)
+                {
+                    (now, late) = (now - late_by, 0);
+                }
                 // The first time the output says: the sound stays as late as it started, as before (more than
                 // AUDIO_LATE is skipped now); what it falls behind after that is skipped where the output says it
                 // played silence (an output may say so over a few callbacks once it runs again), or once it is
@@ -678,13 +798,17 @@ impl AudioFeed {
                 self.shared.clock.wait(heard - latency);
             }
         }
+        // (M6.1643: the picture goes on from here, waiting for the sound.)
+        self.shared.clock.held.store(false, Ordering::Release);
         let frames = out.len() / channels;
         let before = end.map(|end| end.saturating_sub(queue.taken));
         // (`None`: the end is not in these.)
         let before =
             before.and_then(|left| usize::try_from(left).ok().filter(|left| *left <= frames));
         let mut taken = queue.take(out, channels, before.unwrap_or(frames));
-        queue.short |= taken < before.unwrap_or(frames) && !queue.done;
+        // (M6.1635: nothing of the first sound there yet: it starts later.)
+        let begins = first && queue.taken == 0 && taken == 0;
+        queue.short |= taken < before.unwrap_or(frames) && !queue.done && !begins;
         if end.is_some() && queue.done {
             taken = before.unwrap_or(frames);
         }
@@ -1200,6 +1324,9 @@ struct Shared {
     /// M6.1585: the time of the file where its playback ends, and how long that is on its clock, once the file is open
     /// ([`Player::file_end`], [`Player::length`]).
     end: Option<(f64, f64)>,
+    /// M6.1674: when the picture in `frame` was handed over, of black and of a still ([`Player::take_frame_handed`]).
+    #[cfg(test)]
+    handed_at: Option<Instant>,
 }
 
 /// Real-time playback of one video file.
@@ -1328,6 +1455,13 @@ impl Player {
         if let Some(worker) = &self.worker {
             worker.thread().unpark();
         }
+    }
+
+    /// M6.1654: whether its first picture is there: one made ready ([`Player::start_ready`]) may start at any moment, and the sound
+    /// given to follow another ([`AudioOutlet::then`]) goes on from there when the output comes to it.
+    #[must_use]
+    pub fn is_ready(&self) -> bool {
+        self.clock.ready.load(Ordering::Acquire)
     }
 
     /// M6.1323: plays black from `from_seconds` up to `until` seconds (a gap between a timeline's clips, which the disc
@@ -1481,6 +1615,8 @@ impl Player {
             unmade: None,
             unmade_taken: false,
             end: None,
+            #[cfg(test)]
+            handed_at: None,
         }));
         let stop = Arc::new(AtomicBool::new(false));
         let clock = Arc::new(clock);
@@ -1651,6 +1787,15 @@ impl Player {
             .lock()
             .ok()
             .and_then(|mut shared| shared.frame.take())
+    }
+
+    /// M6.1674: [`Self::take_frame`], and when it was handed over (of black and of a still): what a test times the picture by,
+    /// as its own thread may take it later on a busy computer.
+    #[cfg(test)]
+    fn take_frame_handed(&self) -> Option<(PlayerFrame, Option<Instant>)> {
+        let mut shared = self.shared.lock().ok()?;
+        let frame = shared.frame.take()?;
+        Some((frame, shared.handed_at.take()))
     }
 
     /// Where playback is.
@@ -2052,6 +2197,10 @@ fn play_held(
                 height,
                 rgb: rgb.clone(),
             });
+            #[cfg(test)]
+            {
+                shared.handed_at = Some(Instant::now());
+            }
         }
         shown = Some(index);
     }
@@ -2505,6 +2654,7 @@ mod tests {
                 unmade: None,
                 unmade_taken: false,
                 end: None,
+                handed_at: None,
             })
         };
         // The clock began ten seconds ago.
@@ -2578,7 +2728,7 @@ mod tests {
 
     /// M6.1495: a playback made ready ahead opens its file and decodes its first picture and its sound, and neither shows,
     /// is heard nor runs before it is let go; then it plays from its first frame to its end. One that is not wanted after
-    /// all is dropped without waiting for its workers, which end on their own.
+    /// all is dropped without waiting for its workers, which end on their own. M6.1654: it says when its first picture is there.
     #[test]
     fn a_playback_made_ready_plays_once_it_is_let_go() {
         let Some(ffmpeg) = disccraft_test_support::ffmpeg() else {
@@ -2630,6 +2780,7 @@ mod tests {
         until("the sound is not decoded", &|| {
             !feed.shared.queue.lock().unwrap().samples.is_empty()
         });
+        until("the first picture is not there", &|| player.is_ready());
         std::thread::sleep(Duration::from_millis(300));
         assert_eq!(player.poll(), (None, PlayerStatus::Playing));
         let mut out = [1.0_f32; 64];
@@ -3816,6 +3967,210 @@ mod tests {
         }
     }
 
+    /// M6.1643: a sound whose output's first callback after the clock started comes up to a callback and AUDIO_LATE_HEARD after
+    /// it, more than AUDIO_LATE (a callback of 171 ms, 168 ms late: a big buffer chosen), is heard from its start: the clock
+    /// starts as much later, and the picture waits for the sound from there as for a start in time (with the buffer chosen, the
+    /// output's time to play, 341 ms, less the picture's way to the screen; with the device's own, not). (Before, the 168 ms were
+    /// skipped, and the sound said to be short.) A start up to AUDIO_LATE late (50 ms) is kept as late as before; more than a
+    /// callback and AUDIO_LATE_HEARD late (200 ms), and a start 100 ms late with callbacks of 10 ms, are skipped as before. The
+    /// limit is AUDIO_LATE for callbacks of 480 frames at 48 kHz, and of 2,400.
+    #[test]
+    fn a_start_up_to_a_callback_late_is_heard() {
+        let heard = |latency: f64, now: f64| {
+            Some(OutputTime {
+                latency: Duration::from_secs_f64(latency),
+                at: Duration::from_secs_f64(now + latency),
+            })
+        };
+        for (frames, start, latency, waits, (taken_then, short), (waited, later)) in [
+            (
+                171,
+                0.168,
+                0.341,
+                true,
+                ((342, 0, 658), false),
+                (0.291, 0.168),
+            ),
+            (
+                171,
+                0.168,
+                0.341,
+                false,
+                ((342, 0, 658), false),
+                (0.0, 0.168),
+            ),
+            (171, 0.05, 0.341, true, ((342, 0, 658), false), (0.341, 0.0)),
+            (171, 0.2, 0.341, true, ((542, 0, 458), true), (0.291, 0.0)),
+            (10, 0.1, 0.022, true, ((120, 0, 880), true), (0.0, 0.0)),
+            (10, 0.1, 0.022, false, ((120, 0, 880), true), (0.0, 0.0)),
+        ] {
+            let case = format!("{frames} {start} {waits}");
+            let feed = queued_feed(1000, Duration::ZERO, 1000);
+            feed.picture_waits(waits);
+            let mut out = vec![0.0_f32; frames * 2];
+            feed.fill_at(&mut out, 2, heard(latency, start), start, None);
+            let clock = &feed.shared.clock;
+            let moved = f64::from_bits(clock.later.load(Ordering::Relaxed));
+            assert!((moved - later).abs() < 1e-6, "{case}: {moved}, not {later}");
+            // (The clock's time a callback on, from where it starts now.)
+            let next = start + frames as f64 / 1000.0 - moved;
+            feed.fill_at(&mut out, 2, heard(latency, next), next, None);
+            assert_eq!(taken(&feed), taken_then, "{case}");
+            let was_short = feed.shared.queue.lock().unwrap().short;
+            assert_eq!(was_short, short, "{case}");
+            let delay = f64::from_bits(clock.delay.load(Ordering::Relaxed));
+            assert!(
+                (delay - waited).abs() < 1e-6,
+                "{case}: {delay}, not {waited}"
+            );
+        }
+        assert_eq!(super::start_late(480, 48_000.0), super::AUDIO_LATE);
+        assert_eq!(super::start_late(2_400, 48_000.0), super::AUDIO_LATE);
+        assert!((super::start_late(8_192, 48_000.0) - 0.190_667).abs() < 1e-6);
+    }
+
+    /// M6.1674: a sound whose output's first callback comes later than a callback and AUDIO_LATE_HEARD after the clock started
+    /// (200 ms and 900 ms with callbacks of 171 ms: an output held up as it starts, on a busy computer), while the picture
+    /// stands at its first for it (`hold_picture`, its buffer chosen), is heard from its start too: the clock starts as much
+    /// later, up to MOST_PICTURE_DELAY, as the picture stood there all the while, and the picture waits for the sound from
+    /// there as for a start in time. Later than that (1.2 s), and with the picture not held (it went on from the zero), it is
+    /// skipped as before. (Before, a start more than 191 ms late was skipped while the picture stood at its first: with 16 busy
+    /// threads on the 4 processors of a_sound_that_starts_a_big_callback_late_is_heard_from_its_start, its first 195 to 205 ms
+    /// in 10 of 20 starts.)
+    #[test]
+    fn a_start_the_picture_stands_for_is_heard_up_to_the_longest_it_waits() {
+        let heard = |latency: f64, now: f64| {
+            Some(OutputTime {
+                latency: Duration::from_secs_f64(latency),
+                at: Duration::from_secs_f64(now + latency),
+            })
+        };
+        let frames = 171;
+        for (start, holds, (taken_then, short), later) in [
+            (0.2, true, ((342, 0, 1658), false), 0.2),
+            (0.9, true, ((342, 0, 1658), false), 0.9),
+            (1.2, true, ((1542, 0, 458), true), 0.0),
+            (0.2, false, ((542, 0, 1458), true), 0.0),
+        ] {
+            let case = format!("{start} {holds}");
+            let feed = queued_feed(1000, Duration::ZERO, 2000);
+            feed.picture_waits(true);
+            feed.hold_picture(holds);
+            let mut out = vec![0.0_f32; frames * 2];
+            feed.fill_at(&mut out, 2, heard(0.341, start), start, None);
+            let clock = &feed.shared.clock;
+            let moved = f64::from_bits(clock.later.load(Ordering::Relaxed));
+            assert!((moved - later).abs() < 1e-6, "{case}: {moved}, not {later}");
+            let next = start + frames as f64 / 1000.0 - moved;
+            feed.fill_at(&mut out, 2, heard(0.341, next), next, None);
+            assert_eq!(taken(&feed), taken_then, "{case}");
+            let was_short = feed.shared.queue.lock().unwrap().short;
+            assert_eq!(was_short, short, "{case}");
+            let delay = f64::from_bits(clock.delay.load(Ordering::Relaxed));
+            assert!((delay - 0.291).abs() < 1e-6, "{case}: {delay}, not 0.291");
+        }
+    }
+
+    /// M6.1643: a clock that starts later ([`super::Clock::start_later`]) counts from there, once: its zero is that much later,
+    /// and the picture's time, which went on from the zero, stands until the clock is there again; a clock that has not started
+    /// does not.
+    #[test]
+    fn a_clock_that_starts_later_counts_from_there() {
+        let clock = super::Clock::default();
+        assert!(!clock.start_later(0.1));
+        let started = Instant::now()
+            .checked_sub(Duration::from_millis(200))
+            .unwrap();
+        clock.zero.set(started).unwrap();
+        let before = clock.picture(started);
+        assert!(before >= 0.2, "{before}");
+        assert!(clock.start_later(0.15));
+        assert!(!clock.start_later(0.05));
+        let zero = clock.get().unwrap();
+        assert!((zero.duration_since(started).as_secs_f64() - 0.15).abs() < 1e-6);
+        let seconds = clock.seconds().unwrap();
+        assert!((0.05..0.1).contains(&seconds), "{seconds}");
+        // (Stands where it was, at least 0.2 s, until the clock is there.)
+        let now = clock.picture(started);
+        assert!(now >= before && now < before + 0.01, "{now}, {before}");
+    }
+
+    /// M6.1643: a picture held for the sound ([`AudioFeed::hold_picture`]) stands at its first, and is not late, until the
+    /// output's first callback (or a second, MOST_PICTURE_DELAY: an output that does not call); then it goes on from there.
+    /// M6.1674: from its first, also where that callback comes 200 ms late (more than a callback of 10 frames and
+    /// AUDIO_LATE_HEARD): the clock starts as much later, as the picture stood there all the while, and the sound is heard from
+    /// its start. (The start of the sound was skipped, and the picture went on from the clock's zero, 0.2 s on and late.) A
+    /// callback later than MOST_PICTURE_DELAY (1.2 s) goes on from the zero, as before.
+    #[test]
+    fn a_picture_held_for_the_sound_stands_until_the_output_calls() {
+        let held = |ago: u64| {
+            let feed = queued_feed(1000, Duration::from_millis(ago), 500);
+            feed.hold_picture(true);
+            feed
+        };
+        let feed = held(200);
+        let clock = &feed.shared.clock;
+        clock.hands(0.04);
+        let zero = clock.zero.get().copied().unwrap();
+        assert_eq!(clock.picture(zero), 0.0);
+        assert_eq!(clock.late(None), 0.0);
+        let mut out = vec![0.0_f32; 10 * 2];
+        let heard = OutputTime {
+            latency: Duration::from_millis(22),
+            at: Duration::from_millis(222),
+        };
+        let _ = feed.fill_at(&mut out, 2, Some(heard), 0.2, None);
+        let now = clock.picture(zero);
+        assert!((0.0..0.05).contains(&now), "{now}");
+        assert!(clock.late(None) < 0.05);
+        let feed = held(1_200);
+        let clock = &feed.shared.clock;
+        clock.hands(0.04);
+        let zero = clock.zero.get().copied().unwrap();
+        let heard = OutputTime {
+            latency: Duration::from_millis(22),
+            at: Duration::from_millis(1_222),
+        };
+        let _ = feed.fill_at(&mut out, 2, Some(heard), 1.2, None);
+        let now = clock.picture(zero);
+        assert!((1.2..1.3).contains(&now), "{now}");
+        assert!(clock.late(None) > 1.1);
+        let feed = held(1_100);
+        let zero = feed.shared.clock.zero.get().copied().unwrap();
+        assert!(feed.shared.clock.picture(zero) > 1.0);
+    }
+
+    /// M6.1682: a picture that went on from its first once it stood there for MOST_PICTURE_DELAY (the output did not call) is
+    /// not put back by the output's first callback, its clock read a moment before that (here 0.95 s on, the picture asked for
+    /// at 1.5 s): the clock does not start later, and the sound is skipped to it, as for a later callback. The clock started
+    /// as much later (M6.1674), and the picture, which had gone on, stood where it was for as long, ahead of its sound (0.95 s
+    /// here, up to a second where the callback came about a second after the clock started).
+    #[test]
+    fn a_picture_gone_on_from_its_first_is_not_put_back_by_the_output() {
+        let feed = queued_feed(1000, Duration::from_millis(1_500), 2000);
+        feed.picture_waits(true);
+        feed.hold_picture(true);
+        let clock = &feed.shared.clock;
+        let zero = clock.zero.get().copied().unwrap();
+        // (The picture's thread, as it stood for a second.)
+        let shown = clock.picture(zero);
+        assert!(shown >= 1.5, "{shown}");
+        let heard = OutputTime {
+            latency: Duration::from_millis(22),
+            at: Duration::from_millis(972),
+        };
+        let mut out = vec![0.0_f32; 171 * 2];
+        let _ = feed.fill_at(&mut out, 2, Some(heard), 0.95, None);
+        let picture = clock.picture(zero);
+        let sound = clock.seconds().unwrap();
+        assert!(
+            picture <= sound,
+            "the picture at {picture} s, its sound at {sound} s"
+        );
+        // (Its first 950 frames skipped, then a callback's taken.)
+        assert_eq!(taken(&feed), (1121, 0, 879));
+    }
+
     /// A mono WAV of `seconds` at 48 kHz whose level tells its time: 1 and one more each 1/4000 of a second.
     fn timed_wav(path: &std::path::Path, seconds: u32) {
         let samples = 48_000 * seconds;
@@ -3899,6 +4254,116 @@ mod tests {
                 assert!(
                     tried < 10,
                     "{waits}: {:.1} ms ahead, not {ahead}",
+                    middle * 1000.0
+                );
+            }
+        }
+    }
+
+    /// M6.1643: a playback whose output takes 8,192 frames at a time (171 ms, a big buffer), and says it plays them two
+    /// callbacks on, and whose first callback after the clock started comes 168 ms after it (as an output that starts with a
+    /// callback, and the first picture a moment after it): the sound is heard from its start, and the picture comes up with it,
+    /// as with a start in time (`the_picture_is_handed_over_to_come_up_with_its_sound`): the buffer chosen, the picture's
+    /// own way to the screen before its sound; the device's own, with it. With the buffer chosen, no picture but the first comes
+    /// before the output's first callback. (Before, the first 168 ms of the sound were skipped, and the first pictures, of up
+    /// to 168 ms, came before the callback, with no sound.)
+    ///
+    /// M6.1674: the output plays on its own clock, a buffer after the one before, and says so (as a device does): this thread
+    /// held up on a busy computer takes the sound later, but it is heard when it was due. And the pictures are timed where they
+    /// were handed over (`take_frame_handed`), not where this thread took them. (It said the sound was heard when this thread
+    /// took it, and timed the pictures where it took them: with 16 busy threads on its 4 processors, the picture was 26 to 48
+    /// ms ahead of the sound as this thread took it, where it was 49 ms as it was handed over.)
+    #[test]
+    fn a_sound_that_starts_a_big_callback_late_is_heard_from_its_start() {
+        let dir = disccraft_test_support::TempDir::new("engine-big-callback").unwrap();
+        let wav = dir.path().join("times.wav");
+        timed_wav(&wav, 3);
+        let long = 8_192.0 / 48_000.0;
+        let latency = Duration::from_secs_f64(2.0 * long);
+        for (waits, ahead) in [(true, super::PICTURE_LAG), (false, 2.0 * long)] {
+            // A busy computer can hold this thread (the output) up: then it plays again, up to 10 times.
+            for tried in 1.. {
+                let audio = PlayerAudio {
+                    stream: 0,
+                    path: wav.clone(),
+                    rate: 48_000,
+                    from: Some(0.0),
+                    until: None,
+                    parts: Vec::new(),
+                };
+                let player =
+                    Player::start_black(Some(audio), (0.0, 2.0), 25.0, Some((16, 12)), 1.0);
+                let feed = player.audio().unwrap();
+                feed.picture_waits(waits);
+                // (As the output does as it starts.)
+                feed.hold_picture(waits);
+                let began = Instant::now();
+                let zero = loop {
+                    if let Some(zero) = feed.shared.clock.get() {
+                        break zero;
+                    }
+                    assert!(began.elapsed() < disccraft_test_support::LONGEST_WAIT);
+                    std::thread::sleep(Duration::from_millis(1));
+                };
+                let mut out = vec![0.0_f32; 8_192 * 2];
+                // (When each callback is heard, the sound's time then; the sound's time first heard; the pictures that came
+                // before the first callback.)
+                let (mut handed, mut apart, mut first) =
+                    (Vec::<(f64, f64)>::new(), Vec::new(), None);
+                let mut early = Vec::new();
+                let mut next = 0.168_f64;
+                while player.status() == PlayerStatus::Playing {
+                    assert!(began.elapsed() < disccraft_test_support::LONGEST_WAIT);
+                    let now = zero.elapsed().as_secs_f64();
+                    if now >= next {
+                        // When the output plays what it takes: on its own clock, a buffer after the one before, and that much
+                        // sooner after it takes it when it is held up (as a device says).
+                        let plays = next + latency.as_secs_f64();
+                        let heard = OutputTime {
+                            latency: Duration::from_secs_f64((plays - now).max(0.0)),
+                            at: Duration::from_secs_f64(plays),
+                        };
+                        feed.fill_heard(&mut out, 2, Some(heard));
+                        let level = f64::from(out[0]) * 32_768.0;
+                        if level >= 1.0 {
+                            let sound = (level - 1.0) / 4000.0;
+                            first.get_or_insert(sound);
+                            handed.push((plays, sound));
+                        }
+                        next += long;
+                    }
+                    // (Timed where it was handed over: this thread may take it later on a busy computer.)
+                    if let Some((frame, at)) = player.take_frame_handed() {
+                        let taken = zero.elapsed().as_secs_f64();
+                        let now =
+                            at.map_or(taken, |at| at.saturating_duration_since(zero).as_secs_f64());
+                        if handed.is_empty() && first.is_none() && now < 0.168 {
+                            early.push(frame.seconds);
+                        }
+                        // How far the picture is ahead of the sound heard now.
+                        if let Some((at, sound)) = handed.iter().rev().find(|(at, _)| *at <= now) {
+                            apart.push(frame.seconds - (sound + (now - at)));
+                        }
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                apart.sort_by(f64::total_cmp);
+                let middle = apart.get(apart.len() / 2).copied().unwrap_or(f64::NAN);
+                let first = first.unwrap_or(f64::NAN);
+                println!(
+                    "{waits}: first heard {:.1} ms, {} pictures, {:.1} ms ahead of the sound, before the first callback {early:?}",
+                    first * 1000.0,
+                    apart.len(),
+                    middle * 1000.0
+                );
+                let held = !waits || early.iter().all(|seconds| *seconds == 0.0);
+                if first < 0.001 && held && apart.len() > 20 && (middle - ahead).abs() < 0.02 {
+                    break;
+                }
+                assert!(
+                    tried < 10,
+                    "{waits}: first heard {:.1} ms, {:.1} ms ahead, not {ahead}, before the first callback {early:?}",
+                    first * 1000.0,
                     middle * 1000.0
                 );
             }

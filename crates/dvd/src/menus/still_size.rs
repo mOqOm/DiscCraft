@@ -18,10 +18,17 @@
 //! anything a start cannot be coded in is coded again. The build codes each menu as large as it is whatever the answer; the
 //! answer sets what the disc is estimated at, and the titles' rate where it is fitted to the disc
 //! ([`crate::prepare`]'s `capacity_bits`), so it has to be the one this program codes.
+//!
+//! M6.1623: several menus are coded at a time ([`at_a_time`]: as the processor's threads and the memory allow), on a few
+//! threads that take them in turn ([`ahead`]), and a thread that waits starts all of those it asks about before it waits for
+//! the first ([`still_videos`]): they were coded one after another (a thread for each menu waited for its turn with its
+//! picture drawn), and the command line's check and estimate, and a build, coded each when it came to it. What each is coded in
+//! is the same either way.
 
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 
 use disccraft_project::{
     Asset, AssetKind, DiscSettings, Menu, MenuBackground, MenuThumbnail, Project,
@@ -273,6 +280,35 @@ struct Slot {
     answer: OnceLock<Option<Sample>>,
     /// Whether a thread works it out (or has).
     started: AtomicBool,
+    /// M6.1629: whether it could not be coded as the coding was asked to stop ([`disccraft_transcode::stop_requested`]: a
+    /// build's or Transcode Now's Stop, which stays asked until the next one starts): `answer` is then no answer, and the
+    /// menu is coded again once that is not asked ([`slot_in`]). It was counted at a moving menu's rate until it was changed.
+    stopped: AtomicBool,
+}
+
+impl Slot {
+    /// [`sampled`] of `menu` of `project` into it, unless it is known (or worked out by another thread, which is waited
+    /// for): what it is coded in.
+    fn sampled(
+        &self,
+        project: &Project,
+        menu: &Menu,
+        coding: &Coding,
+        room: usize,
+    ) -> Option<Sample> {
+        *self.answer.get_or_init(|| {
+            let found = sampled(project, menu, coding, room);
+            if found.is_none() && disccraft_transcode::stop_requested() {
+                self.stopped.store(true, Ordering::Release);
+            }
+            found
+        })
+    }
+
+    /// Whether it is no answer any more: it was stopped, and the coding is not asked to stop now.
+    fn stopped_before(&self) -> bool {
+        self.stopped.load(Ordering::Acquire) && !disccraft_transcode::stop_requested()
+    }
 }
 
 /// What is known: each menu as it was asked about, the latest last.
@@ -281,8 +317,110 @@ static KNOWN: Mutex<Vec<(Key, Arc<Slot>)>> = Mutex::new(Vec::new());
 static DRAWN: Mutex<Vec<((Coding, u64), Sample)>> = Mutex::new(Vec::new());
 /// The sound files of the menus being worked out on threads of their own, once for each.
 static AHEAD: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
-/// Held while a menu is coded: one at a time (the encoders take all the processors).
-static CODING: Mutex<()> = Mutex::new(());
+/// M6.1623: the menus to be worked out on threads of their own, and how many threads work them out ([`ahead`]).
+static WAITING: Mutex<Waiting> = Mutex::new(Waiting {
+    menus: VecDeque::new(),
+    threads: 0,
+});
+/// The pictures being coded now, each by how it is coded and a hash of it ([`at_a_time`] at the most: [`Turn`]).
+static CODING: Mutex<Vec<(Coding, u64)>> = Mutex::new(Vec::new());
+/// Told when one of them is done.
+static CODED: Condvar = Condvar::new();
+
+/// M6.1623: the most menus coded at a time. On a PC of 32 threads busy with other work (a third to nine tenths of the
+/// processor), the starts of eight menus' different pictures were coded in 2.4 to 2.8 s one at a time, 1.6 to 1.8 s two at a
+/// time, 1.2 to 1.5 s four and 1.2 to 1.3 s eight at a time on a DVD, and in 30 to 43 s, 17 to 23 s, 10 to 35 s and 9 to 14
+/// s on a Blu-ray in HD (H.264).
+const MOST_AT_A_TIME: usize = 4;
+/// The processor's threads for which another one is coded at a time: an encoder keeps several busy (and the build's
+/// conversions and what plays in the window are left the rest).
+const THREADS_OF_A_CODING: usize = 8;
+/// What coding a DVD's menu takes of the memory, bytes, at the most, its picture drawn: 22 to 25 MB of a picture of 720 ×
+/// 480 (a PSD is drawn from its layers).
+const DVD_CODING_BYTES: u64 = 128 << 20;
+/// And a Blu-ray's in HD: 160 to 196 MB in H.264 and 86 MB in MPEG-2, of a picture of 1920 × 1080.
+const HD_CODING_BYTES: u64 = 512 << 20;
+
+/// A menu to be worked out on a thread of its own: [`sampled`] of it, into `slot`.
+struct Job {
+    project: Arc<Project>,
+    menu: Menu,
+    coding: Coding,
+    room: usize,
+    slot: Arc<Slot>,
+    /// Its sound file, which is not being worked out any more when it is.
+    sound: Option<PathBuf>,
+}
+
+/// The menus to be worked out on threads of their own, in their turn, and how many threads work them out.
+struct Waiting {
+    menus: VecDeque<Job>,
+    threads: usize,
+}
+
+/// How many menus' pictures are coded at a time as `coding` says: one for every [`THREADS_OF_A_CODING`] of the processor's
+/// threads, no more than the memory for the conversions holds (one when that is not known) nor than videos are converted at a
+/// time (Preferences ▸ Memory), [`MOST_AT_A_TIME`] at the most, and one at least; one while videos are converted (a build,
+/// Transcode Now), as before.
+fn at_a_time(coding: &Coding) -> usize {
+    #[cfg(test)]
+    if let most @ 1.. = tests::AT_A_TIME.load(Ordering::Relaxed) {
+        return most;
+    }
+    let each = match coding {
+        Coding::Dvd { .. } => DVD_CODING_BYTES,
+        Coding::Hd(_) => HD_CODING_BYTES,
+    };
+    if disccraft_transcode::conversions_now() > 0 {
+        return 1;
+    }
+    at_a_time_on(
+        disccraft_transcode::threads(),
+        disccraft_transcode::memory_for_conversions(),
+        crate::parallel::workers_for(MOST_AT_A_TIME),
+        each,
+    )
+}
+
+/// [`at_a_time`] on `threads`, with `memory` for the conversions (0: not known), when `chosen` are converted at a time at the
+/// most and each takes so much memory (`each`), while no video is converted.
+fn at_a_time_on(threads: usize, memory: u64, chosen: usize, each: u64) -> usize {
+    let held = match memory {
+        0 => 1,
+        memory => usize::try_from(memory / each.max(1)).unwrap_or(usize::MAX),
+    };
+    (threads / THREADS_OF_A_CODING)
+        .min(held)
+        .min(chosen)
+        .clamp(1, MOST_AT_A_TIME)
+}
+
+/// Held while a picture is coded: no more than [`at_a_time`] are, and each once at a time (the menus of one look are coded
+/// once: the second finds what the first was coded in).
+struct Turn((Coding, u64));
+
+impl Turn {
+    /// Waits until fewer than `most` are coded, and not the picture `drawn` (how it is coded and a hash of it).
+    fn take(most: usize, drawn: &(Coding, u64)) -> Self {
+        let mut coding = CODING.lock().unwrap_or_else(PoisonError::into_inner);
+        while coding.len() >= most || coding.contains(drawn) {
+            coding = CODED.wait(coding).unwrap_or_else(PoisonError::into_inner);
+        }
+        coding.push(drawn.clone());
+        Self(drawn.clone())
+    }
+}
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        let mut coding = CODING.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(at) = coding.iter().position(|other| *other == self.0) {
+            let _ = coding.swap_remove(at);
+        }
+        // (All: those waiting for another number, or for this picture.)
+        CODED.notify_all();
+    }
+}
 
 /// How many menus' (and pictures') sizes are remembered while `project` is asked about: [`KNOWN_MENUS`], or as many as it has
 /// menus whose pictures stand still ([`MOST_KNOWN_MENUS`] at the most). M6.1539: always the 64 at the most, as
@@ -302,10 +440,15 @@ fn slot(key: &Key, room: usize) -> Option<Arc<Slot>> {
     Some(slot_in(&mut known, key, room))
 }
 
-/// [`slot`] in `known`.
+/// [`slot`] in `known`. M6.1629: one whose coding was stopped is replaced once the coding is not asked to stop.
 fn slot_in(known: &mut Vec<(Key, Arc<Slot>)>, key: &Key, room: usize) -> Arc<Slot> {
-    if let Some((_, slot)) = known.iter().find(|(other, _)| other == key) {
-        return Arc::clone(slot);
+    if let Some(at) = known.iter().position(|(other, _)| other == key) {
+        match known.get(at) {
+            Some((_, slot)) if !slot.stopped_before() => return Arc::clone(slot),
+            _ => {
+                let _ = known.remove(at);
+            }
+        }
     }
     if known.len() >= room {
         // (The oldest that is known goes; what is worked out stays.)
@@ -346,38 +489,67 @@ pub(crate) fn stands_still(menu: &Menu) -> bool {
         && !menu.plays_buttons()
 }
 
-/// [`StillVideo`] of `menu`, which plays as `play` says on `project`'s disc.
-pub(crate) fn still_video(project: &Project, menu: &Menu, play: &PlayOnDisc) -> StillVideo {
-    if !stands_still(menu) {
-        return StillVideo::Moves;
-    }
-    let Some(coding) = Coding::of(project, menu, play) else {
-        return StillVideo::Moves;
-    };
-    let key = Key::of(project, menu, coding);
+/// [`StillVideo`] of each of `menus`, which play as each says on `project`'s disc, in their order. M6.1623: those not known
+/// yet are all started on threads of their own ([`ahead`]) before any is waited for, also by a thread that waits (the
+/// command line's check and estimate, a build): it coded each when it came to it.
+pub(crate) fn still_videos(project: &Project, menus: &[(&Menu, &PlayOnDisc)]) -> Vec<StillVideo> {
     let room = room_for(project);
-    let answer = match slot(&key, room) {
-        None => sampled(project, menu, &key.coding, room),
-        Some(slot) => match slot.answer.get() {
-            Some(known) => *known,
-            None if !disccraft_transcode::waits_for_answers() => {
-                if ahead((project, &mut None), menu, (&key, room), &slot) {
-                    disccraft_transcode::note_not_waited();
-                    return StillVideo::NotYet;
-                }
-                slot.answer.get().copied().flatten()
+    let looked: Vec<Option<(Key, Option<Arc<Slot>>)>> = menus
+        .iter()
+        .map(|(menu, play)| {
+            if !stands_still(menu) {
+                return None;
             }
-            None => {
-                slot.started.store(true, Ordering::Release);
-                *slot
-                    .answer
-                    .get_or_init(|| sampled(project, menu, &key.coding, room))
+            let key = Key::of(project, menu, Coding::of(project, menu, play)?);
+            let slot = slot(&key, room);
+            Some((key, slot))
+        })
+        .collect();
+    let mut copy = None;
+    let started: Vec<bool> = menus
+        .iter()
+        .zip(&looked)
+        .map(|((menu, _), looked)| match looked {
+            Some((key, Some(slot))) if slot.answer.get().is_none() => {
+                ahead((project, &mut copy), menu, (key, room), slot)
             }
-        },
-    };
-    let Some(sample) = answer else {
-        return StillVideo::Moves;
-    };
+            _ => false,
+        })
+        .collect();
+    let waits = disccraft_transcode::waits_for_answers();
+    let found = menus.iter().zip(looked).zip(started);
+    found
+        .map(|(((menu, play), looked), started)| {
+            let Some((key, slot)) = looked else {
+                return StillVideo::Moves;
+            };
+            let answer = match slot {
+                None => sampled(project, menu, &key.coding, room),
+                Some(slot) => match slot.answer.get() {
+                    Some(known) => *known,
+                    None if !waits && started => {
+                        disccraft_transcode::note_not_waited();
+                        return StillVideo::NotYet;
+                    }
+                    None if !waits => slot.answer.get().copied().flatten(),
+                    // (As the thread that was to work it out does, if it has not begun: the two do not both. M6.1629: one
+                    // that thread was stopped in by a Stop asked before, such as the one the build that asks has ended,
+                    // is coded here again.)
+                    None => match slot.sampled(project, menu, &key.coding, room) {
+                        None if slot.stopped_before() => sampled(project, menu, &key.coding, room),
+                        found => found,
+                    },
+                },
+            };
+            answer.map_or(StillVideo::Moves, |sample| {
+                sized(project, (menu, play), sample)
+            })
+        })
+        .collect()
+}
+
+/// [`StillVideo`] of `menu`, which plays as `play` says on `project`'s disc, when the start of its video is coded in `sample`.
+fn sized(project: &Project, (menu, play): (&Menu, &PlayOnDisc), sample: Sample) -> StillVideo {
     let (run, (num, den)) = run_on_disc(project, menu, play.seconds);
     let bits = sample.bits(run.frames(), &run.gop_starts());
     // A picture coded near its rate is coded at it in the end.
@@ -391,7 +563,8 @@ pub(crate) fn still_video(project: &Project, menu: &Menu, play: &PlayOnDisc) -> 
 
 /// Starts working out on a thread of its own what the video of `menu` (`key`, with `room` for so many: [`room_for`]) is coded
 /// in, unless a thread works it out already. Whether it is not known yet. The thread has a copy of `project` (`copy`: one for
-/// all the threads started with it).
+/// all the menus started with it). M6.1623: the menus wait in turn for [`at_a_time`] threads (each had one: a project of
+/// 100 menus had 100 threads, each with its picture drawn, waiting to code it one at a time).
 fn ahead(
     (project, copy): (&Project, &mut Option<Arc<Project>>),
     menu: &Menu,
@@ -405,24 +578,55 @@ fn ahead(
     if let (Ok(mut ahead), Some(sound)) = (AHEAD.lock(), &sound) {
         ahead.push(sound.clone());
     }
-    let project = Arc::clone(copy.get_or_insert_with(|| Arc::new(project.clone())));
-    let (menu, coding) = (menu.clone(), key.coding.clone());
-    let worked_out = Arc::clone(slot);
-    let done = sound.clone();
+    let job = Job {
+        project: Arc::clone(copy.get_or_insert_with(|| Arc::new(project.clone()))),
+        menu: menu.clone(),
+        coding: key.coding.clone(),
+        room,
+        slot: Arc::clone(slot),
+        sound,
+    };
+    let most = at_a_time(&job.coding);
+    let mut waiting = WAITING.lock().unwrap_or_else(PoisonError::into_inner);
+    waiting.menus.push_back(job);
+    if waiting.threads >= most {
+        return true;
+    }
+    waiting.threads = waiting.threads.saturating_add(1);
+    drop(waiting);
     let spawned = std::thread::Builder::new()
         .name("disccraft-still-menu".to_owned())
-        .spawn(move || {
-            let _ = worked_out
-                .answer
-                .get_or_init(|| sampled(&project, &menu, &coding, room));
-            forget(done.as_deref());
-        });
+        .spawn(work_out_waiting);
     if spawned.is_err() {
-        // (No thread: the next asker works it out.)
-        slot.started.store(false, Ordering::Release);
-        forget(sound.as_deref());
+        let mut waiting = WAITING.lock().unwrap_or_else(PoisonError::into_inner);
+        waiting.threads = waiting.threads.saturating_sub(1);
+        if waiting.threads == 0 {
+            // (No thread: the next asker works them out.)
+            for job in waiting.menus.drain(..) {
+                job.slot.started.store(false, Ordering::Release);
+                forget(job.sound.as_deref());
+            }
+        }
     }
     true
+}
+
+/// Works out the menus waiting for a thread of their own ([`ahead`]) in turn, until there are none.
+fn work_out_waiting() {
+    loop {
+        let job = {
+            let mut waiting = WAITING.lock().unwrap_or_else(PoisonError::into_inner);
+            let Some(job) = waiting.menus.pop_front() else {
+                waiting.threads = waiting.threads.saturating_sub(1);
+                return;
+            };
+            job
+        };
+        let _ = job
+            .slot
+            .sampled(&job.project, &job.menu, &job.coding, job.room);
+        forget(job.sound.as_deref());
+    }
 }
 
 /// The sound file of `menu`.
@@ -491,6 +695,8 @@ pub(crate) fn still_worked_out(project: &Project) -> Vec<PathBuf> {
 /// was, when it is the same: `room` of them are remembered; M6.1556: and as one was in another run of the program). `None`
 /// when it cannot be drawn or coded (the build says why).
 fn sampled(project: &Project, menu: &Menu, coding: &Coding, room: usize) -> Option<Sample> {
+    #[cfg(test)]
+    let entered = std::time::Instant::now();
     let found = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let play = Play::open(project, menu, MotionSource::Still, coding.format());
         let picture = play.first().ok()?;
@@ -500,12 +706,19 @@ fn sampled(project: &Project, menu: &Menu, coding: &Coding, room: usize) -> Opti
         let sample = match known_sample(&drawn, &about) {
             Some(sample) => sample,
             None => {
-                let _one = CODING.lock();
+                let _turn = Turn::take(at_a_time(coding), &drawn);
                 // (Another thread may have coded the same picture while this one waited.)
                 match known_sample(&drawn, &about) {
                     Some(sample) => sample,
+                    // M6.1631: asked to stop while it waited for its turn, it is not coded (the coding itself stops too: an
+                    // HD one was coded to its end). [`Slot::sampled`] marks it to be coded again.
+                    None if disccraft_transcode::stop_requested() => return None,
                     None => {
+                        #[cfg(test)]
+                        let began = std::time::Instant::now();
                         let sample = Sample::of(&coded(&play, &picture.rgb, coding).ok()?.0)?;
+                        #[cfg(test)]
+                        tests::note_coded(drawn.1, (entered, began));
                         disccraft_transcode::remember_answer(SAMPLE_KIND, &about, &sample.text());
                         sample
                     }
@@ -573,7 +786,9 @@ fn coded(
             let mut data = Vec::new();
             let whole = 0..frames;
             let pieces = std::slice::from_ref(&whole);
-            play.dvd_video((*standard, *rates), pieces, &[], &mut |piece| {
+            // (What it is made of is not kept: its sample is remembered by its picture.)
+            let mut made = super::made::MadeOf::new("");
+            play.dvd_video((*standard, *rates), pieces, &[], &mut made, &mut |piece| {
                 data.extend_from_slice(piece);
                 Ok(())
             })?;
@@ -643,11 +858,27 @@ fn hd_groups(
 mod tests {
     use std::error::Error;
     use std::path::Path;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Instant;
 
-    use disccraft_project::{BdCodec, BdVideo, DiscKind, MenuBackground, MenuId, Project};
+    use disccraft_project::{BdCodec, BdVideo, DiscKind, Menu, MenuBackground, MenuId, Project};
     use disccraft_test_support::pins::{encoders_pinned_here, fnv1a};
 
-    use super::{Coding, MotionSource, Play, Sample, StillVideo, still_video};
+    use super::{Coding, MotionSource, Play, Sample, StillVideo, still_videos};
+
+    /// M6.1623: how many menus' pictures are coded at a time, when not 0 (the tests' computer may have too few threads for
+    /// more than one).
+    pub(super) static AT_A_TIME: AtomicUsize = AtomicUsize::new(0);
+    /// The pictures coded, each by its hash, with when it was asked for, began to be coded and was.
+    static CODED: Mutex<Vec<(u64, Instant, Instant, Instant)>> = Mutex::new(Vec::new());
+
+    /// The picture whose hash is `hash` was coded: asked for and begun at those times (`asked`, `began`), now done.
+    pub(super) fn note_coded(hash: u64, (asked, began): (Instant, Instant)) {
+        if let Ok(mut coded) = CODED.lock() {
+            coded.push((hash, asked, began, Instant::now()));
+        }
+    }
 
     /// A picture of `size` at `path`: one colour, or (`noise`) every pixel another.
     fn picture(path: &Path, size: (u32, u32), noise: bool) -> Result<(), Box<dyn Error>> {
@@ -712,7 +943,7 @@ mod tests {
         let menu = project.menu(id).ok_or("menu")?;
         let plays = super::super::plays(project, &super::super::room::sound_seconds);
         let play = plays.get(&id).ok_or("play")?;
-        let StillVideo::Bits(bits) = still_video(project, menu, play) else {
+        let Some(StillVideo::Bits(bits)) = still_videos(project, &[(menu, play)]).pop() else {
             return Err("not counted".into());
         };
         let coded = match super::super::hd_menu_options(&project.settings) {
@@ -1038,6 +1269,306 @@ mod tests {
         assert_ne!(older, about);
         disccraft_transcode::remember_answer(super::SAMPLE_KIND, &older, &other.text());
         assert_eq!(sampled(), Some(coded));
+        Ok(())
+    }
+
+    /// M6.1623: how many menus' pictures are coded at a time in the tests (other tests code theirs at the same time).
+    const TESTS_AT_A_TIME: usize = 8;
+
+    /// A DVD of `count` menus at `dir`, each with a picture of its own behind it (a gradient with noise, from `seed` on) and
+    /// the same sound under it; and `alike` more whose picture is the first one's.
+    fn still_menus(
+        dir: &Path,
+        seed: u32,
+        (count, alike): (u32, u32),
+    ) -> Result<(Project, Vec<MenuId>), Box<dyn Error>> {
+        let sound = dir.join("sound.wav");
+        silence(&sound, 10)?;
+        let mut project = Project::default();
+        let sound = project.add_asset(&sound)?;
+        let mut menus = Vec::new();
+        for at in 0..count {
+            let path = dir.join(format!("picture-{at}.png"));
+            let file = std::io::BufWriter::new(std::fs::File::create(&path)?);
+            let mut encoder = png::Encoder::new(file, 720, 480);
+            encoder.set_color(png::ColorType::Rgb);
+            encoder.set_depth(png::BitDepth::Eight);
+            let mut state = seed.wrapping_add(at).wrapping_mul(2_654_435_761);
+            let pixels = (0..720 * 480_u32).flat_map(|pixel| {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let noise = (state >> 26) as u8;
+                [
+                    (pixel % 720 / 3) as u8,
+                    (pixel / 720 / 2) as u8,
+                    noise.wrapping_mul(4),
+                ]
+            });
+            encoder
+                .write_header()?
+                .write_image_data(&pixels.collect::<Vec<u8>>())?;
+            let picture = project.add_asset(&path)?;
+            for _ in 0..if at == 0 { 1 + alike } else { 1 } {
+                let menu = project.add_menu(None)?;
+                let found = project.menu_mut(menu).ok_or("menu")?;
+                found.background = MenuBackground::image(picture);
+                found.audio = Some(sound);
+                menus.push(menu);
+            }
+        }
+        Ok((project, menus))
+    }
+
+    /// The menus `ids` of `project`, each with how it plays on its disc.
+    fn with_plays(
+        project: &Project,
+        ids: &[MenuId],
+    ) -> Result<Vec<(Menu, super::PlayOnDisc)>, Box<dyn Error>> {
+        let mut plays = super::super::plays(project, &super::super::room::sound_seconds);
+        ids.iter()
+            .map(|id| {
+                let menu = project.menu(*id).ok_or("menu")?.clone();
+                Ok((menu, plays.remove(id).ok_or("play")?))
+            })
+            .collect()
+    }
+
+    /// When each of the pictures of `menus` of `project` was asked for, began to be coded and was, as often as it was coded.
+    fn coded_spans(
+        project: &Project,
+        menus: &[(Menu, super::PlayOnDisc)],
+    ) -> Result<Vec<(Instant, Instant, Instant)>, Box<dyn Error>> {
+        let mut hashes = Vec::new();
+        for (menu, play) in menus {
+            let coding = Coding::of(project, menu, play).ok_or("coding")?;
+            let drawn = Play::open(project, menu, MotionSource::Still, coding.format());
+            let picture = drawn.first()?;
+            hashes.push(super::picture_hash(
+                &picture.rgb,
+                (picture.width, picture.height),
+            ));
+        }
+        let coded = CODED.lock().map_err(|_| "coded")?;
+        Ok(coded
+            .iter()
+            .filter(|(hash, ..)| hashes.contains(hash))
+            .map(|(_, asked, began, done)| (*asked, *began, *done))
+            .collect())
+    }
+
+    /// The most of `spans` (each from when to when) at one time.
+    fn most_at_once(spans: &[(Instant, Instant)]) -> usize {
+        let at = |when: Instant| {
+            spans
+                .iter()
+                .filter(|(from, to)| *from <= when && when < *to)
+                .count()
+        };
+        spans.iter().map(|(from, _)| at(*from)).max().unwrap_or(0)
+    }
+
+    /// M6.1623: a thread that waits (the command line's check and estimate, a build) has the menus it asks about coded
+    /// several at a time, each picture once (two menus that look alike are coded once), and each counted as large as when
+    /// coded by itself. It coded them one after another.
+    #[test]
+    fn the_menus_a_thread_waits_for_are_coded_several_at_a_time() -> Result<(), Box<dyn Error>> {
+        AT_A_TIME.store(TESTS_AT_A_TIME, Ordering::Relaxed);
+        let dir = disccraft_test_support::TempDir::new("disccraft-still-menus-at-a-time")?;
+        let (project, ids) = still_menus(dir.path(), 0x1623_0100, (6, 2))?;
+        let menus = with_plays(&project, &ids)?;
+        let asked: Vec<_> = menus.iter().map(|(menu, play)| (menu, play)).collect();
+        let videos = still_videos(&project, &asked);
+        let spans = coded_spans(&project, &menus)?;
+        assert_eq!(spans.len(), 6, "each picture coded once");
+        let coding: Vec<_> = spans
+            .iter()
+            .map(|(_, began, done)| (*began, *done))
+            .collect();
+        let most = most_at_once(&coding);
+        assert!((2..=TESTS_AT_A_TIME).contains(&most), "{most} at a time");
+        for ((menu, play), video) in asked.into_iter().zip(videos) {
+            let StillVideo::Bits(bits) = video else {
+                return Err("not counted".into());
+            };
+            let coding = Coding::of(&project, menu, play).ok_or("coding")?;
+            let drawn = Play::open(&project, menu, MotionSource::Still, coding.format());
+            let picture = drawn.first()?;
+            let alone =
+                Sample::of(&super::coded(&drawn, &picture.rgb, &coding)?.0).ok_or("sample")?;
+            let StillVideo::Bits(by_itself) = super::sized(&project, (menu, play), alone) else {
+                return Err("not counted by itself".into());
+            };
+            assert_eq!(bits.to_bits(), by_itself.to_bits(), "{}", menu.name);
+        }
+        Ok(())
+    }
+
+    /// M6.1623: the menus worked out on threads of their own for the window (Project Check) wait in turn for a few threads,
+    /// as many as are coded at a time, and are known once they are done. Each had a thread of its own with its picture
+    /// drawn, waiting for its turn to be coded, one at a time.
+    #[test]
+    fn the_menus_worked_out_for_the_window_wait_in_turn() -> Result<(), Box<dyn Error>> {
+        AT_A_TIME.store(TESTS_AT_A_TIME, Ordering::Relaxed);
+        let dir = disccraft_test_support::TempDir::new("disccraft-still-menus-in-turn")?;
+        let (project, ids) = still_menus(dir.path(), 0x1623_0200, (12, 0))?;
+        let menus = with_plays(&project, &ids)?;
+        let worked_out = {
+            let _window = disccraft_transcode::NoWait::begin(true);
+            super::still_worked_out(&project)
+        };
+        assert_eq!(worked_out.len(), 12);
+        let sound = worked_out.first().ok_or("sound")?;
+        let started = Instant::now();
+        while super::working_out_for(sound) {
+            assert!(started.elapsed().as_secs() < 300, "not worked out");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let spans = coded_spans(&project, &menus)?;
+        assert_eq!(spans.len(), 12);
+        let asked: Vec<_> = spans
+            .iter()
+            .map(|(asked, _, done)| (*asked, *done))
+            .collect();
+        let most = most_at_once(&asked);
+        assert!(most <= TESTS_AT_A_TIME, "{most} drawn at a time");
+        let coding: Vec<_> = spans
+            .iter()
+            .map(|(_, began, done)| (*began, *done))
+            .collect();
+        assert!(most_at_once(&coding) >= 2);
+        let _window = disccraft_transcode::NoWait::begin(true);
+        let asked: Vec<_> = menus.iter().map(|(menu, play)| (menu, play)).collect();
+        let videos = still_videos(&project, &asked);
+        assert!(
+            videos
+                .iter()
+                .all(|video| matches!(video, StillVideo::Bits(_)))
+        );
+        Ok(())
+    }
+
+    /// M6.1623: one menu's picture is coded at a time for every eight of the processor's threads, as many as the memory for
+    /// the conversions holds (one when it is not known), no more than are converted at a time, four at the most.
+    #[test]
+    fn the_menus_coded_at_a_time_are_as_many_as_the_computer_holds() {
+        let giga = |giga: u64| giga << 30;
+        let (dvd, hd) = (super::DVD_CODING_BYTES, super::HD_CODING_BYTES);
+        let on = super::at_a_time_on;
+        assert_eq!(on(32, giga(64), 4, hd), 4);
+        assert_eq!(on(64, giga(64), 4, hd), 4);
+        assert_eq!(on(16, giga(64), 4, hd), 2);
+        assert_eq!(on(8, giga(64), 4, hd), 1);
+        assert_eq!(on(4, giga(64), 4, hd), 1);
+        assert_eq!(on(0, giga(64), 4, hd), 1);
+        assert_eq!(on(32, hd * 2, 4, hd), 2);
+        assert_eq!(on(32, hd * 2, 4, dvd), 4);
+        assert_eq!(on(32, hd - 1, 4, hd), 1);
+        assert_eq!(on(32, 0, 4, hd), 1);
+        assert_eq!(on(32, u64::MAX, 4, 0), 4);
+        assert_eq!(on(32, giga(64), 2, hd), 2);
+        assert_eq!(on(32, giga(64), 0, hd), 1);
+    }
+
+    /// M6.1629: a menu whose coding was stopped (as a build's and Transcode Now's are: what is asked of them stays asked
+    /// until the next one starts, also of what is worked out meanwhile for the window) is coded again once the coding is
+    /// not asked to stop: it was taken as one whose picture cannot be coded, and counted at a moving menu's rate (also by the
+    /// next build, which fits its titles' rate to the disc with it) until the menu was changed. Here this thread's coding is
+    /// stopped ([`disccraft_transcode::unless`]: the other tests' are not), the menu coded on it as by a build that waits
+    /// before a thread of its own takes it.
+    #[test]
+    fn a_menu_whose_coding_was_stopped_is_coded_again() -> Result<(), Box<dyn Error>> {
+        AT_A_TIME.store(TESTS_AT_A_TIME, Ordering::Relaxed);
+        let dir = disccraft_test_support::TempDir::new("disccraft-still-menu-stopped")?;
+        let (project, ids) = still_menus(dir.path(), 0x1629_0100, (1, 0))?;
+        let menus = with_plays(&project, &ids)?;
+        let asked: Vec<_> = menus.iter().map(|(menu, play)| (menu, play)).collect();
+        let (menu, play) = asked.first().ok_or("menu")?;
+        let coding = Coding::of(&project, menu, play).ok_or("coding")?;
+        let key = super::Key::of(&project, menu, coding);
+        let slot = super::slot(&key, super::room_for(&project)).ok_or("slot")?;
+        slot.started.store(true, Ordering::Release);
+        let stopped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let videos = disccraft_transcode::unless(&stopped, || still_videos(&project, &asked));
+        assert!(matches!(videos.as_slice(), [StillVideo::Moves]));
+        let videos = still_videos(&project, &asked);
+        assert!(
+            matches!(videos.as_slice(), [StillVideo::Bits(_)]),
+            "not coded again"
+        );
+        assert_eq!(coded_spans(&project, &menus)?.len(), 1);
+        Ok(())
+    }
+
+    /// A Blu-ray disc in HD (H.264) of `count` menus at `dir`, each with a picture of its own behind it (a gradient with
+    /// noise, from `seed` on) and the same sound under it.
+    fn hd_still_menus(
+        dir: &Path,
+        seed: u32,
+        count: u32,
+    ) -> Result<(Project, Vec<MenuId>), Box<dyn Error>> {
+        let dir = dir.join(format!("{seed:x}"));
+        std::fs::create_dir_all(&dir)?;
+        let sound = dir.join("sound.wav");
+        silence(&sound, 10)?;
+        let mut project = Project::default();
+        project.settings.kind = DiscKind::BluRay;
+        project.settings.bd_video = BdVideo::Hd1080p23;
+        project.settings.bd_codec = BdCodec::H264;
+        let sound = project.add_asset(&sound)?;
+        let mut menus = Vec::new();
+        for at in 0..count {
+            let path = dir.join(format!("picture-{at}.png"));
+            let file = std::io::BufWriter::new(std::fs::File::create(&path)?);
+            let mut encoder = png::Encoder::new(file, 1920, 1080);
+            encoder.set_color(png::ColorType::Rgb);
+            encoder.set_depth(png::BitDepth::Eight);
+            let mut state = seed.wrapping_add(at).wrapping_mul(2_654_435_761);
+            let pixels = (0..1920 * 1080_u32).flat_map(|pixel| {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let noise = (state >> 26) as u8;
+                [
+                    (pixel % 1920 / 8) as u8,
+                    (pixel / 1920 / 5) as u8,
+                    noise.wrapping_mul(4),
+                ]
+            });
+            encoder
+                .write_header()?
+                .write_image_data(&pixels.collect::<Vec<u8>>())?;
+            let picture = project.add_asset(&path)?;
+            let menu = project.add_menu(None)?;
+            let found = project.menu_mut(menu).ok_or("menu")?;
+            found.background = MenuBackground::image(picture);
+            found.audio = Some(sound);
+            menus.push(menu);
+        }
+        Ok((project, menus))
+    }
+
+    /// M6.1631: a Blu-ray's menu in HD whose coding is asked to stop is not coded on (H.264 went on to the end of what
+    /// is coded of it, so that a build stopped while its estimate coded them waited for all of them: eight menus took 12.1
+    /// s with a stop after a second, all coded, and 11.1 s without one, in a debug build; now 1.2 s, none coded), and it is
+    /// coded once that is not asked.
+    /// Here this thread's coding is stopped ([`disccraft_transcode::unless`]: the other tests' are not), the menu coded on
+    /// it as by a build that waits.
+    #[test]
+    fn an_hd_menu_whose_coding_is_stopped_is_not_coded_on() -> Result<(), Box<dyn Error>> {
+        AT_A_TIME.store(TESTS_AT_A_TIME, Ordering::Relaxed);
+        let dir = disccraft_test_support::TempDir::new("disccraft-still-menu-hd-stopped")?;
+        let (project, ids) = hd_still_menus(dir.path(), 0x1631_0300, 1)?;
+        let menus = with_plays(&project, &ids)?;
+        let asked: Vec<_> = menus.iter().map(|(menu, play)| (menu, play)).collect();
+        let (menu, play) = asked.first().ok_or("menu")?;
+        let coding = Coding::of(&project, menu, play).ok_or("coding")?;
+        let key = super::Key::of(&project, menu, coding);
+        let slot = super::slot(&key, super::room_for(&project)).ok_or("slot")?;
+        slot.started.store(true, Ordering::Release);
+        let stopped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let videos = disccraft_transcode::unless(&stopped, || still_videos(&project, &asked));
+        assert!(matches!(videos.as_slice(), [StillVideo::Moves]), "coded on");
+        assert!(coded_spans(&project, &menus)?.is_empty());
+        let videos = still_videos(&project, &asked);
+        assert!(matches!(videos.as_slice(), [StillVideo::Bits(_)]));
+        assert_eq!(coded_spans(&project, &menus)?.len(), 1);
         Ok(())
     }
 

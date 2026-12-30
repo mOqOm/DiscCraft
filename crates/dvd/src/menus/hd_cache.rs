@@ -47,6 +47,15 @@ impl HdMotionCache {
         }
     }
 
+    /// M6.1691: puts the play kept at `earlier` here too (its files linked, else copied), the marker last; whether it is
+    /// here then.
+    pub(super) fn take_from(&self, earlier: &Self) -> bool {
+        let _ = std::fs::remove_file(&self.marker);
+        super::link_or_copy(&earlier.stream, &self.stream).is_ok()
+            && super::link_or_copy(&earlier.index, &self.index).is_ok()
+            && std::fs::write(&self.marker, b"ok").is_ok()
+    }
+
     /// Whether the play is there, whole.
     pub(super) fn is_ready(&self) -> bool {
         self.marker.is_file() && self.stream.is_file() && self.index.is_file()

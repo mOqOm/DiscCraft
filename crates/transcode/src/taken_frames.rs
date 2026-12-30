@@ -11,7 +11,7 @@ use std::sync::Arc;
 use craft_media::isobmff;
 use craft_media::matroska::{self, OpenOptions};
 use craft_media::mpegts;
-use filmcraft_media::reader::{FileReader, SharedReader};
+use filmcraft_media::reader::SharedReader;
 
 use crate::TranscodeError;
 use crate::avi;
@@ -68,7 +68,7 @@ pub(crate) struct Stream {
 pub(crate) enum Pieces {
     /// A file of it, or the part of a WAV that is one (M6.1073), read in chunks.
     Raw {
-        file: File,
+        file: crate::read_trouble::ReadFile,
         start: u64,
         end: u64,
         /// How its bits stand, when it is not the plain stream.
@@ -76,20 +76,20 @@ pub(crate) enum Pieces {
     },
     /// The samples of an MKV or an MP4 file, each behind the same bytes some Matroska files leave out.
     Samples {
-        file: File,
+        file: crate::read_trouble::ReadFile,
         places: Vec<(u64, u32)>,
         prefix: Vec<u8>,
     },
     /// The units of a stream of a transport or program stream.
     Units {
-        source: Box<File>,
+        source: Box<crate::read_trouble::ReadFile>,
         file: Arc<mpegts::File>,
         stream: usize,
     },
     /// M6.1455: the units of streams of a transport stream, one stream after the other: sound that moved to another PID on the
     /// way, heard as one (`crate::moved_sound`).
     Chained {
-        source: Box<File>,
+        source: Box<crate::read_trouble::ReadFile>,
         file: Arc<mpegts::File>,
         /// Each stream, and the number of the piece its first unit is.
         streams: Vec<(usize, usize)>,
@@ -97,7 +97,12 @@ pub(crate) enum Pieces {
 }
 
 /// Puts up to `size` bytes of `file` from `at` on behind those of `bytes`.
-fn append(file: &mut File, at: u64, size: u64, bytes: &mut Vec<u8>) -> io::Result<()> {
+fn append(
+    file: &mut crate::read_trouble::ReadFile,
+    at: u64,
+    size: u64,
+    bytes: &mut Vec<u8>,
+) -> io::Result<()> {
     let _ = file.seek(SeekFrom::Start(at))?;
     let _ = file.take(size).read_to_end(bytes)?;
     Ok(())
@@ -169,7 +174,7 @@ impl Stream {
                 file,
                 streams,
             } => {
-                let mut open: Option<(usize, NearUnits<'_, File>)> = None;
+                let mut open: Option<(usize, NearUnits<'_, crate::read_trouble::ReadFile>)> = None;
                 for piece in wanted {
                     let Some(&(stream, first)) =
                         streams.iter().rev().find(|(_, first)| *first <= piece)
@@ -224,7 +229,7 @@ fn in_90k(ns: i64) -> i64 {
 /// what `is_it` takes. (What its description says of them is not always right.)
 pub(crate) fn in_mp4(path: &Path, is_it: fn(&[u8]) -> bool) -> Option<Vec<Option<Stream>>> {
     use crate::file_start::{mp4_ns, of_mp4, track_start};
-    let source = File::open(path).ok()?;
+    let source = crate::read_trouble::open_file(path).ok()?;
     let file = isobmff::open(&source).ok()?;
     let sounds = file
         .tracks
@@ -257,7 +262,7 @@ pub(crate) fn in_mp4(path: &Path, is_it: fn(&[u8]) -> bool) -> Option<Vec<Option
             starts: 0,
             heard,
             pieces: Pieces::Samples {
-                file: File::open(path).ok()?,
+                file: crate::read_trouble::open_file(path).ok()?,
                 places: samples.map(|sample| (sample.offset, sample.size)).collect(),
                 prefix: Vec::new(),
             },
@@ -274,7 +279,7 @@ pub(crate) fn in_matroska(path: &Path, is_it: fn(&str) -> bool) -> Option<Vec<Op
         verify_crc: false,
         index_limit: None,
     };
-    let source = File::open(path).ok()?;
+    let source = crate::read_trouble::open_file(path).ok()?;
     let file = matroska::open_with(source, &options).ok()?;
     let video = file
         .track_of_kind(matroska::TrackKind::Video)
@@ -307,7 +312,7 @@ pub(crate) fn in_matroska(path: &Path, is_it: fn(&str) -> bool) -> Option<Vec<Op
             starts: 0,
             heard: 0,
             pieces: Pieces::Samples {
-                file: File::open(path).ok()?,
+                file: crate::read_trouble::open_file(path).ok()?,
                 places: samples.map(|sample| (sample.offset, sample.size)).collect(),
                 prefix: track.stripped_header().unwrap_or_default().to_vec(),
             },
@@ -319,7 +324,7 @@ pub(crate) fn in_matroska(path: &Path, is_it: fn(&str) -> bool) -> Option<Vec<Op
 /// [`in_mp4`] of an AVI, of whose sound `is_it` takes the format tag (`wFormatTag`); `None` when it is no AVI. Its bytes go
 /// on from chunk to chunk, and nothing says when each is heard: they follow each other from the file's start.
 pub(crate) fn in_avi(path: &Path, is_it: fn(u16) -> bool) -> Option<Vec<Option<Stream>>> {
-    let reader: SharedReader = Arc::new(FileReader::open(path).ok()?);
+    let reader: SharedReader = Arc::new(crate::read_trouble::file_reader(path).ok()?);
     let avi = avi::read_avi(&reader)?;
     let sounds = avi.streams.iter().enumerate();
     let sounds = sounds.filter(|(_, stream)| &stream.kind == b"auds");
@@ -342,7 +347,7 @@ pub(crate) fn in_avi(path: &Path, is_it: fn(u16) -> bool) -> Option<Vec<Option<S
             starts: 0,
             heard: 0,
             pieces: Pieces::Samples {
-                file: File::open(path).ok()?,
+                file: crate::read_trouble::open_file(path).ok()?,
                 places,
                 prefix: Vec::new(),
             },
@@ -364,7 +369,7 @@ pub(crate) fn in_stream(path: &Path, file: &Arc<mpegts::File>, stream: usize) ->
         starts: 0,
         heard: 0,
         pieces: Pieces::Units {
-            source: Box::new(File::open(path).ok()?),
+            source: Box::new(crate::read_trouble::open_file(path).ok()?),
             file: Arc::clone(file),
             stream,
         },
@@ -395,7 +400,7 @@ pub(crate) fn in_streams(
         starts: 0,
         heard: 0,
         pieces: Pieces::Chained {
-            source: Box::new(File::open(path).ok()?),
+            source: Box::new(crate::read_trouble::open_file(path).ok()?),
             file: Arc::clone(file),
             streams: starts,
         },
@@ -586,7 +591,7 @@ pub(crate) fn write<C: Coding>(
     writer.flush().map_err(failed)?;
     drop(writer);
 
-    let frames = File::open(&aside.0).map_err(failed)?;
+    let frames = crate::read_trouble::open_file(&aside.0).map_err(failed)?;
     let failed = |error: io::Error| crate::io_error(out, error);
     let mut writer = BufWriter::with_capacity(CHUNK, File::create(out).map_err(failed)?);
     let silent = || {
@@ -665,7 +670,7 @@ fn nearest_start(taken: &[Taken], frame: i64) -> i64 {
 fn laid(
     taken: &[Taken],
     (length, name): (FrameLength, &'static str),
-    file: File,
+    file: crate::read_trouble::ReadFile,
     out: &mut impl Write,
     silent: impl FnOnce() -> Option<Vec<u8>>,
 ) -> io::Result<i64> {

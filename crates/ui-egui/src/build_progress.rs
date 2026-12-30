@@ -109,21 +109,43 @@ impl DiscCraftApp {
     /// M6.1054: while a build or a transcode runs, which uses all of the processor, its threads come after the window's, and
     /// all of them after the other programs': not while a disc is written, which must not wait for those, nor while something
     /// plays, as a picture cannot be decoded while a conversion that waits for another program holds the decoder's memory.
-    /// Called on the window's thread.
+    /// M6.1623: the window's come first also while the project's menus whose still picture plays under a sound are coded on
+    /// threads of their own (several at a time, which fill the processor). Called on the window's thread.
     pub(crate) fn give_way(&mut self) {
         let converting = self.build_job.is_running() || self.transcode_job.is_running();
+        let first = converting || self.menus_coded();
         let previewing = self.preview_playback.is_some() && !self.preview_paused;
         let last = converting && !self.disc.is_writing() && !self.is_playing() && !previewing;
-        let was = std::mem::replace(&mut self.progress_watch.gives_way, (converting, last));
-        if was == (converting, last) || !crate::sandbox::allows("change DiscCraft's priority") {
+        let was = std::mem::replace(&mut self.progress_watch.gives_way, (first, last));
+        if was == (first, last) || !crate::sandbox::allows("change DiscCraft's priority") {
             return;
         }
-        if was.0 != converting {
-            disccraft_platform::raise_this_thread(converting);
+        if was.0 != first {
+            disccraft_platform::raise_this_thread(first);
         }
         if was.1 != last {
             let _ = disccraft_platform::give_way(last);
         }
+    }
+
+    /// M6.1623: whether a menu of the project whose still picture plays under a sound is being coded on a thread of its own
+    /// (its sound file is: [`disccraft_build::file_still_looked_at`]).
+    fn menus_coded(&self) -> bool {
+        if !disccraft_build::any_still_looked_at() {
+            return false;
+        }
+        let project = &self.session.project;
+        let mut sounds: Vec<_> = project
+            .menus
+            .values()
+            .filter_map(|menu| menu.audio)
+            .collect();
+        sounds.sort_unstable();
+        sounds.dedup();
+        sounds
+            .iter()
+            .filter_map(|sound| project.assets.get(sound))
+            .any(|sound| disccraft_build::file_still_looked_at(&sound.media_file()))
     }
 
     /// While the dialog is up, the keys go nowhere (the menus' shortcuts, the Monitor's, typing in a field below):

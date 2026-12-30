@@ -1092,7 +1092,7 @@ pub(crate) fn is_jpeg_in_mp4(entry: &SampleEntry) -> bool {
 /// M6.1507: whether the video of the MP4, 3GP or QuickTime file `path` is Motion JPEG that the media reader names `unknown`
 /// ([`is_jpeg_in_mp4`]: its first sample entry). False for any other file.
 pub(crate) fn has_jpeg_in_mp4(path: &std::path::Path) -> bool {
-    let Ok(source) = std::fs::File::open(path) else {
+    let Ok(source) = crate::read_trouble::open_file(path) else {
         return false;
     };
     let Ok(file) = isobmff::open(&source) else {

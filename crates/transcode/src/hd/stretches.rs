@@ -293,6 +293,8 @@ pub(super) struct Video<'a> {
     pub(super) start: Tick,
     pub(super) options: &'a HdOptions,
     pub(super) fields: Option<FieldsFrom>,
+    /// M6.1665: the encoder's decisions (Quality to make a stream that came out over its target again).
+    pub(super) preset: Preset,
 }
 
 impl Video<'_> {
@@ -389,6 +391,7 @@ impl Video<'_> {
     /// The encoder's settings for a stretch at `kbps` on average.
     fn config(&self, kbps: u32) -> EncoderConfig {
         let mut config = super::h264_config(self.options, self.fields.map(FieldsFrom::top_first));
+        config.preset = self.preset;
         if let RateControl::Vbr { target_kbps, .. } = &mut config.rate {
             *target_kbps = kbps;
         }

@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use disccraft_project::{AudioClip, Tick, TimelineId};
 use serde_json::{Value, json};
 
-use super::subtitle::{CueTimes, set_times, take_cues};
+use super::subtitle::{CueTimes, Overlap, set_times, take_cues};
 use super::subtitle_pictures::{ONE_BY_ONE, refuse_pictures};
 use super::timeline::{
     audio_clip_span, clip_places, clip_spans, is_linked, run_move_audio, run_move_chapter,
@@ -298,7 +298,7 @@ fn put_cues(
             return Ok(false);
         };
         let params = cue_params(session, timeline, track)?;
-        if set_times(session, &params, &times).is_err() {
+        if set_times(session, &params, &times, Overlap::Neighbours).is_err() {
             return Ok(false);
         }
     }
@@ -998,7 +998,7 @@ fn run_trim_clips(session: &mut Session, params: &Value) -> CommandResult {
             .collect();
         if !times.is_empty() {
             let params = cue_params(session, timeline, track)?;
-            set_times(session, &params, &times)?;
+            let _ = set_times(session, &params, &times, Overlap::Neighbours)?;
         }
     }
     let edge = if out { "out" } else { "in" };

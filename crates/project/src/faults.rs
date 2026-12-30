@@ -1,13 +1,14 @@
-//! M6.1375: what a disc has where Project Check has something against the project that a disc can be made with. A link that
-//! leads to nothing, as its timeline, chapter, menu or list is not in the project (a button brought from another project, an
-//! entry taken out of its chapter playlist), goes where Encore CS6's goes after Ignore and Continue; a slideshow without a
-//! slide, and a DVD's chapter playlist without an entry, are titles of a moment of black (docs/encore-behavior.md 9.55 and
-//! 9.98). The Project Preview plays the same.
+//! M6.1375: what a disc has where Project Check has something against the project that a disc can be made with. A link
+//! that leads to nothing, as its timeline, chapter, menu or list is not in the project (a button brought from another
+//! project, an entry taken out of its chapter playlist), goes where Encore CS6's goes after Ignore and Continue; a
+//! slideshow without a slide, and a DVD's chapter playlist without an entry, are titles of a moment of black
+//! (docs/encore-behavior.md 9.55 and 9.98). M6.1656: a slideshow without a slide that has sound is a title of its sound
+//! over black, as long as it (docs/encore-behavior.md 9.151). The Project Preview plays the same.
 
-use crate::ids::{MenuId, TimelineId};
+use crate::ids::{AssetId, MenuId, TimelineId};
 use crate::link::{Link, LinkStreams};
 use crate::lists::PlaylistItem;
-use crate::model::{DiscKind, Project, Timeline};
+use crate::model::{AudioClip, AudioTrack, DiscKind, Project, Timeline};
 use crate::user_ops::UserOp;
 use std::borrow::Cow;
 use std::collections::BTreeSet;
@@ -45,16 +46,32 @@ struct Black {
     remote: (Link, LinkStreams),
     prohibited_ops: Vec<UserOp>,
     parental_level: Option<u8>,
+    /// M6.1656: the sound files of a slideshow without a slide, which play one after another over its black.
+    sounds: Vec<AssetId>,
 }
 
 impl Project {
     /// This project as a disc of its kind has it where Project Check tells of a fault the disc can have: each link that
-    /// leads to nothing goes where the disc goes in its place, playlists play what is there, a chapter playlist without its
-    /// timeline is gone, as is an entry of a chapter that is not there (M6.1392), and a slideshow without a slide (on a DVD, a
-    /// chapter playlist without an entry) is a timeline with nothing on it, which the disc has as a moment of black. The
-    /// project itself when it has no such fault.
+    /// leads to nothing goes where the disc goes in its place, playlists play what is there, a chapter playlist without
+    /// its timeline is gone, as is an entry of a chapter that is not there (M6.1392), and a slideshow without a slide
+    /// (on a DVD, a chapter playlist without an entry) is a timeline with nothing on it, which the disc has as a moment
+    /// of black. The project itself when it has no such fault. M6.1656: a slideshow without a slide that has sound is a
+    /// timeline of its first sound file alone ([`Project::with_faults_as_built_sounded`] puts its others after it).
     #[must_use]
     pub fn with_faults_as_built(&self) -> Cow<'_, Project> {
+        self.with_faults_as_built_sounded(&|_| None)
+    }
+
+    /// M6.1656: [`Project::with_faults_as_built`], where a slideshow without a slide that has sound is a timeline of
+    /// its sound files one after another on one audio track, as Encore CS6's DVD plays it over black for as long as
+    /// they last (docs/encore-behavior.md 9.151; it was a moment of black without the sound). Each file after the first
+    /// starts where the one before ends, `frames_of` it (in frames of the disc's standard; `None` when its length is
+    /// not known, which leaves out the files after it).
+    #[must_use]
+    pub fn with_faults_as_built_sounded(
+        &self,
+        frames_of: &dyn Fn(AssetId) -> Option<u32>,
+    ) -> Cow<'_, Project> {
         let missing = |item: &PlaylistItem| item.missing_in(self).is_some();
         let lists = self.playlists.values().flat_map(|list| &list.items);
         let whole = self
@@ -75,7 +92,7 @@ impl Project {
         }
         disc.drop_lost_entries();
         let first = self.dvd_timeline_order().first().copied();
-        disc.empty_titles_are_black();
+        disc.empty_titles_are_black(frames_of);
         // (A DVD's title 1 stays the one it was.)
         if let Some(id) = first {
             disc.settings.main_timeline = Link::Timeline { id, chapter: 0 };
@@ -156,12 +173,13 @@ impl Project {
             .map(|(id, _)| *id)
     }
 
-    /// Puts a timeline with nothing on it, with the same number, name, end action and the rest, in the place of each title
-    /// that has nothing to play.
-    fn empty_titles_are_black(&mut self) {
+    /// Puts a timeline with nothing on it, with the same number, name, end action and the rest, in the place of each
+    /// title that has nothing to play (M6.1656: but a slideshow's sound, its files placed `frames_of` apart).
+    fn empty_titles_are_black(&mut self, frames_of: &dyn Fn(AssetId) -> Option<u32>) {
         let mut black = Vec::new();
         for id in self.empty_slideshows().collect::<Vec<_>>() {
             if let Some(show) = self.slideshows.remove(&id) {
+                let sounds = show.audio_list();
                 black.push(Black {
                     id,
                     name: show.name,
@@ -171,6 +189,7 @@ impl Project {
                     remote: (show.menu_remote, show.menu_remote_streams),
                     prohibited_ops: show.prohibited_ops,
                     parental_level: show.parental_level,
+                    sounds,
                 });
             }
         }
@@ -188,6 +207,7 @@ impl Project {
                     remote: remote.unwrap_or_default(),
                     prohibited_ops: list.prohibited_ops,
                     parental_level: list.parental_level,
+                    sounds: Vec::new(),
                 });
             }
         }
@@ -197,7 +217,7 @@ impl Project {
         let numbers: BTreeSet<u64> = black.iter().map(|title| title.id).collect();
         for title in black {
             self.timelines
-                .insert(TimelineId(title.id), title.timeline());
+                .insert(TimelineId(title.id), title.timeline(frames_of));
         }
         let named = |id: u64| Link::Timeline {
             id: TimelineId(id),
@@ -343,9 +363,29 @@ impl Project {
 }
 
 impl Black {
-    /// The timeline with nothing on it.
-    fn timeline(self) -> Timeline {
+    /// The timeline with nothing on it but its sounds: each file starts where the one before ends (`frames_of` it), and
+    /// none goes after one whose length is not known.
+    fn timeline(self, frames_of: &dyn Fn(AssetId) -> Option<u32>) -> Timeline {
+        let audio = self.sounds.split_first().map(|(first, later)| {
+            let mut track = AudioTrack::of(*first);
+            let mut end = frames_of(*first);
+            for asset in later {
+                let Some(start) = end else {
+                    break;
+                };
+                track.more.push(AudioClip {
+                    asset: *asset,
+                    start,
+                    trim_start: 0,
+                    trim_end: None,
+                    end_gap: 0,
+                });
+                end = frames_of(*asset).and_then(|frames| start.checked_add(frames));
+            }
+            track
+        });
         Timeline {
+            audio: audio.into_iter().collect(),
             description: self.description,
             end_action: self.end.0,
             end_action_streams: self.end.1,
@@ -689,6 +729,58 @@ mod tests {
                 assert!(in_place.plays_nothing() && in_place.name == "Best");
                 assert_eq!(in_place.end_action, black(show));
             }
+        }
+        Ok(())
+    }
+
+    /// M6.1656: a slideshow without a slide that has sound is a timeline of its sound files, one after another on one
+    /// audio track, as long as they last: Encore CS6's DVD plays its sound over black (docs/encore-behavior.md 9.151).
+    /// It was a timeline with nothing on it, a moment of black without the sound. Without the files' lengths, the first
+    /// one alone.
+    #[test]
+    fn a_slideshow_of_sound_alone_is_a_timeline_of_its_sound() -> Tested {
+        use crate::{AssetId, AudioClip};
+        for kind in [DiscKind::Dvd, DiscKind::BluRay] {
+            let mut project = whole(kind)?;
+            let show = *project.slideshows.keys().next().ok_or("no show")?;
+            let a = project.add_asset(Path::new("a.wav"))?;
+            let b = project.add_asset(Path::new("b.wav"))?;
+            let c = project.add_asset(Path::new("c.wav"))?;
+            let found = project.slideshows.get_mut(&show).ok_or("show")?;
+            found.slides.clear();
+            found.audio_clips = vec![a, b, c];
+            let frames = |asset: AssetId| match asset {
+                asset if asset == a => Some(90),
+                asset if asset == b => Some(60),
+                _ => None,
+            };
+            let built = project.with_faults_as_built_sounded(&frames);
+            assert!(built.slideshows.is_empty(), "{kind:?}");
+            let title = built.timelines.get(&TimelineId(show)).ok_or("no title")?;
+            let [track] = &title.audio[..] else {
+                return Err(format!("{kind:?}: {} audio tracks", title.audio.len()).into());
+            };
+            assert_eq!(
+                (track.asset, track.start, track.language.as_str()),
+                (a, 0, ""),
+                "{kind:?}"
+            );
+            let clip = |asset, start| AudioClip {
+                asset,
+                start,
+                trim_start: 0,
+                trim_end: None,
+                end_gap: 0,
+            };
+            assert_eq!(track.more, [clip(b, 90), clip(c, 150)], "{kind:?}");
+            assert!(!title.plays_nothing() && title.name == "Show", "{kind:?}");
+            // (A length not known leaves out the files after it.)
+            let first = project.with_faults_as_built();
+            let title = first.timelines.get(&TimelineId(show)).ok_or("no title")?;
+            let [track] = &title.audio[..] else {
+                return Err(format!("{kind:?}: {} audio tracks", title.audio.len()).into());
+            };
+            assert_eq!((track.asset, track.more.len()), (a, 0), "{kind:?}");
         }
         Ok(())
     }

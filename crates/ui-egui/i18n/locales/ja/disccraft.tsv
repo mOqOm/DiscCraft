@@ -793,7 +793,7 @@
 	Order:	順序:
 	Image: {name}	画像: {name}
 	Shape: {name}	シェイプ: {name}
-	Drop an image, a video, a timeline, a menu, a slideshow or a playlist on the menu	画像、映像、タイムライン、メニュー、スライドショー、プレイリストのどれかをメニューにドロップしてください
+	Drop an image, a video, a sound, a timeline, a menu, a slideshow or a playlist on the menu	画像、映像、音声、タイムライン、メニュー、スライドショー、プレイリストのどれかをメニューにドロップしてください
 	Playlist Name	プレイリスト名
 	Enter a name for the playlist:	プレイリストの名前を入力してください:
 	Untitled Playlist	名称未設定のプレイリスト
@@ -890,8 +890,13 @@
 	Import as Menu Page	メニューページとして読み込み
 	Imported the menu	メニューを読み込みました
 	Reading {name}…	{name} を読み込み中…
-	Reading {name}… The project is saved once it is read.	{name} を読み込み中… 読み終わったら保存します。
+	Saved: {path} (without the edits waiting for {name}: they are made once it is read)	保存しました: {path}（{name} を待っている編集は入っていません。読み終わったら行います）
 	The edits made while it is read are made first, then DiscCraft goes on.	読み込むあいだにした編集を先に行ってから、続けます。
+	Exit leaves out the edits not made yet.	終了すると、まだ行っていない編集は行いません。
+	Stop Reading	読み込みをやめる
+	Stop Reading leaves out the imports and timelines not made yet.	読み込みをやめると、まだ行っていない読み込みとタイムラインの作成は行いません。
+	Stopped reading: the imports and timelines that waited for it are not made.	読み込みをやめました。待っていた読み込みとタイムラインの作成は行いません。
+	Waiting for {name}: do it again once the edits before it are made.	{name} を待っています。前の編集が入ってからもう一度してください。
 	Thumbnail Grid	サムネイルグリッド
 	Video Thumbnail	ビデオのサムネイル
 	Motion Buttons	モーションボタン
@@ -938,6 +943,7 @@
 	Transcode finished ({time})	トランスコードが完了しました ({time})
 	Cannot transcode: {message}	トランスコードできません: {message}
 	Transcoding {step}: {percent}% ({time})	{step} をトランスコード中: {percent}% ({time})
+	Transcoding {step} again to keep to its bit rate: {percent}% ({time})	{step} をビットレートに収めるためにトランスコードし直し中: {percent}% ({time})
 	Transcoding… ({time})	トランスコード中… ({time})
 	Timeline Display Settings	タイムラインの表示設定
 	Undock Panel	パネルのドッキングを解除
@@ -993,6 +999,7 @@
 	Preparing…	準備中…
 	Writing the disc image	ディスクイメージを書き出し中
 	Transcoding {name}	{name} をトランスコード中
+	Transcoding {name} again to keep to its bit rate	{name} をビットレートに収めるためにトランスコードし直し中
 	Building: {step} {percent}% ({time})	ビルド中: {step} {percent}% ({time})
 	Elapsed: {time}	経過時間: {time}
 	Pop-up Menu	ポップアップメニュー
@@ -1158,6 +1165,7 @@
 	“{clip}”, converted at the bit rate chosen for it, cannot be sent in time at {time} beside the timeline's sound, so the build stops: it takes {needed} Mbps, and a Blu-ray has room for {rate} Mbps. Choose a lower bit rate for the clip in Transcode Settings, use Dolby Digital in place of LPCM, or use fewer audio tracks.	選んだビットレートで変換した「{clip}」は、{time} でタイムラインの音声と一緒には送りきれず、ビルドが止まります: 要るのは {needed} Mbps、Blu-ray に入るのは {rate} Mbps までです。トランスコード設定でクリップのビットレートを低く選ぶか、LPCM の代わりにドルビーデジタルを使うか、オーディオトラックを減らしてください。
 	The timeline's subtitles take part of the stream too: fewer subtitle tracks leave the video more.	タイムラインの字幕もストリームの一部を使います。字幕のトラックを減らすと、ビデオに残る分が増えます。
 	The disc was made, but does not fit on the disc chosen: it takes {needed}, {over} more than the {capacity} the disc holds. Lower the video's bit rate, take something off the disc, or choose a larger one.	ディスクはできましたが、選んだディスクには入りません: 大きさは {needed} で、ディスクの容量 {capacity} を {over} 超えています。ビデオのビットレートを下げるか、ディスクに入れるものを減らすか、大きいディスクを選んでください。
+	The video of {names} came out over its bit rate and was not converted again to keep to it, as the cache's drive had no room for another copy of it: the disc may be larger than estimated. Free some space on that drive, so that it has {room} free, and build again.	{names} のビデオはビットレートを超えてできましたが、キャッシュのドライブにもう 1 本分の空きがなかったので、ビットレートに収めるための変換をし直していません: ディスクは見積もりより大きいことがあります。そのドライブの空きを {room} まで増やして、もう一度ビルドしてください。
 	The disc was made, but a player may not play it right here:	ディスクはできましたが、次のところはプレーヤーが正しく再生できないことがあります:
 	The timeline's sound takes {rate} (audio tracks {tracks}), and a DVD has room for less than {most} of sound beside video that is converted, so the build stops. Use Dolby Digital in place of PCM, or fewer audio tracks, or PCM of fewer channels.	タイムラインの音声は {rate}（オーディオトラック {tracks}）ですが、DVD で変換するビデオと一緒に入れられる音声は {most} 未満なので、ビルドが止まります。PCM の代わりに Dolby Digital を使うか、オーディオトラックを減らすか、PCM のチャンネルを減らしてください。
 	The timeline's sound leaves too little room for the video that is converted beside it on a DVD, so the build stops. Use Dolby Digital in place of PCM, or fewer audio tracks, or PCM of fewer channels.	タイムラインの音声が多すぎて、DVD で変換するビデオと一緒には入らないので、ビルドが止まります。PCM の代わりに Dolby Digital を使うか、オーディオトラックを減らすか、PCM のチャンネルを減らしてください。
@@ -2009,6 +2017,7 @@ xmp:tiff	Copyright	著作権
 	Change Motion Buttons	モーションボタンを変更
 	Change Rich Color Highlights	リッチカラーのハイライトを変更
 	Change Subtitle	字幕を変更
+	Change Subtitle Times	字幕の時間を変更
 	Change Text	テキストを変更
 	Check Assets Being Read	読み込み中のアセットを確認
 	Choose Asset Composition	アセットのコンポジションを選択
@@ -2415,3 +2424,6 @@ xmp:tiff	Copyright	著作権
 	DiscCraft can lower the bit rate it chose for the video from {before} to {after} and build the disc again so that it fits. The disc made now is replaced once the video has been converted again: if that build is stopped or fails before then, this one stays.	DiscCraft が決めたビデオのビットレートを {before} から {after} に下げてビルドし直し、ディスクに収まるようにできます。今のディスクは、ビデオを変換し直したあとで置き換わります。それまでにビルドを止めるか失敗したときは、今のディスクが残ります。
 	The bit rate DiscCraft chose for the video is lowered to take {size} off the disc, as a build came out larger than the disc.	ビルドしたディスクが容量より大きかったので、DiscCraft が決めたビデオのビットレートを下げて、ディスクを {size} 小さくしています。
 	Use the Usual Bit Rate	元のビットレートに戻す
+	DiscCraft can lower the bit rate it chose for the video and build the disc again so that it fits.	DiscCraft が決めたビデオのビットレートを下げてビルドし直し、ディスクに収まるようにできます。
+	DiscCraft can lower the bit rate it chose for the video from {before} to {after} and build the disc again so that it fits.	DiscCraft が決めたビデオのビットレートを {before} から {after} に下げてビルドし直し、ディスクに収まるようにできます。
+	The disc came out larger than a dual-layer DVD holds, so no image of it can be made. Lower the video's bit rate, or take something off the disc.	ディスクが 2 層の DVD に入る大きさを超えたので、イメージを作れません。ビデオのビットレートを下げるか、ディスクに入れるものを減らしてください。

@@ -4,7 +4,6 @@
 //! counts from there; M6.779: so do the graphics card's path ([`crate::coded_video`]), what asks whether the pictures
 //! go on a Blu-ray as they are, and the file's subtitles and chapters.
 
-use std::fs;
 use std::path::Path;
 
 use craft_media::isobmff::{self, Mp4File, Track};
@@ -107,7 +106,11 @@ pub(crate) fn of_matroska_head(path: &Path, file: &MkvFile) -> f64 {
         let track = file
             .track_of_kind(matroska::TrackKind::Video)
             .or_else(|| file.track_of_kind(matroska::TrackKind::Audio))?;
-        crate::mkv_probe::first_block_ns(&mut fs::File::open(path).ok()?, file, track)
+        crate::mkv_probe::first_block_ns(
+            &mut crate::read_trouble::open_file(path).ok()?,
+            file,
+            track,
+        )
     };
     first().unwrap_or(0) as f64 / 1e9
 }
@@ -123,14 +126,14 @@ const MOST_HELD_BACK: i128 = 16;
 /// file, and for one whose times say more than a stream can hold back.
 pub(crate) fn pictures_end(path: &Path) -> Option<i64> {
     let mut head = [0u8; 8];
-    std::io::Read::read_exact(&mut fs::File::open(path).ok()?, &mut head).ok()?;
+    std::io::Read::read_exact(&mut crate::read_trouble::open_file(path).ok()?, &mut head).ok()?;
     if !matches!(
         head.get(4..),
         Some(b"ftyp" | b"moov" | b"mdat" | b"wide" | b"free" | b"skip")
     ) {
         return None;
     }
-    let source = fs::File::open(path).ok()?;
+    let source = crate::read_trouble::open_file(path).ok()?;
     let file = isobmff::open(&source).ok()?;
     let number = file.track_of_kind(isobmff::TrackKind::Video)?;
     let track = file.tracks.get(number)?;
@@ -167,14 +170,14 @@ struct FirstPictures {
 
 fn first_pictures(path: &Path) -> Option<FirstPictures> {
     let mut head = [0u8; 8];
-    std::io::Read::read_exact(&mut fs::File::open(path).ok()?, &mut head).ok()?;
+    std::io::Read::read_exact(&mut crate::read_trouble::open_file(path).ok()?, &mut head).ok()?;
     if head.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]) {
         return first_of_matroska(path);
     }
     if !is_mp4(path)? {
         return None;
     }
-    let source = fs::File::open(path).ok()?;
+    let source = crate::read_trouble::open_file(path).ok()?;
     let file = isobmff::open(&source).ok()?;
     let number = file.track_of_kind(isobmff::TrackKind::Video)?;
     let start = of_mp4(&file, number)?;
@@ -244,7 +247,7 @@ impl CutStart {
         if !is_mp4(path)? {
             return None;
         }
-        let source = fs::File::open(path).ok()?;
+        let source = crate::read_trouble::open_file(path).ok()?;
         let file = isobmff::open(&source).ok()?;
         let number = file.track_of_kind(isobmff::TrackKind::Video)?;
         let start = of_mp4(&file, number)?;
@@ -335,7 +338,7 @@ pub fn started_before_its_cut(input: &Path) -> bool {
 /// Whether the file at `path` is an MP4 or a QuickTime file, by its first box.
 fn is_mp4(path: &Path) -> Option<bool> {
     let mut head = [0u8; 8];
-    std::io::Read::read_exact(&mut fs::File::open(path).ok()?, &mut head).ok()?;
+    std::io::Read::read_exact(&mut crate::read_trouble::open_file(path).ok()?, &mut head).ok()?;
     Some(matches!(
         head.get(4..),
         Some(b"ftyp" | b"moov" | b"mdat" | b"wide" | b"free" | b"skip")
@@ -343,7 +346,7 @@ fn is_mp4(path: &Path) -> Option<bool> {
 }
 
 fn first_of_matroska(path: &Path) -> Option<FirstPictures> {
-    let source = fs::File::open(path).ok()?;
+    let source = crate::read_trouble::open_file(path).ok()?;
     let options = OpenOptions {
         index: false,
         verify_crc: false,
@@ -351,8 +354,11 @@ fn first_of_matroska(path: &Path) -> Option<FirstPictures> {
     };
     let mut demuxer = Demuxer::with_options(source, options).ok()?;
     let track = demuxer.file().track_of_kind(matroska::TrackKind::Video)?;
-    let start =
-        crate::mkv_probe::first_block_ns(&mut fs::File::open(path).ok()?, demuxer.file(), track)?;
+    let start = crate::mkv_probe::first_block_ns(
+        &mut crate::read_trouble::open_file(path).ok()?,
+        demuxer.file(),
+        track,
+    )?;
     let start = i64::try_from(start).ok()?;
     let mut times = Vec::with_capacity(PICTURES);
     while times.len() < PICTURES

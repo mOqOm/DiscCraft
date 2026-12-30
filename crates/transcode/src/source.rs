@@ -5,7 +5,7 @@ use std::sync::atomic::AtomicBool;
 use filmcraft_codecs::MpegSource;
 use filmcraft_codecs::{openers, reader_openers};
 use filmcraft_frame::{AudioBuffer, VideoFrame};
-use filmcraft_media::reader::{FileReader, open_reader};
+use filmcraft_media::reader::open_reader;
 use filmcraft_media::{FrameRequest, MediaError, MediaInfo, MediaKind, MediaSource, SharedReader};
 use filmcraft_time::{FrameRate, Tick};
 
@@ -779,7 +779,8 @@ impl Source {
         // formats DiscCraft decodes itself in a MOV / MP4 / 3GP file (M6.561).
         crate::dv_decoder::register();
         crate::own_video::register();
-        let reader = FileReader::open(path).map_err(|error| io_error(path, error))?;
+        let reader =
+            crate::read_trouble::file_reader(path).map_err(|error| io_error(path, error))?;
         let name = path
             .file_name()
             .and_then(|name| name.to_str())
@@ -1465,7 +1466,7 @@ fn end_of_its_last_picture(
     let is_mpeg = |codec: &Codec| matches!(codec, Codec::Mpeg1Video | Codec::Mpeg2Video);
     let stream = file.find(Kind::Video, is_mpeg)?;
     let count = file.streams.get(stream)?.units.len();
-    let source = std::fs::File::open(path).ok()?;
+    let source = crate::read_trouble::open_file(path).ok()?;
     let mut last: Option<pulldown::Picture> = None;
     for unit in (count.saturating_sub(LAST_UNITS)..count).rev() {
         let picture = pulldown::picture_in(&file.read_unit(&source, stream, unit).ok()?)?;

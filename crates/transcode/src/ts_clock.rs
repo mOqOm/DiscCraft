@@ -11,7 +11,6 @@
 //! told by where it is in the file, as the times of one recording's end and the next one's start may be near each other.
 
 use std::cell::Cell;
-use std::fs;
 
 use craft_media::ByteSource;
 use craft_media::mpegts::{Codec, File, Format, Kind, PictureInfo, Unit};
@@ -198,7 +197,7 @@ fn follow(units: &mut [Unit], pieces: &[Piece], starts: &[usize]) {
 
 /// A file that notes where it is read first.
 struct Noted<'a> {
-    source: &'a fs::File,
+    source: &'a crate::read_trouble::ReadFile,
     at: Cell<Option<u64>>,
 }
 
@@ -220,7 +219,11 @@ impl ByteSource for Noted<'_> {
 }
 
 /// Where in the file unit `unit` of stream `stream` starts: where reading it begins.
-pub(crate) fn place(source: &fs::File, file: &File, (stream, unit): (usize, usize)) -> Option<u64> {
+pub(crate) fn place(
+    source: &crate::read_trouble::ReadFile,
+    file: &File,
+    (stream, unit): (usize, usize),
+) -> Option<u64> {
     let noted = Noted {
         source,
         at: Cell::new(None),
@@ -232,7 +235,7 @@ pub(crate) fn place(source: &fs::File, file: &File, (stream, unit): (usize, usiz
 /// The units of the sound stream `stream` at which the recordings start whose pictures start at the units `joints` of the
 /// video ([`recordings`]).
 pub(crate) fn joints_beside(
-    source: &fs::File,
+    source: &crate::read_trouble::ReadFile,
     file: &File,
     stream: usize,
     joints: &[usize],
@@ -247,7 +250,7 @@ pub(crate) fn joints_beside(
 /// `joints` of stream `video`. Between one's last picture in the file and the next one's first there may be sound of
 /// both: it is the next one's from where its times are the furthest from going on.
 fn starts_beside(
-    source: &fs::File,
+    source: &crate::read_trouble::ReadFile,
     file: &File,
     (video, stream): (usize, usize),
     joints: &[usize],
@@ -468,7 +471,11 @@ fn filled_in(pictures: &[(Option<PictureInfo>, Option<i64>)]) -> Vec<(Option<i64
 /// The index `file` of what is read through `source`, the recordings after the first in which start at the units `joints`
 /// of its video stream ([`recordings`]), with a clock that runs on; `None` when it runs on as it is (or there is no video
 /// to follow).
-pub(crate) fn run_on(source: &fs::File, file: &File, joints: &[usize]) -> Option<File> {
+pub(crate) fn run_on(
+    source: &crate::read_trouble::ReadFile,
+    file: &File,
+    joints: &[usize],
+) -> Option<File> {
     if joints.is_empty() {
         return None;
     }

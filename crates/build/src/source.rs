@@ -90,8 +90,7 @@ fn build_now(
     progress: &mut dyn FnMut(&str, f32),
 ) -> Result<BuildReport, String> {
     let started = Instant::now();
-    disccraft_dvd::clear_stop();
-    disccraft_udf::clear_cancel();
+    let _job = crate::Job::begin();
     check_output_path(options)?;
     let kind = disc_kind(source, project.settings.kind)?;
     let target = options.path.as_path();

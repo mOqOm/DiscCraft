@@ -9,7 +9,8 @@
 //! The guard (this module's tests) reads the source of the types the file is made of: each field and each variant
 //! the newest listed release does not know (`schema/3.txt`, alpha.31's; `schema/2.txt` is alpha.30's and
 //! `schema/1.txt` alpha.29's) has to be in [`NEWER`] with a version past that release's, or among those it drops
-//! without losing anything. When a release goes out that reads a newer schema, its own list goes beside it
+//! without losing anything. Schema 3 went out with 0.1.0-alpha.31 (2026-12-28), so what is new from now on needs
+//! version 4. When a release goes out that reads a newer schema, its own list goes beside it
 //! (`schema/<version>.txt`, docs/backlog.md "リリースのとき").
 
 use crate::link::LinkStreams;

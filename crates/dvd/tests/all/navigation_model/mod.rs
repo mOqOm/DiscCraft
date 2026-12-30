@@ -27,11 +27,16 @@ pub struct Viewer<'a> {
     project: &'a Project,
     pub at: At,
     last_menu: Option<MenuId>,
+    /// M6.1670: the button the last menu on screen had when it was left (the player's SPRM8), which a DVD's last menu
+    /// comes back with, as Encore CS6's (docs/encore-behavior.md 9.154).
+    last_button: Option<u8>,
     /// The playlist that plays, and its item.
     queue: Option<(u64, usize)>,
     /// What replaces the end action of what plays now.
     instead: Option<Link>,
-    /// What the Menu or Title key left: the title, its playlist and what replaces its end action.
+    /// What the Menu or Title key left: the title, its playlist and what replaces its end action (M6.1668: on a DVD
+    /// also a title whose end led to a menu, [`Viewer::called_from`]; M6.1680: on a Blu-ray a timeline or a slideshow
+    /// whose end action called the menu, [`Viewer::called_by_its_end`]).
     left: Option<(At, Option<(u64, usize)>, Option<Link>)>,
     /// Another title has played since: a Blu-ray player still has the one that was left to go back to, a DVD player does
     /// not, so what Resume does now is the player's.
@@ -63,6 +68,7 @@ impl<'a> Viewer<'a> {
             project,
             at: At::Stopped,
             last_menu: None,
+            last_button: None,
             queue: None,
             instead: instead(
                 &project.settings.first_play,
@@ -92,7 +98,15 @@ impl<'a> Viewer<'a> {
         viewer
     }
 
+    /// The menu on screen is left: its button is kept (SPRM8).
+    fn leave_menu(&mut self) {
+        if let At::Menu(_, button) = self.at {
+            self.last_button = Some(button);
+        }
+    }
+
     fn show(&mut self, id: MenuId, button: Option<u32>) {
+        self.leave_menu();
         let menu = &self.project.menus[&id];
         let last = u32::try_from(menu.buttons.len()).unwrap().saturating_sub(1);
         let button = button
@@ -106,6 +120,7 @@ impl<'a> Viewer<'a> {
     }
 
     fn play(&mut self, item: PlaylistItem, chapter: u16) {
+        self.leave_menu();
         self.at = At::Title(item, chapter);
         self.overtaken |= self.left.take().is_some();
     }
@@ -154,10 +169,16 @@ impl<'a> Viewer<'a> {
             Link::LastMenu => {
                 let first = self.project.menus.keys().next();
                 let menu = self.last_menu.or(first.copied()).unwrap();
-                self.show(menu, None);
+                // M6.1670: a DVD's with the button it had (a Blu-ray's with its default, as Encore's).
+                self.leave_menu();
+                let kept = self
+                    .last_button
+                    .filter(|button| *button != 0 && !self.blu_ray());
+                self.show(menu, kept.map(|button| u32::from(button) - 1));
             }
             Link::Resume => match (from, self.left.take()) {
                 (From::Menu, Some((at, queue, instead))) => {
+                    self.leave_menu();
                     (self.at, self.queue, self.instead) = (at, queue, instead);
                 }
                 // Nothing was left: the menu stays.
@@ -186,13 +207,14 @@ impl<'a> Viewer<'a> {
     }
 
     /// M6.1310: the end action of a chapter of `item` from `chapter` on, the first there is (Encore's chapter End
-    /// Action), with its override: a timeline's own; a chapter playlist plays its entries without them, and so does a
-    /// Blu-ray's project playlist its items.
+    /// Action), with its override: a timeline's own; a chapter playlist plays its entries without them. M6.1648: a
+    /// project playlist's item ends there as an item (the playlist goes on, [`Viewer::item_ends`]) without it, as
+    /// Encore's DVD and Blu-ray (docs/encore-behavior.md 9.149).
     fn chapter_end(&self, item: PlaylistItem, chapter: u16) -> Option<(Link, Option<Link>)> {
         let PlaylistItem::Timeline(id) = item else {
             return None;
         };
-        if self.blu_ray() && self.queue.is_some() {
+        if self.queue.is_some() {
             return None;
         }
         self.project.timelines[&id]
@@ -206,7 +228,7 @@ impl<'a> Viewer<'a> {
     /// M6.1310: a chapter's end action leaves the title: the playlist and what replaced the title's end action go, and
     /// the chapter's override counts. On a Blu-ray what replaces the title's end action goes there first, as Encore's
     /// does (a DVD's cell command does not look).
-    fn leave_by(&mut self, link: &Link, other: Option<&Link>) {
+    fn leave_by(&mut self, (link, other): (&Link, Option<&Link>), item: PlaylistItem) {
         self.overtaken |= self.left.take().is_some();
         self.queue = None;
         if self.blu_ray()
@@ -215,12 +237,39 @@ impl<'a> Viewer<'a> {
             self.follow(&instead, From::Title);
             return;
         }
+        let pending = self.instead.take();
         self.instead = instead(link, other);
         self.follow(link, From::Title);
+        self.called_from(item, pending);
+        self.called_by_its_end(item, link);
+    }
+
+    /// M6.1668: a DVD's title calls the menu its end leads to with CallSS, resume cell 1 (as Encore CS6's,
+    /// docs/encore-behavior.md 9.153): Resume there plays the title again from its start, with the override that was
+    /// `pending` (a chapter's end action leaves it, a title's end has used it). (A Blu-ray's player keeps what was
+    /// there.)
+    fn called_from(&mut self, item: PlaylistItem, pending: Option<Link>) {
+        if !self.blu_ray() && matches!(self.at, At::Menu(..)) {
+            (self.left, self.overtaken) = (Some((At::Title(item, 1), None, pending)), false);
+        }
+    }
+
+    /// M6.1680: a Blu-ray's timeline or slideshow calls the menu its own end action, or a chapter's, leads to when that
+    /// menu never ends by itself ([`Project::bd_end_calls_menu`]): Resume there plays the title again from its start, as
+    /// on a DVD (the user's choice of 2026-12-30). Not what replaces its end action (an override goes there by a jump),
+    /// nor a project playlist's item, nor a chapter playlist.
+    fn called_by_its_end(&mut self, item: PlaylistItem, link: &Link) {
+        if self.blu_ray()
+            && matches!(item, PlaylistItem::Timeline(_) | PlaylistItem::Slideshow(_))
+            && matches!(self.at, At::Menu(..))
+            && self.project.bd_end_calls_menu(link)
+        {
+            (self.left, self.overtaken) = (Some((At::Title(item, 1), None, None)), false);
+        }
     }
 
     /// M6.1310: the chapter playing has played to its end: its end action, else the next chapter (after the last, the
-    /// title's end).
+    /// title's end). M6.1648: in a project playlist, a chapter with an end action ends the item.
     pub fn chapter_ends(&mut self) {
         let At::Title(item, chapter) = self.at else {
             return;
@@ -234,7 +283,11 @@ impl<'a> Viewer<'a> {
             _ => None,
         };
         if let Some((link, other)) = own {
-            self.leave_by(&link, other.as_ref());
+            if self.item_ends() {
+                self.called_from(item, None);
+                return;
+            }
+            self.leave_by((&link, other.as_ref()), item);
             return;
         }
         let chapters = match item {
@@ -254,20 +307,14 @@ impl<'a> Viewer<'a> {
         };
         // M6.1310: the chapters' end actions first, each as its chapter ends.
         if let Some((link, other)) = self.chapter_end(item, chapter) {
-            self.leave_by(&link, other.as_ref());
+            self.leave_by((&link, other.as_ref()), item);
+            return;
+        }
+        if self.item_ends() {
+            self.called_from(item, None);
             return;
         }
         self.overtaken |= self.left.take().is_some();
-        if let Some((id, index)) = self.queue {
-            match self.project.playlists[&id].items.get(index + 1) {
-                Some(next) => {
-                    self.queue = Some((id, index + 1));
-                    self.play_item(*next);
-                }
-                None => self.playlist_ends(id),
-            }
-            return;
-        }
         let (end, other) = match item {
             PlaylistItem::Timeline(id) => {
                 let timeline = &self.project.timelines[&id];
@@ -291,8 +338,26 @@ impl<'a> Viewer<'a> {
             None => {
                 self.instead = instead(end, other);
                 self.follow(&end.clone(), From::Title);
+                self.called_by_its_end(item, end);
             }
         }
+        self.called_from(item, None);
+    }
+
+    /// A project playlist's item has ended: its next item, else the playlist's end. False outside a playlist.
+    fn item_ends(&mut self) -> bool {
+        let Some((id, index)) = self.queue else {
+            return false;
+        };
+        self.overtaken |= self.left.take().is_some();
+        match self.project.playlists[&id].items.get(index + 1) {
+            Some(next) => {
+                self.queue = Some((id, index + 1));
+                self.play_item(*next);
+            }
+            None => self.playlist_ends(id),
+        }
+        true
     }
 
     pub fn enter(&mut self) {

@@ -545,7 +545,7 @@ fn the_preview_model_is_the_discs() -> Result<(), Box<dyn Error>> {
         // played once.)
         menu.audio = Some(song);
         menu.duration_seconds = Some(10);
-        menu.loops = Some(disccraft_project::MenuLoops::Times(2));
+        menu.loops = Some(disccraft_project::MenuLoops::Times(1));
         menu.end_action = Link::Menu {
             id: second,
             button: None,
@@ -674,6 +674,66 @@ fn builds_a_still_menu_with_audio() -> Result<(), Box<dyn Error>> {
     })();
     let _ = fs::remove_dir_all(&dir);
     result
+}
+
+/// M6.1657: the sound of a menu is made once: the next build uses it, and another project's menu of the same number with
+/// another sound, in the same cache, has a file of its own (one menu's number named the file before).
+#[test]
+fn a_menus_sound_is_made_once() -> Result<(), Box<dyn Error>> {
+    let dir = disccraft_test_support::TempDir::new("menu_sound_once")?;
+    let video = dir.join("video.m2v");
+    disccraft_test_support::made::video(&video)?;
+    let cache = dir.join("cache");
+    let sounds = || -> Result<Vec<(String, std::time::SystemTime)>, Box<dyn Error>> {
+        let mut found = Vec::new();
+        for entry in fs::read_dir(&cache)? {
+            let entry = entry?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.ends_with(".wav") {
+                found.push((name, entry.metadata()?.modified()?));
+            }
+        }
+        found.sort();
+        Ok(found)
+    };
+    let project = |samples: u32| -> Result<Project, Box<dyn Error>> {
+        let wav = dir.join(format!("song{samples}.wav"));
+        if !wav.is_file() {
+            fs::write(&wav, silent_wav(samples))?;
+        }
+        let mut project = Project::default();
+        let video = project.add_asset(&video)?;
+        let song = project.add_asset(&wav)?;
+        let play = project.add_timeline(video, None)?;
+        let menu = project.add_menu(None)?;
+        let link = Link::Timeline {
+            id: play,
+            chapter: 0,
+        };
+        project.add_button(menu, "Play".to_string(), None, link)?;
+        project.menu_mut(menu).ok_or("menu")?.audio = Some(song);
+        project.settings.first_play = Link::Menu {
+            id: menu,
+            button: None,
+        };
+        Ok(project)
+    };
+    let build = |project: &Project, name: &str| {
+        disccraft_dvd::build_video_ts_with(project, &dir.join(name), &cache, &mut |_, _| {})
+    };
+    let one = project(48_000)?;
+    build(&one, "one")?;
+    let made = sounds()?;
+    // (As long as the loop, and as its whole pictures.)
+    assert!(!made.is_empty());
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    build(&one, "one")?;
+    assert_eq!(sounds()?, made);
+    build(&project(96_000)?, "two")?;
+    let both = sounds()?;
+    assert!(both.len() > made.len(), "{both:?}");
+    assert!(made.iter().all(|sound| both.contains(sound)), "{both:?}");
+    Ok(())
 }
 
 /// A 16:9 menu of 18 buttons or fewer has a second button group and subpicture stream for a 4:3 television's
@@ -984,11 +1044,12 @@ fn menus_of_both_aspect_ratios_each_play_at_theirs() -> Result<(), Box<dyn Error
         check(&vm, wide_at(1))?;
         enter(&mut vm, 5)?;
         check(&vm, title(2, 2))?;
-        // Its end: the last menu (the 16:9 one); its Last button is that menu again.
+        // Its end: the last menu (the 16:9 one), on the button pressed there (M6.1670: Resume, as Encore's last menu keeps
+        // it); its Last button is that menu again, on that button.
         vm.finish_title()?;
-        check(&vm, wide_at(1))?;
+        check(&vm, wide_at(5))?;
         enter(&mut vm, 4)?;
-        check(&vm, wide_at(1))?;
+        check(&vm, wide_at(4))?;
         // The 4:3 menu to the other 16:9 menu's second button, and from there back to the 16:9 menu.
         enter(&mut vm, 2)?;
         check(&vm, four_at(2))?;

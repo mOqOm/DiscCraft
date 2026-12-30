@@ -234,15 +234,24 @@ fn two_passes_on_the_hardware(
     assert!(bytes.contains(&0xBB) && !bytes.contains(&0xAA));
     let mean = SIZED_MEAN.load(Ordering::SeqCst);
     assert!((4_850_000..4_870_000).contains(&mean), "{mean}");
-    assert!(!dir.join("out.h264.second").exists() && !dir.join("out.idx.second").exists());
+    assert_eq!(made_again_left(dir), Vec::<String>::new());
     SIZED_MEAN.store(0, Ordering::SeqCst);
     let (_, units, bytes) = run(options);
     assert_eq!(units.len(), pictures);
     assert!(bytes.contains(&0xBB) && !bytes.contains(&0xAA));
     let mean = SIZED_MEAN.load(Ordering::SeqCst);
     assert!((4_850_000..4_870_000).contains(&mean), "{mean}");
-    assert!(!dir.join("out.h264.second").exists() && !dir.join("out.idx.second").exists());
+    assert_eq!(made_again_left(dir), Vec::<String>::new());
     set_hardware_encoder(Some(fake));
+}
+
+/// The files of `dir` that a pass made again left (M6.1671: written as part files).
+fn made_again_left(dir: &std::path::Path) -> Vec<String> {
+    std::fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name.ends_with(".part") || name.ends_with(".second"))
+        .collect()
 }
 
 /// M6.877: a few pictures between others are the processor's, in one pass and in two.

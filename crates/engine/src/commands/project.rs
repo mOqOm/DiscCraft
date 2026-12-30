@@ -285,6 +285,8 @@ fn run_usage(session: &mut Session, _params: &Value) -> CommandResult {
     let _look = disccraft_transcode::OneLook::new();
     // M6.1370: one look at the project for the estimate and each clip's share, which ask the same of its files.
     let _same = disccraft_dvd::ProjectLook::new(&session.project);
+    // M6.1658: a slideshow rendered into the project's cache as large as its pictures came out.
+    let _shows = super::build::shows_in(session);
     let e = disccraft_check::usage(&session.project)?;
     // M6.1357: about what each clip takes (the Encoded of a clip's sheet in Properties, as Encore's).
     let clips: Vec<Value> = session
@@ -331,7 +333,9 @@ fn run_usage(session: &mut Session, _params: &Value) -> CommandResult {
 }
 
 fn run_check(session: &mut Session, _params: &Value) -> CommandResult {
-    // Whole-project checks: model invariants, reachability, navigation and disc capacity.
+    // Whole-project checks: model invariants, reachability, navigation and disc capacity (M6.1658: a slideshow rendered
+    // into the project's cache as large as its pictures came out).
+    let _shows = super::build::shows_in(session);
     let problems = disccraft_check::check_project(&session.project);
 
     let errors = u64::try_from(

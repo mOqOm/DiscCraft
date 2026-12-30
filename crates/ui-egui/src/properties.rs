@@ -660,9 +660,6 @@ impl DiscCraftApp {
                     if disccraft_build::reading_groups(&asset.media_file()) {
                         return None;
                     }
-                    if disccraft_build::plays_other_kinds(project, &asset.media_file()) {
-                        return Some(mismatch_text(disccraft_build::BdMismatch::Changes));
-                    }
                     match disccraft_build::bd_misfit(project, id) {
                         Some(disccraft_build::BdMisfit::LongGop(gop)) => {
                             return Some(bd_long_gop_text(gop, &project.settings));
@@ -685,7 +682,16 @@ impl DiscCraftApp {
                         }
                         None => {}
                     }
-                    self.bd_mismatch(id, &asset).map(mismatch_text)
+                    if let Some(mismatch) = self.bd_mismatch(id, &asset) {
+                        return Some(mismatch_text(mismatch));
+                    }
+                    // M6.1674: whether its pictures change on the way only where it would go on as it is otherwise (each of
+                    // its key pictures is read for it).
+                    let project = &self.session.project;
+                    let video = crate::title_formats::asset_bd_video(project, id);
+                    let fits = disccraft_build::video_fits_bluray_but_for_kinds(project, id, video);
+                    (fits && disccraft_build::plays_other_kinds(project, &asset.media_file()))
+                        .then(|| mismatch_text(disccraft_build::BdMismatch::Changes))
                 })
                 .flatten();
             ui.horizontal(|ui| {
@@ -1217,8 +1223,7 @@ impl DiscCraftApp {
                     .show(ui);
                 if response.committed() && self.chapter_in_value.trim() != in_point {
                     let typed = self.chapter_in_value.trim().to_owned();
-                    let moved = self.run_command(
-                        "timeline.moveChapter",
+                    let moved = self.move_chapter(
                         json!({"timeline": id.0, "chapter": index, "timecode": typed}),
                     );
                     // 時刻の順に並べ直されるので、移った先の番号を選び直す。
@@ -2036,12 +2041,12 @@ impl DiscCraftApp {
                 {
                     chosen = Some(choice);
                 }
-                // Encore と同じく、ほかの回数も打ち込める。
+                // Encore と同じく、ほかの回数も打ち込める。取り込んだ Blu-ray Disc の 2 回の再生は 1（M6.1668）。
                 if let (MenuLoops::Times(times), false) = (current, mixed) {
                     let mut value = times;
                     let response = ui.add(
                         crate::widgets::Number::new(&mut value)
-                            .range(2..=disccraft_project::MAX_MENU_LOOPS),
+                            .range(times.clamp(1, 2)..=disccraft_project::MAX_MENU_LOOPS),
                     );
                     if (response.drag_stopped() || (response.changed() && !response.dragged()))
                         && value != times
@@ -6080,6 +6085,91 @@ mod tests {
 
         window.app.undo();
         assert_eq!(background(&window), with_video);
+    }
+
+    /// M6.1674: an MP4 that a DVD and a Blu-ray convert all the same (720 x 480 H.264 of square pixels, on a DVD project) is
+    /// not looked through for pictures of another kind (each of its key pictures, M6.1503) when its properties are shown after
+    /// a timeline of it is made and edited, nor for its DVD transcode's name: that tells only of a file that would go on as it
+    /// is otherwise, and of one whose pixels are not square. Before, the Blu-ray status's tooltip, the project's check and that
+    /// name each looked through it (on a slow drive, 100 ms a reading, the tooltip's about 90 seconds after the edit, M6.1660).
+    /// M6.1688: its file opened slowly, the properties are looked at once it is read.
+    #[test]
+    fn a_file_converted_all_the_same_is_not_looked_through_for_pictures_of_another_kind() {
+        #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
+        use crate::i18n::tl;
+        use disccraft_project::AssetId;
+        use serde_json::json;
+        let dir = disccraft_test_support::TempDir::new("kinds-not-looked").unwrap();
+        let path = dir.join("film.mp4");
+        let Some(ffmpeg) = disccraft_test_support::ffmpeg() else {
+            eprintln!("ffmpeg not found; skipping");
+            return;
+        };
+        let made = std::process::Command::new(&ffmpeg)
+            .args(["-v", "error", "-nostdin", "-y", "-f", "lavfi", "-i"])
+            .arg("testsrc2=size=720x480:rate=30000/1001:duration=5")
+            .args([
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=500:sample_rate=48000:duration=5",
+            ])
+            .args([
+                "-c:v", "libx264", "-g", "15", "-pix_fmt", "yuv420p", "-c:a", "aac",
+            ])
+            .arg(&path)
+            .status();
+        assert!(made.unwrap().success());
+        let mut window = crate::ui_test::Window::new();
+        window.app.language = crate::i18n::Language::En;
+        window.app.new_project();
+        // M6.1688: its file opened slowly, as on a busy computer (ended however the test ends).
+        struct OpenedSlowly;
+        impl Drop for OpenedSlowly {
+            fn drop(&mut self) {
+                disccraft_transcode::slow_opens_for_tests(
+                    "kinds-not-looked",
+                    std::time::Duration::ZERO,
+                );
+            }
+        }
+        let _slowly = OpenedSlowly;
+        disccraft_transcode::slow_opens_for_tests(
+            "kinds-not-looked",
+            std::time::Duration::from_millis(300),
+        );
+        let asset = window.run("asset.import", json!({ "path": path }))["asset"]
+            .as_u64()
+            .unwrap();
+        let made = window.run("timeline.create", json!({ "asset": asset }));
+        let timeline = made["timeline"].as_u64().unwrap();
+        window
+            .app
+            .select(crate::app::Selection::Asset(AssetId(asset)));
+        // M6.1688: once it is read (the estimate, the check and the transcode status wait for it). Three passes went by before
+        // that on a busy computer, and the asset's properties had no Blu-ray status yet.
+        let _ = window.settle_media();
+        let shown = window.shows(tl!("Blu-ray Transcode Status:"));
+        let second = 254_016_000_000_i64;
+        let chapter = json!({ "timeline": timeline, "time": 2 * second });
+        let _ = window.run("timeline.addChapter", chapter);
+        let _ = window.settle();
+        let cache = dir.join("cache");
+        std::fs::create_dir_all(&cache).unwrap();
+        let statuses = disccraft_build::transcode_status(&window.app.session.project, Some(&cache));
+        // (Not looked through yet: looking begins now, and goes on to its end before the folder goes.)
+        let looked = !disccraft_transcode::look_at_kinds(&path);
+        let began = std::time::Instant::now();
+        while disccraft_transcode::looking_at_kinds(&path) {
+            assert!(began.elapsed() < disccraft_test_support::LONGEST_WAIT);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(shown, "{:?}", window.shown);
+        assert_eq!(
+            statuses.get(&AssetId(asset)),
+            Some(&disccraft_build::TranscodeStatus::Untranscoded)
+        );
+        assert!(!looked, "looked through for pictures of another kind");
     }
 }
 

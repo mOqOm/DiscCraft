@@ -2,6 +2,7 @@
 
 use crate::ids::{MenuId, TimelineId};
 use crate::link::Link;
+use crate::menu::{Menu, MenuLoops};
 use crate::model::Project;
 use std::collections::BTreeSet;
 
@@ -57,6 +58,73 @@ impl Project {
         };
         let menu = self.menus.get(&id)?;
         (menu.end_action.plays_title() && menu.hold_seconds().is_some()).then_some(id)
+    }
+
+    /// M6.1680: whether a Blu-ray's timeline or slideshow whose end (its end action, or a chapter's) goes to `link` calls
+    /// that menu (Branch_CallObject, then a jump to the title's own start), so that the menu's Resume plays the title
+    /// again from its start, as a DVD's does (M6.1668) and Encore CS6's project preview (the user's choice of
+    /// 2026-12-30): a link to a menu whose movie object never ends by itself ([`Self::bd_menu_ends`]), or to the last
+    /// menu when none of the menus does (it goes to whichever was shown last). Otherwise the title jumps to the menu, as
+    /// before, and Resume there does nothing.
+    #[must_use]
+    pub fn bd_end_calls_menu(&self, link: &Link) -> bool {
+        match link {
+            Link::Menu { id, .. } => self.menus.contains_key(id) && !self.bd_menu_ends(*id),
+            Link::LastMenu => {
+                !self.menus.is_empty() && self.menus.keys().all(|id| !self.bd_menu_ends(*id))
+            }
+            _ => false,
+        }
+    }
+
+    /// M6.1680: whether the movie object of `menu` on a Blu-ray can end by itself, with nothing more to play: its time is
+    /// up (a still menu with a duration, or a motion menu that does not loop forever: as the build has it, [`bd_timed`])
+    /// and its end action, or that of a menu it goes on to, plays nothing there (Stop, or what is not in the project). A
+    /// menu that is not in the project ends at once. (libbluray, in VLC 3.0.24, goes round without playing anything as
+    /// such an object ends, with a title called from or not; another player may go back to that title.)
+    #[must_use]
+    pub fn bd_menu_ends(&self, menu: MenuId) -> bool {
+        let mut seen = BTreeSet::new();
+        let mut at = menu;
+        loop {
+            let Some(found) = self.menus.get(&at) else {
+                return true;
+            };
+            // Shown until a button is pressed, or round and round from menu to menu.
+            if !bd_timed(found) || !seen.insert(at) {
+                return false;
+            }
+            match &found.end_action {
+                Link::Menu { id, .. } => at = *id,
+                Link::NotSet | Link::Stop => return true,
+                // The last menu is this one (its object names itself as it starts); Resume comes up again without a
+                // title to go back to.
+                Link::LastMenu | Link::Resume => return false,
+                Link::Timeline { id, .. } => return !self.timelines.contains_key(id),
+                Link::Slideshow { id } => return !self.slideshows.contains_key(id),
+                Link::Playlist { id } => return !self.playlists.contains_key(id),
+                Link::ChapterPlaylist { id, .. } => {
+                    return self
+                        .chapter_playlists
+                        .get(id)
+                        .is_none_or(|list| list.chapters.is_empty());
+                }
+            }
+        }
+    }
+}
+
+/// M6.1680: whether `menu` moves on by itself on a Blu-ray (its movie object runs its end action): a still menu shown
+/// for a time ([`Menu::hold_seconds`]), or a motion menu with an end action that does not loop forever, as the
+/// Blu-ray build decides it.
+fn bd_timed(menu: &Menu) -> bool {
+    if menu.end_action == Link::NotSet {
+        return false;
+    }
+    if menu.is_motion() {
+        menu.effective_plays() != MenuLoops::Forever
+    } else {
+        menu.hold_seconds().is_some()
     }
 }
 
@@ -341,6 +409,72 @@ mod tests {
             project.settings.first_play = first;
             assert!(project.reached_at_most().menus.contains(&menu));
         }
+        Ok(())
+    }
+
+    /// M6.1680: a Blu-ray's title calls the menu its end goes to only when the menu's movie object never ends by itself:
+    /// a menu that is not timed, or whose end leads on to something on the disc (a title, Resume, the last menu, a menu
+    /// that does not end); the last menu only when no menu ends.
+    #[test]
+    fn a_title_calls_only_a_menu_that_never_ends_by_itself() -> Result<(), Box<dyn Error>> {
+        let mut project = Project::default();
+        let asset = project.add_asset(Path::new("movie.mp4"))?;
+        let film = project.add_timeline(asset, None)?;
+        let (one, two) = (project.add_menu(None)?, project.add_menu(None)?);
+        let set = |project: &mut Project, menu: MenuId, seconds: Option<u32>, end: Link| {
+            let found = project.menu_mut(menu).ok_or("menu")?;
+            (found.duration_seconds, found.end_action) = (seconds, end);
+            Ok::<_, &str>(())
+        };
+        let play = Link::Timeline {
+            id: film,
+            chapter: 0,
+        };
+        let gone = Link::Timeline {
+            id: TimelineId(999),
+            chapter: 0,
+        };
+        let mut found = Vec::new();
+        for (seconds, end, then) in [
+            // Not timed: shown until a button is pressed (an end action without a duration too).
+            (None, Link::NotSet, Link::NotSet),
+            (None, Link::Stop, Link::NotSet),
+            // Timed: on to a title, Resume, the last menu (itself), Stop, what is not there.
+            (Some(5), play.clone(), Link::NotSet),
+            (Some(5), Link::Resume, Link::NotSet),
+            (Some(5), Link::LastMenu, Link::NotSet),
+            (Some(5), Link::Stop, Link::NotSet),
+            (Some(5), gone.clone(), Link::NotSet),
+            (Some(5), show(MenuId(999)), Link::NotSet),
+            // On to the other menu: as that one does (timed to Stop, held, back to this one).
+            (Some(5), show(two), Link::Stop),
+            (Some(5), show(two), Link::NotSet),
+            (Some(5), show(two), show(one)),
+        ] {
+            set(&mut project, one, seconds, end)?;
+            let held = if then == Link::NotSet { None } else { Some(5) };
+            set(&mut project, two, held, then)?;
+            found.push((
+                project.bd_menu_ends(one),
+                project.bd_end_calls_menu(&show(one)),
+                project.bd_end_calls_menu(&Link::LastMenu),
+            ));
+        }
+        let (ends, held) = ((true, false, false), (false, true, true));
+        assert_eq!(
+            found,
+            [
+                held, held, held, held, held, ends, ends, ends, ends, held, held,
+            ]
+        );
+        // The last menu, when the other menu ends by itself; what is no menu.
+        set(&mut project, one, None, Link::NotSet)?;
+        set(&mut project, two, Some(5), Link::Stop)?;
+        assert!(project.bd_end_calls_menu(&show(one)));
+        assert!(!project.bd_end_calls_menu(&Link::LastMenu));
+        assert!(!project.bd_end_calls_menu(&show(MenuId(999))));
+        assert!(!project.bd_end_calls_menu(&play));
+        assert!(!project.bd_end_calls_menu(&Link::Resume));
         Ok(())
     }
 }

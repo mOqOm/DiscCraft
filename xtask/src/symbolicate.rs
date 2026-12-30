@@ -310,9 +310,8 @@ fn told(function: Option<&str>, file: Option<&str>, line: Option<u32>) -> String
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-    use super::{build_of, named, place_in, records, symbols_id};
+    use super::{build_of, named, place_in, records};
     use std::collections::BTreeMap;
-    use std::path::PathBuf;
 
     #[test]
     fn a_log_is_cut_into_its_crashes() {
@@ -347,6 +346,9 @@ mod tests {
     #[test]
     #[cfg(any(windows, target_os = "linux"))]
     fn a_place_in_this_program_has_its_line() {
+        // (M6.1697: used here only, so that macOS, which does not run this, has no unused import.)
+        use super::symbols_id;
+        use std::path::PathBuf;
         let program = std::env::current_exe().unwrap();
         let symbols: PathBuf = if cfg!(windows) {
             program.with_extension("pdb")

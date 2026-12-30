@@ -348,7 +348,7 @@ fn said(path: &Path, stream: usize) -> Option<Speakers> {
         return crate::raw_ac3::told(path).map(|told| widest(&told.layouts));
     }
     let mut head = [0u8; 12];
-    std::fs::File::open(path)
+    crate::read_trouble::open_file(path)
         .and_then(|mut file| std::io::Read::read_exact(&mut file, &mut head))
         .ok()?;
     if head.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]) {
@@ -359,7 +359,7 @@ fn said(path: &Path, stream: usize) -> Option<Speakers> {
     ) {
         in_mp4(path, stream)
     } else if crate::ts_probe::looks_like_ts(path) || crate::ts_probe::looks_like_ps(path) {
-        let (source, file) = crate::ts_index::open(path)?;
+        let (source, file) = crate::ts_index::opened(path)?;
         let number = (*crate::undecoded::in_order(path, &file).get(stream)?)?;
         let audio = file.streams.get(number)?;
         let read = |unit: usize| crate::near_units::read_unit(&source, &file, number, unit).ok();
@@ -400,7 +400,7 @@ fn in_packets(params: &craft_audio::CodecParams, first: &[&[u8]]) -> Option<Spea
 }
 
 fn in_mp4(path: &Path, stream: usize) -> Option<Speakers> {
-    let source = std::fs::File::open(path).ok()?;
+    let source = crate::read_trouble::open_file(path).ok()?;
     let file = isobmff::open(&source).ok()?;
     let (number, track) = file
         .tracks
@@ -414,7 +414,7 @@ fn in_mp4(path: &Path, stream: usize) -> Option<Speakers> {
 }
 
 fn in_matroska(path: &Path, stream: usize) -> Option<Speakers> {
-    let source = std::fs::File::open(path).ok()?;
+    let source = crate::read_trouble::open_file(path).ok()?;
     let options = OpenOptions {
         index: false,
         verify_crc: false,
@@ -439,7 +439,7 @@ fn in_matroska(path: &Path, stream: usize) -> Option<Speakers> {
 
 /// The speakers of a sound file.
 fn in_a_sound_file(path: &Path) -> Option<Speakers> {
-    let reader = filmcraft_media::reader::FileReader::open(path).ok()?;
+    let reader = crate::read_trouble::file_reader(path).ok()?;
     if let Some(speakers) = crate::sound_containers::speakers(&(Arc::new(reader) as SharedReader)) {
         return Some(speakers);
     }

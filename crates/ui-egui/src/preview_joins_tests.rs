@@ -85,7 +85,10 @@ impl Disc {
             return None;
         };
         let dir = disccraft_test_support::TempDir::new(name).unwrap();
-        let video = super::trimmed_play_tests::video(&ffmpeg, &dir.join("film.m2v"), 2, false);
+        // (M6.1652: a GOP every 10 pictures, on the chapters' pictures 20 and 40: as in Encore CS6, a chapter goes to a
+        // GOP of an MPEG-2 file that is converted too, and with 15 they went to 15 and 30.)
+        let film = dir.join("film.m2v");
+        let video = super::trimmed_play_tests::video_of_gops(&ffmpeg, &film, 2, false, 10);
         let mut window = Window::new();
         window.app.language = crate::i18n::Language::En;
         window.app.build_path = dir.join("disc").to_string_lossy().into_owned();
@@ -177,7 +180,11 @@ impl Disc {
 
     /// Previews from `from`, on an output of its own.
     fn preview(&mut self, from: Value) {
-        self.device = Written::default();
+        // (M6.1643: with the buffer chosen for it.)
+        self.device = Written {
+            buffer: self.device.buffer,
+            ..Written::default()
+        };
         written::open_on(Some(&self.device));
         self.window.app.open_project_preview(from);
         assert!(
@@ -290,11 +297,6 @@ impl Disc {
         self.until(|_| started.elapsed().as_secs_f64() >= seconds);
     }
 
-    /// Up to where the first film's next is ready.
-    fn until_ready(&mut self) {
-        self.until(|window| ready(window) == Some(true));
-    }
-
     fn close(&mut self) {
         let ctx = self.window.ctx.clone();
         self.window.app.close_project_preview_window(&ctx);
@@ -342,19 +344,7 @@ fn heard_as(disc: &mut Disc, wanted: &[(f64, u32)], play: impl Fn(&mut Disc) -> 
         let ready = play(disc);
         disc.close();
         let (heard, opened) = disc.heard();
-        let right = ready
-            && opened == 1
-            && heard.len() >= wanted.len()
-            && wanted.iter().enumerate().all(|(at, (loud, frames))| {
-                let (found, count) = heard[at];
-                let last = at + 1 == wanted.len();
-                let as_long = if last {
-                    count >= *frames as usize
-                } else {
-                    count.abs_diff(*frames as usize) <= 2
-                };
-                (f64::from(found) - loud).abs() < 0.01 && as_long
-            });
+        let right = ready && opened == 1 && is_heard_as(&heard, wanted);
         if right {
             return Ok(());
         }
@@ -366,6 +356,21 @@ fn heard_as(disc: &mut Disc, wanted: &[(f64, u32)], play: impl Fn(&mut Disc) -> 
         );
         Err((found, behind))
     });
+}
+
+/// Whether `heard` ([`Disc::heard`]) is `wanted`, but for its last piece, which may be longer ([`heard_as`]).
+fn is_heard_as(heard: &[(f32, usize)], wanted: &[(f64, u32)]) -> bool {
+    heard.len() >= wanted.len()
+        && wanted.iter().enumerate().all(|(at, (loud, frames))| {
+            let (found, count) = heard[at];
+            let last = at + 1 == wanted.len();
+            let as_long = if last {
+                count >= *frames as usize
+            } else {
+                count.abs_diff(*frames as usize) <= 2
+            };
+            (f64::from(found) - loud).abs() < 0.01 && as_long
+        })
 }
 
 /// Whether what the preview plays now was ready when it came.
@@ -534,14 +539,11 @@ impl Lengthless {
         let last: Vec<i64> = (50..60).collect();
         // `as`: a few seconds of frames.
         let video = (self.known.seconds.unwrap_or(0.0) * 48_000.0).round() as u32;
-        // (The Monitor lets its output go as the playback ends: its last period, 480 frames, may not have been taken then.)
-        let (sound, tail) = if monitor {
-            (video, 480)
-        } else {
-            (pictures(60), 0)
-        };
-        let past = (video.min(sound) - tail, pictures(90));
-        let (once, whole) = ((sound - tail, sound), (pictures(90) - tail, pictures(90)));
+        // (M6.1635: all of it. The Monitor let its output go as the playback ended, when its last period, 480 frames, might not
+        // have been taken yet, and this let that many off.)
+        let sound = if monitor { video } else { pictures(60) };
+        let past = (video.min(sound), pictures(90));
+        let (once, whole) = ((sound, sound), (pictures(90), pictures(90)));
         [
             (film.clone(), last.clone(), false, LOUD, once),
             (film, last, true, LOUD, once),
@@ -611,6 +613,12 @@ fn a_clip_whose_length_is_not_known_plays_once() {
                 title(window).is_none() || again.get() >= 2
             });
             assert_eq!(again.get(), 0, "{case}: played again");
+            // (M6.1628: what was heard is counted once the preview has let go of its output, as with the window left open: closing
+            // the window cuts the sound off. It was closed as the title was seen gone, 5.3 ms after the preview saw the end, on a
+            // busy computer before the output took the film's last 96 frames, 6.4 ms after it.)
+            let _ = setup
+                .disc
+                .until_or_over(limit, |window| window.app.preview_before.is_none());
             setup.disc.close();
             let (_, opened) = setup.disc.heard();
             let heard = setup.heard(loud, frames);
@@ -626,6 +634,527 @@ fn a_clip_whose_length_is_not_known_plays_once() {
         });
     }
     disccraft_engine::unmade_pictures_for_tests(&setup.mark, &[]);
+}
+
+/// M6.1628: the sound of a title that nothing comes after is heard to its end, also when the output takes its last buffers late:
+/// the preview keeps the output until then. (It let go of the output a pass after the title was gone, and what the output had
+/// not taken by then was not heard: on a busy computer, the film's last 96 frames.)
+#[test]
+fn a_titles_sound_is_heard_to_its_end() {
+    let Some(mut disc) = Disc::new("preview-heard-out", "dvd") else {
+        return;
+    };
+    let film = disc.films[1].clone();
+    let whole = pictures(60) as usize;
+    crate::ui_test::unless_behind(|| {
+        disc.held = 0.0;
+        disc.preview(json!({ "from": { "timeline": film } }));
+        // (The output takes nothing more from 12 ms or less before the sound's end on, until the title is gone and three passes
+        // went by: more than the one after which the output was let go of. M6.1645: or for HELD_AT_MOST.)
+        hold(&disc.device, whole - 576, true);
+        disc.until(|window| title(window).is_none());
+        // (M6.1645: the output was let go of in the pass after the one the title was gone in; whether it held back then.)
+        let _ = disc.window.pass(Vec::new());
+        let decided = holding(&disc.device);
+        for _ in 0..2 {
+            let _ = disc.window.pass(Vec::new());
+        }
+        // (M6.1645: kept while the output holds back the end, or has not come to it yet. Once it went on by itself, it may
+        // have played the end, and the preview let go of it.)
+        let (kept, went_on) = (
+            disc.window.app.preview_before.is_some(),
+            held_back(&disc.device).went_on(),
+        );
+        let back = let_go(&disc.device);
+        let _ = disc.until_or_over(2 * STUCK, |window| window.app.preview_before.is_none());
+        disc.close();
+        let heard = disc.heard_of(LOUD);
+        let right = (kept || went_on) && !back.closed && heard + 2 >= whole && heard <= whole + 2;
+        if right && decided {
+            return Ok(());
+        }
+        let behind = disc.device.played.lock().unwrap().behind;
+        let found = format!(
+            "kept {kept}, went on {went_on}, {heard} frames heard, not {whole}, held {back:?} for {:?}, while the \
+             preview chose {decided}, behind {behind}: {:?}",
+            back.time(),
+            disc.heard()
+        );
+        // (M6.1645: closed while it held back the end, the preview let go of it too soon: that is not the computer's. Unless
+        // the end came before, as what was late was skipped: once on a busy computer, the sound ended 2,301 frames before.)
+        let too_soon = back.closed && held_before_the_end(&disc.device, &back, LOUD);
+        Err((found, !decided || (behind && !too_soon)))
+    });
+}
+
+/// The longest that the test's output may be held up before the end of a sound and still have to play all of it (M6.1632):
+/// less than the 80 ms that the sound may lag its clock before the late frames are skipped, as on a device that comes late.
+/// M6.1645: on the output's own clock ([`hold`]).
+const HELD_AT_MOST: Duration = Duration::from_millis(50);
+
+/// M6.1645: the test's output takes nothing more once it played `from` frames (a device whose next buffers come late): when
+/// `bounded`, for [`HELD_AT_MOST`] on its own clock (where all of a sound is to be heard: a device is late by its own time; on
+/// a busy computer, the test's thread that let it go came 75 to 275 ms late, and the late frames were skipped then, every
+/// time), else until it is let go (where nothing more is to be heard).
+fn hold(device: &Written, from: usize, bounded: bool) {
+    let most = if bounded { HELD_AT_MOST.as_millis() } else { 0 };
+    let most = u64::try_from(most).unwrap();
+    device.state.held_most.store(most, SeqCst);
+    device.state.held_from.store(from, SeqCst);
+}
+
+/// M6.1645: what the test's output held back, as its own thread saw it.
+fn held_back(device: &Written) -> written::Held {
+    device.played.lock().unwrap().held
+}
+
+/// M6.1645: whether the test's output holds back now, or was closed while it did: for whether the window kept the output just
+/// before. When it went on before (on a busy computer, the window came there late), the end of the sound was played by then,
+/// and that was not tried.
+fn holding(device: &Written) -> bool {
+    let held = held_back(device);
+    held.holds() || held.closed
+}
+
+/// M6.1645: lets the test's output go on, and what it held back, once its thread saw that (it read what it held back first:
+/// still held back for a second, once on a busy computer, while the test went on).
+fn let_go(device: &Written) -> written::Held {
+    device.state.held_from.store(0, SeqCst);
+    let started = Instant::now();
+    loop {
+        let held = held_back(device);
+        if !held.holds() || started.elapsed() > Duration::from_secs(1) {
+            return held;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// M6.1645: whether the output held back for longer than the sound may lag its clock: its late frames were skipped then (held
+/// back for 71 ms at most, it played them all; for 75, 81, 90 and 98 ms, the 576 frames it held back were skipped). Held for
+/// [`HELD_AT_MOST`], it goes on within a millisecond or two, unless its own thread was held up.
+fn held_late(held: &written::Held) -> bool {
+    held.time()
+        .is_some_and(|time| time > HELD_AT_MOST + Duration::from_millis(20))
+}
+
+/// M6.1645: whether the test's output, once it went on, played on the sound it held back, as loud as `loud`: the sound after
+/// the join came after its end (and did not take its place).
+fn played_on(device: &Written, held: &written::Held, loud: f64) -> bool {
+    loud_at(device, held.at, loud)
+}
+
+/// M6.1645: whether the test's output held back before the end of the sound, as loud as `loud`, and not the silence after it.
+fn held_before_the_end(device: &Written, held: &written::Held, loud: f64) -> bool {
+    held.at
+        .checked_sub(1)
+        .is_some_and(|last| loud_at(device, last, loud))
+}
+
+/// M6.1645: whether the test's output played a frame as loud as `loud` at `at`.
+fn loud_at(device: &Written, at: usize, loud: f64) -> bool {
+    let played = device.played.lock().unwrap();
+    let sample = played.samples.get(at).copied();
+    sample
+        .is_some_and(|sample| (f64::from((sample.abs() * 10.0).round() / 10.0) - loud).abs() < 0.01)
+}
+
+/// M6.1632: the end of a clip's sound is heard before the sound of the playback after it, also when that was not made ready and
+/// the output takes the clip's last buffers late: the timeline whose sound goes on past the pictures of a clip whose length the
+/// window did not know when it started (nothing is made ready for it), with its 144,144 frames. (The playback after it started
+/// its sound where the output was, and what the output had not taken of the clip's was not heard: on a busy computer, the
+/// clip's last 96 frames.)
+#[test]
+fn the_end_of_a_sound_is_heard_before_what_was_not_made_ready() {
+    let Some(mut setup) = Lengthless::new("preview-heard-before") else {
+        return;
+    };
+    let other = setup.timelines[1].clone();
+    let (clip, whole) = (pictures(60) as usize, pictures(90) as usize);
+    crate::ui_test::unless_behind(|| {
+        setup.disc.held = 0.0;
+        setup.knows(false);
+        setup.disc.preview(json!({ "from": { "timeline": other } }));
+        // (The output takes nothing more from 12 ms before the end of the clip's sound on, until the playback after it started.
+        // M6.1645: or for HELD_AT_MOST.)
+        hold(&setup.disc.device, clip - 576, true);
+        let limit = 2 * STUCK;
+        let _ = setup.disc.until_or_over(limit, |window| {
+            window.app.preview_position().is_some_and(|at| at > 1.0)
+        });
+        setup.knows(true);
+        let after = setup.disc.until_or_over(limit, |window| {
+            let playback = window.app.preview_playback.as_ref();
+            playback.is_some_and(|playback| playback.end_and_place().0.is_some())
+        });
+        let back = let_go(&setup.disc.device);
+        let _ = setup
+            .disc
+            .until_or_over(limit, |window| title(window).is_none());
+        let _ = setup
+            .disc
+            .until_or_over(limit, |window| window.app.preview_before.is_none());
+        setup.disc.close();
+        let on = played_on(&setup.disc.device, &back, LOUDEST);
+        let opened = setup.disc.heard().1;
+        let heard = setup.heard(LOUDEST, (whole as u32, whole as u32));
+        if after && on && opened == 1 && heard.is_ok() {
+            return Ok(());
+        }
+        let behind = setup.disc.device.played.lock().unwrap().behind;
+        let found = format!(
+            "after {after}, {opened} opened, {heard:?}, held {back:?} for {:?}, played on {on}, the longest between two looks \
+             {:.2} s",
+            back.time(),
+            setup.disc.held
+        );
+        // (M6.1645: the computer's when the output held back for longer, or when it fell behind (and what was late was skipped,
+        // M6.1484): once on a busy computer, the 576 frames it held back for 50 ms were skipped, as it was late before. The
+        // sound after the join that takes the place of what was held back, as before M6.1632, does not say so.)
+        Err((found, held_late(&back) || behind))
+    });
+}
+
+/// M6.1635: a slideshow of one slide of a second, with a sound of a second as loud as `loud`.
+fn a_show(disc: &mut Disc, loud: f64) -> Value {
+    let photo = disc.dir.join("slide.png");
+    let file = std::fs::File::create(&photo).unwrap();
+    let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), 2, 2);
+    encoder.set_color(png::ColorType::Rgb);
+    let mut writer = encoder.write_header().unwrap();
+    writer.write_image_data(&[90; 12]).unwrap();
+    writer.finish().unwrap();
+    let show = disc
+        .window
+        .run("slideshow.import", json!({ "paths": [photo] }))["slideshow"]
+        .clone();
+    let long = json!({ "slideshow": show, "slide": 0, "seconds": 1 });
+    let _ = disc.window.run("slideshow.setSlideDuration", long);
+    let clip = sound(&disc.dir.join("slides.wav"), 48_000, loud);
+    let clip = disc.window.run("asset.import", json!({ "path": clip }))["asset"].clone();
+    let _ = disc.window.run(
+        "slideshow.addAudioClip",
+        json!({ "slideshow": show, "asset": clip }),
+    );
+    let _ = disc.window.settle_media();
+    show
+}
+
+/// M6.1635: nothing is made ready in the preview on this thread while it is `true` ([`crate::preview_playback::NOTHING_READY`]).
+fn nothing_ready(nothing: bool) {
+    crate::preview_playback::NOTHING_READY.with(|ready| ready.set(nothing));
+}
+
+/// M6.1635: another title comes after the end of a title's sound when it was not made ready (as on a computer that did not get
+/// to it in time), also when the output takes the title's last buffers late (M6.1632).
+#[test]
+fn a_title_not_made_ready_comes_after_the_end_of_a_titles_sound() {
+    after_the_end_of_a_titles_sound("title");
+}
+
+/// M6.1635: so does a slideshow with a sound. (Its sound started where the output was, and what the output had not taken of the
+/// title's was not heard.)
+#[test]
+fn a_slideshow_not_made_ready_comes_after_the_end_of_a_titles_sound() {
+    after_the_end_of_a_titles_sound("slideshow");
+}
+
+/// M6.1635: and a motion menu.
+#[test]
+fn a_motion_menu_not_made_ready_comes_after_the_end_of_a_titles_sound() {
+    after_the_end_of_a_titles_sound("menu");
+}
+
+/// M6.1635: the end of a title's sound is heard before what its end action leads to (`after`: another title, a slideshow with a
+/// sound, a motion menu), also when that was not made ready and the output takes the title's last buffers late.
+fn after_the_end_of_a_titles_sound(after: &str) {
+    let Some(mut disc) = Disc::new(&format!("preview-after-{after}"), "dvd") else {
+        return;
+    };
+    let (target, loud) = match after {
+        "title" => {
+            let film = disc.films[1].clone();
+            (json!({ "timeline": film, "chapter": 0 }), LOUD)
+        }
+        "slideshow" => (json!({ "slideshow": a_show(&mut disc, LOUDEST) }), LOUDEST),
+        _ => {
+            disc.make_it_move(true);
+            (
+                json!({ "menu": disc.menu.clone(), "button": null }),
+                LOUDEST,
+            )
+        }
+    };
+    disc.end_action(target);
+    if after == "menu" {
+        disc.render_menu();
+    }
+    let comes = |window: &Window| match after {
+        "title" => {
+            title(window).is_some_and(|at| at.0 == 2) && window.app.preview_playback.is_some()
+        }
+        "slideshow" => window
+            .app
+            .preview_playback
+            .as_ref()
+            .is_some_and(crate::preview_playback::PreviewPlayback::plays_show_sound),
+        _ => menu_plays(window),
+    };
+    let film = disc.films[0].clone();
+    let whole = pictures(60) as usize;
+    nothing_ready(true);
+    crate::ui_test::unless_behind(|| {
+        disc.held = 0.0;
+        disc.preview(json!({ "from": { "timeline": film } }));
+        // (The output takes nothing more from 12 ms before the end of the title's sound on, until what comes after it plays.
+        // M6.1645: or for HELD_AT_MOST.)
+        hold(&disc.device, whole - 576, true);
+        let came = disc.until_or_over(2 * STUCK, comes);
+        let ready = was_ready(&disc);
+        let back = let_go(&disc.device);
+        disc.on_for(0.3);
+        disc.close();
+        let (heard, next) = (disc.heard_of(QUIET), disc.heard_of(loud));
+        let on = played_on(&disc.device, &back, QUIET);
+        if came && on && !ready && heard + 2 >= whole && heard <= whole + 2 && next > 4_800 {
+            return Ok(());
+        }
+        let found = format!(
+            "{after}: came {came}, ready {ready}, {heard} frames of the title heard, not {whole}, {next} of what came \
+             after, held {back:?} for {:?}, played on {on}: {:?}",
+            back.time(),
+            disc.heard()
+        );
+        let behind = disc.device.played.lock().unwrap().behind;
+        // (M6.1645: as in the_end_of_a_sound_is_heard_before_what_was_not_made_ready.)
+        Err((found, held_late(&back) || behind))
+    });
+    nothing_ready(false);
+}
+
+/// M6.1635: what is left of a title's sound once it has ended is not heard when the viewer goes elsewhere before the output has
+/// played it (here to the title menu, while the title after it, which was not made ready, waits for it): it is cut off at once,
+/// with what comes after it.
+#[test]
+fn the_end_of_a_sound_is_not_heard_once_the_viewer_goes_elsewhere() {
+    let Some(mut disc) = Disc::new("preview-gone-elsewhere", "dvd") else {
+        return;
+    };
+    let film = disc.films[1].clone();
+    disc.end_action(json!({ "timeline": film, "chapter": 0 }));
+    let film = disc.films[0].clone();
+    let held = pictures(60) as usize - 576;
+    nothing_ready(true);
+    crate::ui_test::unless_behind(|| {
+        disc.held = 0.0;
+        disc.preview(json!({ "from": { "timeline": film } }));
+        hold(&disc.device, held, false);
+        let came = disc.until_or_over(2 * STUCK, |window| {
+            title(window).is_some_and(|at| at.0 == 2) && window.app.preview_playback.is_some()
+        });
+        disc.window.app.send_remote(RemoteKey::Title);
+        // (The window goes there at its next pass.)
+        let menu = disc.until_or_over(2 * STUCK, |window| {
+            window.app.preview.menu.is_some() && window.app.preview_playback.is_none()
+        });
+        disc.device.state.held_from.store(0, SeqCst);
+        disc.on_for(0.3);
+        disc.close();
+        let (heard, after) = (disc.heard_of(QUIET), disc.heard_of(LOUD));
+        if came && menu && heard <= held + 2 && after == 0 {
+            return Ok(());
+        }
+        let found = format!(
+            "came {came}, menu {menu}, {heard} frames of the title heard, not {held}, {after} of the title after it: {:?}",
+            disc.heard()
+        );
+        Err((found, false))
+    });
+    nothing_ready(false);
+}
+
+/// M6.1635: polls the Monitor every 3 ms until `there`, within `limit`: whether it came there.
+fn monitor_until(
+    disc: &mut Disc,
+    limit: Duration,
+    there: impl Fn(&crate::DiscCraftApp) -> bool,
+) -> bool {
+    let ctx = disc.window.ctx.clone();
+    let started = Instant::now();
+    loop {
+        let looked = Instant::now();
+        disc.window.app.poll_playback(&ctx);
+        if there(&disc.window.app) {
+            return true;
+        }
+        if started.elapsed() > limit {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(3));
+        disc.held = disc.held.max(looked.elapsed().as_secs_f64());
+    }
+}
+
+/// M6.1635: on the Monitor, the end of a timeline's sound, and of a slideshow's, is heard to its end, also when the output takes
+/// its last buffers late: the output is kept until then (it was let go of as the playback ended, and its last buffer was not
+/// heard, or more on a busy computer). Stopped (K) meanwhile, or another playback started, what is left is not heard.
+#[test]
+fn the_end_of_a_timelines_sound_is_heard_on_the_monitor() {
+    let Some(mut disc) = Disc::new("monitor-heard-out", "dvd") else {
+        return;
+    };
+    let film = disc.films[0].clone();
+    let id = disccraft_project::TimelineId(film.as_u64().unwrap());
+    let show = a_show(&mut disc, LOUDEST).as_u64().unwrap();
+    let ctx = disc.window.ctx.clone();
+    for (slides, stopped) in [(false, false), (false, true), (true, false), (true, true)] {
+        crate::ui_test::unless_behind(|| {
+            disc.held = 0.0;
+            disc.device = Written::default();
+            written::open_on(Some(&disc.device));
+            let (whole, loud) = if slides {
+                disc.window.app.select(Selection::Slideshow(show));
+                disc.window.app.start_show_at(&ctx, show, 0.0);
+                (48_000, LOUDEST)
+            } else {
+                disc.window.app.select(Selection::Timeline(id));
+                disc.window.app.start_playback_at(&ctx, id, 0.0);
+                (pictures(60) as usize, QUIET)
+            };
+            // (M6.1645: or for HELD_AT_MOST; stopped, nothing more is to be heard: until it is let go.)
+            let held = whole - 576;
+            hold(&disc.device, held, !stopped);
+            let ended = monitor_until(&mut disc, 2 * STUCK, |app| app.playback.is_none());
+            // (Three looks later: the output was let go of at the first. M6.1645: whether it held back then.)
+            let mut decided = false;
+            for look in 0..3 {
+                std::thread::sleep(Duration::from_millis(3));
+                disc.window.app.poll_playback(&ctx);
+                decided |= look == 0 && holding(&disc.device);
+            }
+            // (M6.1645: kept while the output holds back the end, or has not come to it yet.)
+            let (kept, went_on) = (
+                disc.window.app.monitor_heard.is_some(),
+                held_back(&disc.device).went_on(),
+            );
+            if stopped {
+                disc.window.app.stop_playback();
+            }
+            let back = let_go(&disc.device);
+            let _ = monitor_until(&mut disc, 2 * STUCK, |app| app.monitor_heard.is_none());
+            let (open, behind) = {
+                let played = disc.device.played.lock().unwrap();
+                (played.open, played.behind)
+            };
+            disc.window.app.stop_playback();
+            written::open_on(None);
+            let heard = disc.heard_of(loud);
+            // (Stopped: what the output had when it began to hold back, from the buffer at `held` on, as its own thread saw it.
+            // M6.1645: this thread looked for it until the playback ended, and the output, behind the pictures, came there
+            // after that on a busy computer. Stopped before it came there, no more than up to there.)
+            let (least, most) = match (stopped, back.since) {
+                (false, _) => (whole, whole),
+                (true, Some(_)) => (back.at, back.at),
+                (true, None) => (0, held),
+            };
+            let right = ended
+                && (kept || went_on)
+                && (stopped || !back.closed)
+                && (!stopped || open == 0)
+                && heard + 2 >= least
+                && heard <= most + 2;
+            if right && (stopped || decided) {
+                return Ok(());
+            }
+            let found = format!(
+                "slides {slides}, stopped {stopped}: ended {ended}, kept {kept}, went on {went_on}, open {open}, {heard} \
+                 frames heard, not {least} to {most}, held {back:?} for {:?}, while the Monitor chose {decided}, behind \
+                 {behind}: {:?}",
+                back.time(),
+                disc.heard()
+            );
+            // (Stopped, the end is not heard anyway: only what fell behind before is the computer's. M6.1645: else, closed
+            // while it held back the end, the Monitor let go of it too soon, which is not; as in
+            // a_titles_sound_is_heard_to_its_end.)
+            let computers = if stopped {
+                behind
+            } else {
+                let too_soon = back.closed && held_before_the_end(&disc.device, &back, loud);
+                !decided || (behind && !too_soon)
+            };
+            Err((found, computers))
+        });
+    }
+}
+
+/// M6.1635: on the Monitor, the end of a clip's sound is heard before that of the clip after it, also when that was not made
+/// ready (a clip whose length the window did not know when it started, whose timeline's sound goes on past its pictures) and
+/// the output takes the clip's last buffers late, as in the preview (M6.1632). Stopped while the next clip waits for it, what is
+/// left of the clip's sound is not heard.
+#[test]
+fn the_end_of_a_sound_is_heard_before_what_was_not_made_ready_on_the_monitor() {
+    let Some(mut setup) = Lengthless::new("monitor-heard-before") else {
+        return;
+    };
+    let other = setup.timelines[1].clone();
+    let id = disccraft_project::TimelineId(other.as_u64().unwrap());
+    let ctx = setup.disc.window.ctx.clone();
+    let (clip, whole) = (pictures(60) as usize, pictures(90) as usize);
+    for stopped in [false, true] {
+        crate::ui_test::unless_behind(|| {
+            setup.disc.held = 0.0;
+            setup.knows(false);
+            setup.disc.device = Written::default();
+            written::open_on(Some(&setup.disc.device));
+            setup.disc.window.app.select(Selection::Timeline(id));
+            setup.disc.window.app.start_playback_at(&ctx, id, 0.0);
+            // (M6.1645: or for HELD_AT_MOST; stopped, nothing more is to be heard: until it is let go.)
+            let held = clip - 576;
+            hold(&setup.disc.device, held, !stopped);
+            let _ = monitor_until(&mut setup.disc, 2 * STUCK, |_| {
+                crate::timeline_view::playhead_seconds(&ctx, id) > 1.0
+            });
+            // (Its file is open now: the window knows its length before it ends.)
+            setup.knows(true);
+            let after = monitor_until(&mut setup.disc, 2 * STUCK, |app| {
+                app.playback
+                    .as_ref()
+                    .is_some_and(|playback| !playback.lengthless)
+            });
+            if stopped {
+                setup.disc.window.app.stop_playback();
+            }
+            let back = let_go(&setup.disc.device);
+            let _ = monitor_until(&mut setup.disc, 2 * STUCK, |app| {
+                app.playback.is_none() && app.monitor_heard.is_none()
+            });
+            setup.disc.window.app.stop_playback();
+            written::open_on(None);
+            let (heard, opened) = (setup.disc.heard_of(LOUDEST), setup.disc.heard().1);
+            let on = played_on(&setup.disc.device, &back, LOUDEST);
+            // (Stopped: what the output had when it began to hold back, as its own thread saw it; stopped before it came there,
+            // as the output was behind the pictures on a busy computer, no more than up to there.)
+            let (least, most) = match (stopped, back.since) {
+                (false, _) => (whole, whole),
+                (true, Some(_)) => (back.at, back.at),
+                (true, None) => (0, held),
+            };
+            let right = after && opened == 1 && heard + 2 >= least && heard <= most + 2;
+            if right && (stopped || on) {
+                return Ok(());
+            }
+            let found = format!(
+                "stopped {stopped}: after {after}, {opened} opened, {heard} frames heard, not {least} to {most}, held \
+                 {back:?} for {:?}, played on {on}: {:?}",
+                back.time(),
+                setup.disc.heard()
+            );
+            let behind = setup.disc.device.played.lock().unwrap().behind;
+            // (Stopped, the end is not heard anyway: only what fell behind before is the computer's. M6.1645: else as in
+            // the_end_of_a_sound_is_heard_before_what_was_not_made_ready.)
+            Err((found, behind || (!stopped && held_late(&back))))
+        });
+    }
 }
 
 /// M6.1585: so does the Monitor: it plays the clip once, to its file's end, and goes on in black with the sound when the window
@@ -651,7 +1180,9 @@ fn a_clip_whose_length_is_not_known_plays_once_on_the_monitor() {
             let started = Instant::now();
             let (mut known, mut last, mut again) = (!learnt, 0.0_f64, 0);
             // (The film plays 2 seconds, and the sound 3.)
-            while setup.disc.window.app.playback.is_some()
+            // (M6.1635: and until the output kept for the end of its sound is let go of.)
+            while (setup.disc.window.app.playback.is_some()
+                || setup.disc.window.app.monitor_heard.is_some())
                 && started.elapsed() < Duration::from_secs(20)
                 && again < 2
             {
@@ -829,6 +1360,12 @@ fn a_still_clip_that_cannot_be_read_is_black_for_its_time() {
             }
             std::thread::sleep(Duration::from_millis(3));
         }
+        // (M6.1635: until the output kept for the end of its sound is let go of.)
+        while disc.window.app.monitor_heard.is_some() {
+            assert!(started.elapsed() < disccraft_test_support::LONGEST_WAIT);
+            disc.window.app.poll_playback(&ctx);
+            std::thread::sleep(Duration::from_millis(3));
+        }
         written::open_on(None);
         // On past the photo to the end, saying once why it is black.
         assert!(
@@ -842,9 +1379,10 @@ fn a_still_clip_that_cannot_be_read_is_black_for_its_time() {
             !said.iter().any(|said| said.starts_with("Cannot play")),
             "{said:?}"
         );
-        // (The Monitor lets its output go as the playback ends: its last period, 480 frames, may not have been taken then.)
+        // (M6.1635: all of it. The Monitor let its output go as the playback ended, when its last period, 480 frames, might not
+        // have been taken yet, and this let that many off.)
         let heard = disc.heard_of(LOUD);
-        if heard + 482 >= whole as usize && heard <= whole as usize + 2 {
+        if heard + 2 >= whole as usize && heard <= whole as usize + 2 {
             return Ok(());
         }
         let played = disc.device.played.lock().unwrap();
@@ -884,13 +1422,21 @@ fn a_playlists_entries_follow_without_a_break() {
         disc.preview(json!({ "from": { "chapterPlaylist": list } }));
         let mut all = Vec::new();
         let started = Instant::now();
+        // (M6.1684: with the longest between two looks, and the entries seen, for one that did not see them all: once in a
+        // whole run of the tests, with all of their sound heard.)
+        let mut looked = Instant::now();
         while let Some((_, entry)) = title(&disc.window) {
+            disc.held = disc.held.max(looked.elapsed().as_secs_f64());
+            looked = Instant::now();
             if all.last() != Some(&entry) {
                 all.push(entry);
             }
             assert!(started.elapsed() < disccraft_test_support::LONGEST_WAIT);
             let _ = disc.window.pass(Vec::new());
             std::thread::sleep(Duration::from_millis(3));
+        }
+        if all != [1, 2, 3, 4, 5] {
+            eprintln!("entries seen: {all:?}");
         }
         all == [1, 2, 3, 4, 5]
     });
@@ -932,6 +1478,11 @@ fn go_elsewhere(disc: &mut Disc, what: &str, other: &Value) {
     }
 }
 
+/// M6.1645: how long this thread is away, at least, while the preview goes past what a test waits for, to its end, in seconds
+/// ([`what_was_made_ready_is_not_heard_when_something_else_comes`]): the first film plays for 1.33 s from its second chapter,
+/// and the other for 2 s.
+const AWAY: f64 = 1.0;
+
 /// What was made ready is neither seen nor heard when the viewer goes elsewhere: the remote's Title and End Action keys, a
 /// chapter back, another audio or subtitle track, a pause, the preview closed; nor when an edit makes it something else.
 #[test]
@@ -963,11 +1514,15 @@ fn what_was_made_ready_is_not_heard_when_something_else_comes() {
         // first film, on a busy computer, and what was made ready came then, as it is to (once: a pass of 4.78 s, the first
         // film heard for 4,171 frames and the other for 52,800, with the Title key).
         let started = Instant::now();
+        let limit = disccraft_test_support::LONGEST_WAIT;
+        let second = |window: &Window| title(window).is_some_and(|at| at.0 == 2);
         loop {
             disc.held = 0.0;
             disc.preview(json!({ "from": { "timeline": film }, "chapter": 2 }));
-            disc.until_ready();
-            let early = disc.heard_of(LOUD) > 0;
+            // (M6.1645: or until it stopped, as below.)
+            let readied = disc.until_or_over(limit, |window| ready(window) == Some(true));
+            let early = !readied || disc.heard_of(LOUD) > 0;
+            let mut first = early && readied;
             if !early {
                 go_elsewhere(&mut disc, what, &other);
                 // M6.1585: what comes instead takes its place in the pass after the key, as after a pause: the other film may have
@@ -977,26 +1532,56 @@ fn what_was_made_ready_is_not_heard_when_something_else_comes() {
                 if what != "close" && what != "edit" {
                     let _ = disc.window.pass(Vec::new());
                 }
-                if what == "edit" || disc.heard_of(LOUD) == 0 {
-                    break;
-                }
+                first = what != "edit" && disc.heard_of(LOUD) > 0;
             }
-            assert!(
-                started.elapsed() < disccraft_test_support::LONGEST_WAIT,
-                "never in time: {what}"
+            // Past where the film would have ended, or to where it does now. (M6.1645: or until it stopped: this thread may be
+            // away while the films go by, to the end of the second, on a busy computer. Once the preview stood stopped, with
+            // nothing in it, and the test waited 600 s for what had gone by. Played again then.)
+            let came = readied
+                && !first
+                && match what {
+                    "title" | "pause" | "close" => {
+                        disc.on_for(1.7);
+                        true
+                    }
+                    "edit" => disc.until_or_over(limit, second),
+                    _ => {
+                        disc.until_or_over(limit, |window| {
+                            ready(window) == Some(true) || second(window)
+                        }) && disc.until_or_over(limit, second)
+                    }
+                };
+            if came {
+                break;
+            }
+            let why = if first {
+                "the other film came first"
+            } else {
+                // (Only when this thread was away long enough for it, or the computer fell behind.)
+                let behind = disc.device.played.lock().unwrap().behind;
+                assert!(
+                    behind || disc.held >= AWAY,
+                    "gone by: {what}: {}",
+                    disc.where_it_is()
+                );
+                "it went by"
+            };
+            assert!(started.elapsed() < limit, "never in time: {what}");
+            eprintln!(
+                "played again ({why}): {what}, the longest between two looks {:.2} s",
+                disc.held
             );
-            eprintln!("played again (the other film came first): {what}");
             if early || what != "close" {
                 disc.close();
             }
-        }
-        // Past where the film would have ended, or to where it does now.
-        match what {
-            "title" | "pause" | "close" => disc.on_for(1.7),
-            "edit" => disc.until(|window| title(window).is_some_and(|at| at.0 == 2)),
-            _ => {
-                disc.until(|window| ready(window) == Some(true));
-                disc.until(|window| title(window).is_some_and(|at| at.0 == 2));
+            // (M6.1645: the edit is made again: the other film's sound back first.)
+            if what == "edit" && !early {
+                let loud = disc.dir.join("loud.wav");
+                let loud =
+                    disc.window.run("asset.import", json!({ "path": loud }))["asset"].clone();
+                let track = json!({ "timeline": other, "asset": loud });
+                let _ = disc.window.run("timeline.addAudioTrack", track);
+                let _ = disc.window.settle_media();
             }
         }
         if what == "edit" {
@@ -1304,7 +1889,8 @@ fn a_motion_menu_plays_as_often_as_on_the_disc_and_goes_on() {
         disc.make_it_move(kind == "dvd");
         let menu = disc.menu.clone();
         disc.end_action(json!({ "menu": menu, "button": null }));
-        disc.menu_does("menu.setLoops", "loops", json!(3));
+        // (Three plays: M6.1668, the count is the plays after the first.)
+        disc.menu_does("menu.setLoops", "loops", json!(2));
         let film = disc.films[1].clone();
         let film = json!({ "timeline": film, "chapter": 0 });
         disc.menu_does("menu.setEndAction", "target", film);
@@ -1326,6 +1912,77 @@ fn a_motion_menu_plays_as_often_as_on_the_disc_and_goes_on() {
             let ready = was_ready(disc);
             disc.until(|_| heard() > long + 4_800);
             ready
+        });
+    }
+}
+
+/// M6.1684: a window held up at the end of a title for longer than the first play of the motion menu after it (a second) has
+/// the play after that one ready in time: the menu's sound goes on from play to play without a break. The window allows for
+/// the longest it went without looking at the preview lately: held up as long when the title started (as on a busy computer,
+/// where that comes again and again). (The play after the next was made ready only once the next one showed, after the window
+/// came back, as the output was to take its sound: on a busy computer, that came late, 12,336 frames of silence after the
+/// first play with 1.2 s between two looks.)
+#[test]
+fn a_motion_menu_after_a_window_held_up_plays_on_without_a_break() {
+    for kind in ["dvd", "bluRay"] {
+        let Some(mut disc) = Disc::new("preview-menu-held-up", kind) else {
+            return;
+        };
+        disc.make_it_move(kind == "dvd");
+        let menu = disc.menu.clone();
+        disc.end_action(json!({ "menu": menu, "button": null }));
+        disc.menu_does("menu.setLoops", "loops", json!(2));
+        let film = disc.films[1].clone();
+        let film = json!({ "timeline": film, "chapter": 0 });
+        disc.menu_does("menu.setEndAction", "target", film);
+        disc.render_menu();
+        let film = disc.films[0].clone();
+        let again = if kind == "dvd" { 20 } else { 30 };
+        let all = 30 + 2 * again;
+        let wanted = [
+            (QUIET, pictures(60)),
+            (LOUDEST, pictures(all)),
+            (LOUD, pictures(40)),
+        ];
+        let at = |window: &Window| {
+            let first = title(window).is_some_and(|at| at.0 == 1);
+            window.app.preview_position().filter(|_| first)
+        };
+        let limit = disccraft_test_support::LONGEST_WAIT;
+        crate::ui_test::unless_behind(|| {
+            disc.preview(json!({ "from": { "timeline": film } }));
+            // (1.5 s: longer than the hold to come.)
+            disc.until(|window| at(window).is_some());
+            std::thread::sleep(Duration::from_millis(1_500));
+            disc.held = 0.0;
+            let near = |window: &Window| at(window).is_none_or(|at| at >= 1.8);
+            let _ = disc.until_or_over(limit, near);
+            let (made, away) = (disc.window.app.menu_plays_made_ready(), disc.held);
+            // (This thread itself away for long before the title's end, or after it: played again.)
+            if away > 0.25 || at(&disc.window).is_none_or(|at| at >= 1.95) {
+                disc.close();
+                let late = format!("away {away:.2} s, at {:?}", at(&disc.window));
+                return Err((late, true));
+            }
+            let device = disc.device.clone();
+            if made < 2 {
+                disc.close();
+                return Err((format!("made ready after the title: {made}"), false));
+            }
+            std::thread::sleep(Duration::from_millis(1_200));
+            let long = pictures(60 + all + 40) as usize;
+            let heard = || device.played.lock().unwrap().samples.len();
+            disc.until(|window| title(window).is_some_and(|at| at.0 == 2) || heard() > 2 * long);
+            disc.until(|_| heard() > long + 4_800);
+            disc.close();
+            let (heard, opened) = disc.heard();
+            if opened == 1 && is_heard_as(&heard, &wanted) {
+                return Ok(());
+            }
+            let behind = disc.device.played.lock().unwrap().behind;
+            let found =
+                format!("{wanted:?}: {opened} {heard:?}, made ready after the title {made}");
+            Err((found, behind))
         });
     }
 }
@@ -1559,5 +2216,90 @@ fn preview_joins_measured() {
             "round {round}: still (ms) {gaps:?}; silent (ms) {silences:?}; {} outputs; longest pass (ms) {longest:.0}",
             played.opened
         );
+    }
+}
+
+/// M6.1643: with a big buffer chosen for the output (4,096 frames, 8,192), the start of the sound is heard: on the Monitor, played
+/// from the start, again from where it was stopped (K, and Play), and on from where the playhead was moved to while it played;
+/// and in the preview. The output's first buffer after the first picture came nearly a buffer after it (85 ms, 171 ms), later
+/// than the sound may start (80 ms), and so much was skipped: 3,911 to 3,995 frames and 8,016 to 8,102 where it was measured.
+/// With the device's own buffer and one of 480 chosen, as before.
+#[test]
+fn the_start_of_the_sound_is_heard_with_a_big_buffer() {
+    let Some(mut disc) = Disc::new("start-big-buffer", "dvd") else {
+        return;
+    };
+    let film = disc.films[0].clone();
+    let id = disccraft_project::TimelineId(film.as_u64().unwrap());
+    let ctx = disc.window.ctx.clone();
+    for buffer in [0, 480, 4_096, 8_192] {
+        for scene in ["start", "again", "moved", "preview"] {
+            crate::ui_test::unless_behind(|| {
+                disc.held = 0.0;
+                disc.device = Written {
+                    buffer,
+                    ..Written::default()
+                };
+                let mut from = 0.0;
+                if scene == "preview" {
+                    disc.preview(json!({ "from": { "timeline": film } }));
+                    disc.until(|window| title(window).is_none());
+                    let _ =
+                        disc.until_or_over(2 * STUCK, |window| window.app.preview_before.is_none());
+                    disc.close();
+                } else {
+                    written::open_on(Some(&disc.device));
+                    disc.window.app.select(Selection::Timeline(id));
+                    disc.window.app.start_playback_at(&ctx, id, 0.0);
+                    if scene != "start" {
+                        let _ = monitor_until(&mut disc, STUCK, |_| {
+                            crate::timeline_view::playhead_seconds(&ctx, id) > 0.5
+                        });
+                        if scene == "again" {
+                            disc.window.app.toggle_playback(&ctx);
+                            std::thread::sleep(Duration::from_millis(100));
+                            from = crate::timeline_view::playhead_seconds(&ctx, id);
+                            disc.window.app.toggle_playback(&ctx);
+                        } else {
+                            // (To picture 30.)
+                            from = 1.001;
+                            crate::timeline_view::set_playhead_seconds(&ctx, id, from);
+                        }
+                    }
+                    let _ = monitor_until(&mut disc, 2 * STUCK, |app| {
+                        app.playback.is_none()
+                            && app.play_on.is_none()
+                            && app.monitor_heard.is_none()
+                    });
+                    disc.window.app.stop_playback();
+                    let _ = disc.window.pass(Vec::new());
+                    written::open_on(None);
+                }
+                let played = disc.device.played.lock().unwrap();
+                // (What the output opened last played.)
+                let last = played.starts.last().copied().unwrap_or(0);
+                let quiet = |sample: &&f32| {
+                    (f64::from((sample.abs() * 10.0).round() / 10.0) - QUIET).abs() < 0.01
+                };
+                let heard = played
+                    .samples
+                    .get(last..)
+                    .unwrap_or_default()
+                    .iter()
+                    .filter(quiet)
+                    .count();
+                // `as`: frames of a second.
+                let wanted = pictures(60) as usize - (from * 48_000.0).round() as usize;
+                let opened = if from > 0.0 { 2 } else { 1 };
+                if heard + 2 >= wanted && heard <= wanted + 2 && played.opened == opened {
+                    return Ok(());
+                }
+                let found = format!(
+                    "{buffer} {scene}: {heard} frames heard from {from}, not {wanted}, {} outputs opened",
+                    played.opened
+                );
+                Err((found, played.behind))
+            });
+        }
     }
 }

@@ -136,6 +136,31 @@ pub(crate) struct PreviewState {
     pub(crate) variant: Option<usize>,
     /// M6.1538: how the menu on screen plays (in a preview of the project).
     pub(crate) menu_play: Option<MenuPlay>,
+    /// M6.1659: the user operations the disc prohibits where it is: their keys and buttons do nothing.
+    pub(crate) prohibited: Vec<disccraft_project::UserOp>,
+}
+
+impl PreviewState {
+    /// Whether the disc prohibits `operation` where it is (M6.1659).
+    pub(crate) fn prohibits(&self, operation: disccraft_project::UserOp) -> bool {
+        self.prohibited.contains(&operation)
+    }
+
+    /// Whether the disc prohibits what `key` of the remote does where it is (M6.1659). An open pop-up menu can be closed.
+    pub(crate) fn prohibits_key(&self, key: RemoteKey) -> bool {
+        use disccraft_project::UserOp;
+        match key {
+            RemoteKey::Title => self.prohibits(UserOp::TitleMenu),
+            RemoteKey::Menu | RemoteKey::Popup if self.menu.is_some() => {
+                self.prohibits(UserOp::Resume)
+            }
+            RemoteKey::Menu | RemoteKey::Popup => {
+                self.popup.is_none() && self.prohibits(UserOp::RootMenu)
+            }
+            RemoteKey::Finish => false,
+            _ => self.prohibits(UserOp::ButtonSelect),
+        }
+    }
 }
 
 /// One play of a menu, as the preview's navigation tells it (M6.1538).
@@ -752,13 +777,15 @@ impl DiscCraftApp {
 
     fn remote_controls(&mut self, ui: &mut Ui) {
         // 1 段に並べる: タイトル / メニュー、十字キーと決定、終了。
-        // メニューボタンは再生中だけ押せる。タイトルボタンはメニューでも再生中でも押せる。
+        // タイトルとメニューのボタンはメニューでも再生中でも押せる（M6.1670。メニューの中のメニューは、M6.1680 から、ビルドした
+        // DVD ではプレーヤーと同じくディスクのナビゲーションのとおり。プロジェクトプレビューは Encore CS6 のプレビューと同じく、
+        // 押したタイトルへ戻る）。
         let playing = self.preview.menu.is_none() && self.preview.open;
         if ui.push_button(tl!("Title")).clicked() {
             self.send_remote(RemoteKey::Title);
         }
         if ui
-            .add_enabled(playing, crate::widgets::button(tl!("Menu")))
+            .add_enabled(self.preview.open, crate::widgets::button(tl!("Menu")))
             .clicked()
         {
             self.send_remote(RemoteKey::Menu);
@@ -944,7 +971,12 @@ impl DiscCraftApp {
 
     /// A key of the remote; M6.1528: what was made ready to come next may not be that any more.
     pub(crate) fn send_remote(&mut self, key: RemoteKey) {
+        // M6.1659: before, a prohibited Menu key said that the timeline had no menu.
+        if self.preview.prohibits_key(key) {
+            return;
+        }
         let before = self.preview.label.clone();
+        let in_menu = self.preview.menu.is_some();
         let Some(state) = self.run_query("preview.key", json!({ "key": key.param() })) else {
             return;
         };
@@ -957,7 +989,8 @@ impl DiscCraftApp {
         }
         // Blu-ray のポップアップを出した / 閉じたのは、何も起きなかったのではない。
         let popup_changed = popup_before != self.preview.popup.is_some();
-        if key == RemoteKey::Menu && self.preview.label == before && !popup_changed {
+        // (M6.1670: in a menu with no title to go back to, nothing happens either, but not for want of a menu remote.)
+        if key == RemoteKey::Menu && !in_menu && self.preview.label == before && !popup_changed {
             // プレーヤーと同じく何も起きない。理由はステータスに出す。
             self.status = tl!("This timeline has no menu remote").to_string();
         }
@@ -1094,6 +1127,13 @@ pub(crate) fn parse_preview_state(value: &Value) -> PreviewState {
             seconds: play.get("seconds")?.as_f64(),
         })
     });
+    state.prohibited = value
+        .get("prohibited")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|name| disccraft_project::UserOp::parse(name.as_str()?))
+        .collect();
     let subtitle = value.get("subtitle");
     state.subtitle = subtitle
         .filter(|subtitle| subtitle.get("on").and_then(Value::as_bool) == Some(true))

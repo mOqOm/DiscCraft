@@ -55,14 +55,101 @@ impl Preview {
     /// The VM has gone to `location`, with `registers`, after `key` (`None`: by itself); `start`: how its menu began.
     pub(super) fn gone(
         &mut self,
-        (location, registers): (Location, Registers),
+        (location, mut registers): (Location, Registers),
         start: Option<MenuStart>,
         key: Option<&str>,
     ) {
+        if self.bluray {
+            self.keep_the_blu_rays_resume((location, &mut registers), start, key);
+        }
         let before = (self.location, self.registers);
         (self.location, self.registers) = (location, registers);
         let pressed = key.and_then(button_key);
         self.menu_began(pressed.map(|key| (before, key)), start);
+    }
+
+    /// M6.1659: what a Resume button goes back to on a Blu-ray, where it differs from a DVD (the VM's), as VLC plays the
+    /// disc: the Title key pressed in a menu keeps that menu and its button in place of the title; a title that ends keeps
+    /// what was there, and one that a link starts from its beginning (a jump to the title) forgets it. (A link to a later
+    /// chapter does not: it plays from an object of its own.) M6.1680: but a timeline or a slideshow whose end, or a
+    /// chapter's, calls the menu it goes to plays again from its start, as on the DVD ([`Self::called_by_its_end`]).
+    fn keep_the_blu_rays_resume(
+        &self,
+        (location, registers): (Location, &mut Registers),
+        start: Option<MenuStart>,
+        key: Option<&str>,
+    ) {
+        let before = self.location;
+        let in_title = |location| match location {
+            Location::Title { title, .. } => Some(title),
+            _ => None,
+        };
+        match before {
+            Location::Menu { pgcn, button }
+                if key == Some("title") && (start.is_some() || location != before) =>
+            {
+                registers.resume = None;
+                registers.resume_menu = Some((pgcn, button));
+            }
+            Location::Title { .. } if key == Some("title") => registers.resume_menu = None,
+            // (M6.1668: also where the DVD's VM goes back to the title after its end action called a menu.)
+            Location::Title { title, chapter } if key != Some("menu") => {
+                if self.called_by_its_end((title, chapter), location, registers) {
+                    // The call takes the place of what the Title key left, as on the disc.
+                    registers.resume_menu = None;
+                } else {
+                    registers.resume = self.registers.resume;
+                }
+            }
+            _ => {}
+        }
+        if let Location::Title { title, chapter: 1 } = location
+            && (key == Some("finish") || in_title(before) != Some(title))
+        {
+            registers.resume = None;
+            registers.resume_menu = None;
+        }
+    }
+
+    /// M6.1680: whether title `title`, left at chapter `chapter` for the menu at `location` with `registers` (the DVD's VM
+    /// called it: Resume goes to the title's start), called the menu on a Blu-ray too: a timeline or a slideshow whose own
+    /// end, or a chapter's, goes to a menu that never ends by itself ([`Project::bd_end_calls_menu`]); not an item of a
+    /// project playlist, nor a title an override waits for (the playlist and the override go on, by a jump).
+    fn called_by_its_end(
+        &self,
+        (title, chapter): (u8, u16),
+        location: Location,
+        registers: &Registers,
+    ) -> bool {
+        let (Location::Menu { .. }, Some(project)) = (location, self.project.as_deref()) else {
+            return false;
+        };
+        let waiting = disccraft_dvd::PLAYLIST_AND_OVERRIDE_GPRMS
+            .iter()
+            .any(|gprm| self.registers.gprm.get(usize::from(*gprm)) != Some(&0));
+        if waiting || registers.resume != Some((title, 1)) {
+            return false;
+        }
+        // The titles as the DVD numbers them: the timelines (the main one first), the slideshows.
+        let index = usize::from(title).saturating_sub(1);
+        let order = project.dvd_timeline_order();
+        let end = match order.get(index) {
+            Some(id) => project.timeline(*id).map(|timeline| {
+                let from = usize::from(chapter).saturating_sub(1);
+                timeline
+                    .chapters
+                    .iter()
+                    .skip(from)
+                    .map(|found| &found.end_action)
+                    .find(|end| !end.is_not_set())
+                    .unwrap_or(&timeline.end_action)
+            }),
+            None => index
+                .checked_sub(order.len())
+                .and_then(|show| project.slideshows.values().nth(show))
+                .map(|show| &show.end_action),
+        };
+        end.is_some_and(|link| project.bd_end_calls_menu(link))
     }
 
     /// The menu now on screen: a new play of it, unless what `pressed` a button (from where, and the key) did leaves the
@@ -195,8 +282,9 @@ mod tests {
             };
             menu.audio = (id != still).then_some(sound);
             menu.loops = match id {
-                id if id == counted => Some(MenuLoops::Times(3)),
-                id if id == loops => Some(MenuLoops::Times(12)),
+                // M6.1668: the count is the plays after the first (Encore's).
+                id if id == counted => Some(MenuLoops::Times(2)),
+                id if id == loops => Some(MenuLoops::Times(11)),
                 id if id == held => Some(MenuLoops::Once),
                 _ => None,
             };
@@ -235,6 +323,7 @@ mod tests {
                 let built = from.get("path").is_some();
                 let mut state = session.execute("preview.open", &from)?;
                 let (mut places, mut seconds) = (Vec::new(), Vec::new());
+                let mut after_next = None;
                 for _ in 0..40 {
                     let place = state
                         .pointer("/location/menu/pgcn")
@@ -261,12 +350,19 @@ mod tests {
                         assert!(end.is_none(), "it stays");
                         break;
                     }
-                    // What comes is told without going there.
+                    // What comes is told without going there (M6.1684: and what comes after that).
                     let next = session.execute("preview.state", &json!({ "next": "end" }))?;
+                    assert_eq!(session.execute("preview.state", &json!({}))?, state);
+                    let two =
+                        session.execute("preview.state", &json!({ "next": ["end", "end"] }))?;
                     assert_eq!(session.execute("preview.state", &json!({}))?, state);
                     state = session.execute("preview.key", &json!({ "key": "finish" }))?;
                     assert_eq!(next.get("menuPlay"), state.get("menuPlay"));
                     assert_eq!(next.get("location"), state.get("location"));
+                    if let Some(told) = after_next.replace(two) {
+                        assert_eq!(told.get("menuPlay"), state.get("menuPlay"), "{places:?}");
+                        assert_eq!(told.get("location"), state.get("location"), "{places:?}");
+                    }
                 }
                 if !built {
                     let still = if kind == DiscKind::Dvd { 2.4 } else { 2.0 };
@@ -329,6 +425,70 @@ mod tests {
                     assert!(more < 9, "{kind:?} {key:?}");
                 }
                 assert_eq!(more, left, "{kind:?} {key:?}");
+            }
+        }
+        Ok(())
+    }
+
+    /// M6.1670: on a DVD, Return to Last Menu (the remote's Menu key over a title, and an end action) comes back to the
+    /// menu with the button that was pressed in it, as Encore CS6's disc and preview do (docs/encore-behavior.md
+    /// 9.154); the built disc too. A Blu-ray's comes back with the menu's own button, as Encore's disc did.
+    #[test]
+    fn the_last_menu_comes_back_with_its_button() -> Result<(), Box<dyn Error>> {
+        for kind in [DiscKind::Dvd, DiscKind::BluRay] {
+            let dir = TempDir::new("preview-last-menu-button")?;
+            let mut project = Project::default();
+            project.settings.kind = kind;
+            let menu = project.add_menu(Some("Main".to_owned()))?;
+            for name in ["A", "B", "C"] {
+                let title = project.add_empty_timeline(Some(name.to_owned()))?;
+                let timeline = project.timeline_mut(title).ok_or("title")?;
+                (timeline.end_action, timeline.menu_remote) = (Link::LastMenu, Link::LastMenu);
+                let play = Link::Timeline {
+                    id: title,
+                    chapter: 0,
+                };
+                let _ = project.add_button(menu, name.to_owned(), None, play)?;
+            }
+            project.settings.first_play = Link::Menu {
+                id: menu,
+                button: None,
+            };
+            let mut session = Session::new();
+            session.project = project;
+            let out = dir.join("out");
+            let mut froms = vec![json!({})];
+            if kind == DiscKind::Dvd {
+                let _ = disccraft_build::build(
+                    &session.project,
+                    &disccraft_build::BuildOptions {
+                        output: disccraft_build::OutputKind::Folder,
+                        path: out.clone(),
+                        cache: None,
+                        audio_language: None,
+                        project_cache: None,
+                    },
+                )?;
+                froms.push(json!({ "path": out.to_string_lossy() }));
+            }
+            for from in froms {
+                let mut shown = Vec::new();
+                let state = session.execute("preview.open", &from)?;
+                shown.push(state.pointer("/location/menu/button").cloned());
+                for keys in [["2", "menu"], ["3", "finish"]] {
+                    let mut state = Value::Null;
+                    for key in keys {
+                        state = session.execute("preview.key", &json!({ "key": key }))?;
+                    }
+                    shown.push(state.pointer("/location/menu/button").cloned());
+                }
+                let kept = kind == DiscKind::Dvd;
+                let buttons = if kept { [1, 2, 3] } else { [1, 1, 1] };
+                assert_eq!(
+                    shown,
+                    buttons.map(|button| Some(json!(button))),
+                    "{kind:?} {from}"
+                );
             }
         }
         Ok(())

@@ -69,7 +69,7 @@ impl Index {
 
 /// The frames of a transport stream's video, read where its index says.
 struct TsFrames {
-    source: fs::File,
+    source: crate::read_trouble::ReadFile,
     index: Index,
     stream: usize,
     codec: CodecId,
@@ -79,7 +79,7 @@ struct TsFrames {
 }
 
 impl TsFrames {
-    fn new(source: fs::File, index: Index) -> Option<Self> {
+    fn new(source: crate::read_trouble::ReadFile, index: Index) -> Option<Self> {
         let file = index.file()?;
         let stream = file.find(Kind::Video, |codec| {
             matches!(
@@ -363,7 +363,7 @@ fn pictures(
 /// has leading pictures (M6.1239), or pictures are missing in it or damaged (M6.777, HEVC's too); `None` when that is
 /// not so, or the pictures have no times.
 pub(crate) fn with_open_gops(name: &str, media: &Arc<MpegSource>, path: &Path) -> Option<Read> {
-    let source = fs::File::open(path).ok()?;
+    let source = crate::read_trouble::open_file(path).ok()?;
     let frames = TsFrames::new(source, Index::Media(media.clone()))?;
     let is_wanted = match frames.codec {
         CodecId::H264 => frames.is_wanted() || frames.has_leading_pictures() || frames.is_broken(),
@@ -402,7 +402,7 @@ pub(crate) fn with_open_gops(name: &str, media: &Arc<MpegSource>, path: &Path) -
 /// with its pictures read from every GOP's I picture, and its index; `None` when it is not such a stream, or has no
 /// picture to start at.
 pub(crate) fn open(name: &str, path: &Path) -> Option<(Read, Arc<File>)> {
-    let (source, file) = crate::ts_index::open(path)?;
+    let (source, file) = crate::ts_index::opened(path)?;
     let frames = TsFrames::new(source, Index::Own(file.clone()))?;
     let mpeg1 = file
         .streams

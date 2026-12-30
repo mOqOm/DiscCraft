@@ -378,6 +378,25 @@ fn timeline_clips(about: &About<'_>, dice: &mut Dice) -> Option<Value> {
     Some(json!(clips))
 }
 
+/// M6.1677: `subtitle.placeCues`'s subtitles: some of the track's, one after another from a time (as the Subtitle Clip
+/// sheet's In-Point puts them), now and then one that is not there.
+fn placed_cues(about: &About<'_>, dice: &mut Dice) -> Option<Value> {
+    const FRAME: i64 = 254_016_000_000 * 1001 / 30_000;
+    let count = about.count("cue")?;
+    let mut cues = indexes(count, dice);
+    if cues.is_empty() || dice.below(16) == 0 {
+        cues.push(count);
+    }
+    let mut at = time(about, dice);
+    let mut placed = Vec::new();
+    for cue in cues {
+        let end = at + dice.from(1, 90) * FRAME;
+        placed.push(json!({ "cue": cue, "start": at, "end": end }));
+        at = end;
+    }
+    Some(json!(placed))
+}
+
 /// A time on the timeline: on a frame mostly, now and then between two, at an edge or past the end.
 fn time(about: &About<'_>, dice: &mut Dice) -> i64 {
     const FRAME: i64 = 254_016_000_000 * 1001 / 30_000;
@@ -468,8 +487,10 @@ fn value(name: &str, key: &Key, about: &About<'_>, dice: &mut Dice) -> Option<Va
     let needed = matches!(name, "time" | "x" | "y") && about.command != "timeline.addAudioClip"
         || matches!(
             (about.command, name),
-            ("subtitle.addCue" | "subtitle.setCue", "timeline" | "track")
-                | ("menu.setText", "from" | "to")
+            (
+                "subtitle.addCue" | "subtitle.setCue" | "subtitle.placeCues",
+                "timeline" | "track"
+            ) | ("menu.setText", "from" | "to")
                 | (
                     "library.newMenu" | "library.place" | "menu.replace",
                     "preset"
@@ -681,7 +702,8 @@ fn value(name: &str, key: &Key, about: &About<'_>, dice: &mut Dice) -> Option<Va
             });
         }
         (
-            "subtitle.addCue" | "subtitle.setCue" | "subtitle.cues" | "subtitle.removeCue",
+            "subtitle.addCue" | "subtitle.setCue" | "subtitle.placeCues" | "subtitle.cues"
+            | "subtitle.removeCue",
             "timeline",
         ) => {
             let asset = about.id("asset")?;
@@ -698,7 +720,10 @@ fn value(name: &str, key: &Key, about: &About<'_>, dice: &mut Dice) -> Option<Va
                 .collect();
             return Some(json!(dice.pick(&ids)?));
         }
-        ("subtitle.addCue" | "subtitle.setCue" | "subtitle.removeCue", "track") => {
+        (
+            "subtitle.addCue" | "subtitle.setCue" | "subtitle.placeCues" | "subtitle.removeCue",
+            "track",
+        ) => {
             let asset = about.id("asset")?;
             let track = about
                 .timeline()?
@@ -707,6 +732,7 @@ fn value(name: &str, key: &Key, about: &About<'_>, dice: &mut Dice) -> Option<Va
                 .position(|track| track.asset.0 == asset)?;
             return Some(json!(track));
         }
+        ("subtitle.placeCues", "cues") => return placed_cues(about, dice),
         ("menu.setText", "from") => {
             let text = about.menu()?.texts.get(about.id("index")? as usize)?;
             let characters = text.text.chars().count();

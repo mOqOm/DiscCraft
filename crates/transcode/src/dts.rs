@@ -12,7 +12,6 @@
 //! other sound. Those a disc carries are listed behind the streams it lists ([`crate::listed`]), so that the streams of
 //! projects made before keep their numbers.
 
-use std::fs::File;
 use std::io::{self, BufReader, Read};
 use std::path::Path;
 
@@ -248,7 +247,7 @@ fn facts(
 fn streams(path: &Path, container: Container) -> Option<Vec<Option<Stream>>> {
     match container {
         Container::Raw | Container::Wave => {
-            let file = File::open(path).ok()?;
+            let file = crate::read_trouble::open_file(path).ok()?;
             let length = file.metadata().ok()?.len();
             let coded = match container {
                 Container::Wave => Some(crate::coded_words::in_wave(path)?),
@@ -273,7 +272,7 @@ fn streams(path: &Path, container: Container) -> Option<Vec<Option<Stream>>> {
         // (DTS there is often described as AAC: its first bytes tell.)
         Container::Mp4 => in_mp4(path, crate::undecoded::is_dts),
         Container::Transport | Container::Program => {
-            let (_, file) = crate::ts_index::open(path)?;
+            let (_, file) = crate::ts_index::opened(path)?;
             let sounds = file.streams.iter().enumerate();
             let sounds = sounds.filter(|(_, stream)| stream.kind() == Kind::Audio);
             let streams = sounds.map(|(number, stream)| {
@@ -293,7 +292,7 @@ fn opened(path: &Path, stream: usize) -> Option<Stream> {
     // (They come after the ones the media reader lists.)
     let before = crate::audio_stream_count(path).checked_sub(own.len())?;
     let (id, _) = own.get(stream.checked_sub(before)?)?;
-    let (_, file) = crate::ts_index::open(path)?;
+    let (_, file) = crate::ts_index::opened(path)?;
     in_stream(
         path,
         &file,
@@ -310,7 +309,7 @@ pub fn is_plain_dts(path: &Path) -> bool {
         return told == "1";
     }
     let look = || -> io::Result<bool> {
-        let mut reader = BufReader::with_capacity(CHUNK, File::open(path)?);
+        let mut reader = BufReader::with_capacity(CHUNK, crate::read_trouble::open_file(path)?);
         let mut first = None;
         let mut head = Vec::new();
         loop {
@@ -350,7 +349,7 @@ pub fn dts_seconds(path: &Path) -> Option<f64> {
         return told.filter(|seconds| seconds.is_finite() && *seconds > 0.0);
     }
     let mut head = Vec::new();
-    let file = File::open(path).ok()?;
+    let file = crate::read_trouble::open_file(path).ok()?;
     let length = file.metadata().ok()?.len();
     let _ = file.take(TWO).read_to_end(&mut head).ok()?;
     let follows = |(_, size): (DtsForm, usize)| dts::frame_form(head.get(size..)?);

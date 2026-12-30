@@ -462,12 +462,13 @@ impl crate::DiscCraftApp {
         });
     }
 
-    /// M6.1467: places the library's button `file` centred at `at`, and hands what `menu.placePsdButton` answers to `then`.
+    /// M6.1467: places the library's button `file` centred at `at` (M6.1687: `None`, where the Library's Place puts it),
+    /// and hands what `menu.placePsdButton` answers to `then`.
     pub(crate) fn place_library_button_then(
         &mut self,
         menu: MenuId,
         file: &FileItem,
-        at: (u16, u16),
+        at: Option<(u16, u16)>,
         then: impl FnOnce(&mut Self, Option<Value>) + 'static,
     ) {
         let Some(path) = self.library_file_for_project(file) else {
@@ -475,10 +476,13 @@ impl crate::DiscCraftApp {
         };
         self.after_reading(vec![path.clone()], move |app| {
             let path = path.to_string_lossy().into_owned();
-            let placed = app.run_command(
-                "menu.placePsdButton",
-                json!({ "menu": menu.0, "path": path, "x": at.0, "y": at.1 }),
-            );
+            // M6.1687: pasted (`None`), where the Library's Place puts it.
+            let mut params = json!({ "menu": menu.0, "path": path });
+            if let (Some((x, y)), Some(map)) = (at, params.as_object_mut()) {
+                let _ = map.insert("x".to_owned(), json!(x));
+                let _ = map.insert("y".to_owned(), json!(y));
+            }
+            let placed = app.run_command("menu.placePsdButton", params);
             then(app, placed);
         });
     }

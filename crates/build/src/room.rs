@@ -71,12 +71,16 @@ fn made_in(project: &Project, options: &BuildOptions, cache: &Path) -> u64 {
     let Ok((disc, _)) = crate::for_build(project) else {
         return 0;
     };
+    // (M6.1636: and a Blu-ray's parental versions, [`crate::as_rated`].)
+    let disc = crate::with_parental(disc);
     let rendered = |menu| crate::rendered_motion_menu(project, options, menu).is_some();
     [
         disccraft_dvd::taken_out_bytes(&disc, cache),
         disccraft_dvd::sound_made_bytes(&disc, cache),
         disccraft_dvd::converted_video_bytes(&disc, cache),
         disccraft_dvd::joined_video_bytes(&disc, cache),
+        // (M6.1647: and the black videos it makes there.)
+        disccraft_dvd::black_made_bytes(&disc, cache),
         disccraft_dvd::motion_menus_made_bytes(&disc, &rendered),
     ]
     .into_iter()
@@ -88,6 +92,9 @@ fn made_in(project: &Project, options: &BuildOptions, cache: &Path) -> u64 {
 /// it converts or joins there). M6.1530: the titles a Blu-ray encodes itself are counted as large as their timelines', but
 /// for the clips that an earlier timeline has (its file and its trim: the build encodes them once); the rest is
 /// `sizes.taken_out`.
+/// M6.1636: the titles of `project` as its build makes them ([`crate::as_rated`]): the window's counted the hidden ones
+/// (a button's transition, a Blu-ray's parental versions) for none, though `sizes` are of them. M6.1639: and of each title a
+/// Blu-ray encodes, the groups of pictures it encodes again around each of its chapters ([`chapter_groups`]).
 #[must_use]
 pub fn writes_of(
     project: &Project,
@@ -95,8 +102,26 @@ pub fn writes_of(
     cache: &Path,
     sizes: &Sizes<'_>,
 ) -> Vec<(PathBuf, u64)> {
+    writes_as_built(&crate::as_rated(project), options, cache, sizes)
+}
+
+/// [`writes_of`] `project` as its build makes it.
+fn writes_as_built(
+    project: &Project,
+    options: &BuildOptions,
+    cache: &Path,
+    sizes: &Sizes<'_>,
+) -> Vec<(PathBuf, u64)> {
     let mut encoded = std::collections::BTreeSet::new();
     let mut transcodes = 0_u64;
+    // (The budget of the titles, for the seconds each encodes and the rates of their black: worked out once, when it is
+    // asked for.)
+    let mut known = None;
+    let mut budget = || {
+        known
+            .get_or_insert_with(|| disccraft_dvd::hd_budget(project).ok().flatten())
+            .clone()
+    };
     for (id, timeline) in &project.timelines {
         if !disccraft_dvd::encodes_title(project, timeline) {
             continue;
@@ -111,7 +136,15 @@ pub fn writes_of(
         let anew: Vec<_> = anew.filter(|clip| !encoded.contains(clip)).collect();
         if !anew.is_empty() {
             encoded.extend(anew);
-            transcodes = transcodes.saturating_add((sizes.timeline)(*id));
+            let bytes = (sizes.timeline)(*id);
+            let seconds = budget().and_then(|budget| encoded_seconds(&budget, *id));
+            let again = chapter_groups(timeline, bytes, seconds);
+            transcodes = transcodes.saturating_add(bytes).saturating_add(again);
+        } else if let Some(budget) = budget() {
+            // M6.1650: the black it encodes that the last build did not (a timeline of sound alone's, the black after the
+            // video or in a gap of a title whose clips were made before): it was counted for nothing.
+            let black = disccraft_dvd::hd_black_made_bytes(project, timeline, cache, &budget);
+            transcodes = transcodes.saturating_add(black);
         }
     }
     vec![
@@ -126,13 +159,46 @@ pub fn writes_of(
     ]
 }
 
+/// How many seconds of video the title of `id` that a Blu-ray encodes has, as `budget` has it (`disccraft_dvd::hd_budget`).
+fn encoded_seconds(budget: &disccraft_dvd::HdBudget, id: TimelineId) -> Option<f64> {
+    let mut timelines = budget.timelines.iter();
+    timelines
+        .find(|(of, ..)| *of == id)
+        .map(|(_, seconds, _, _)| *seconds)
+}
+
+/// The most seconds of a title's video, at its rate, that its build encodes again around one of its chapters
+/// (`disccraft_bd`'s chapter groups, M6.877): from the start of a group of pictures at least a quarter of a second before
+/// the chapter to the start of one at least a quarter of a second after it, less than two and a half seconds of groups of a
+/// second at most (the encoders' longest unless an asset asks for longer), in a tenth more than they took at most.
+const AROUND_A_CHAPTER: f64 = 2.75;
+
+/// M6.1639: what the build of a title of `timeline` that a Blu-ray encodes (`bytes` of it, of `seconds` of video) writes
+/// into its cache of the groups of pictures it encodes again around each of its chapters (but the first), so that a chapter
+/// starts with one: [`AROUND_A_CHAPTER`] of its video at its rate for each, at most all of it. The room a build asks for
+/// counted none: of a 10-second title in HD with a chapter in it, 1.6 MB at 11.5 Mbit/s and 3.3 at 25 (1.1 to 1.2 seconds).
+fn chapter_groups(timeline: &disccraft_project::Timeline, bytes: u64, seconds: Option<f64>) -> u64 {
+    let Some(seconds) = seconds.filter(|seconds| *seconds > 0.0) else {
+        return 0;
+    };
+    let inside = timeline
+        .chapters
+        .iter()
+        .filter(|chapter| chapter.time.0 > 0);
+    // `as`: a title has a few hundred chapters at most.
+    let again = (inside.count() as f64 * AROUND_A_CHAPTER).min(seconds);
+    // `as` saturates; a title's bytes are far inside the range.
+    (bytes as f64 * again / seconds).round() as u64
+}
+
 /// [`writes_of`] the build of `project` with `options` that begins now, its sizes worked out here; nothing when they
 /// cannot be told (the build says what is wrong with the project).
 #[must_use]
 pub fn build_writes(project: &Project, options: &BuildOptions) -> Vec<(PathBuf, u64)> {
-    // M6.1143: what is left off the disc is not written.
-    let project = &disccraft_dvd::without(project, &disccraft_dvd::left_off(project));
-    let Ok(estimate) = disccraft_dvd::estimate(project) else {
+    // M6.1143: what is left off the disc is not written; M6.1636: and what the build adds is, its titles at its rates
+    // ([`crate::as_rated`]): the room asked for was that of the project's titles alone.
+    let rated = crate::as_rated(project);
+    let Ok(estimate) = disccraft_dvd::estimate(&rated) else {
         return Vec::new();
     };
     let cache = ready_cache(options);
@@ -147,7 +213,7 @@ pub fn build_writes(project: &Project, options: &BuildOptions) -> Vec<(PathBuf, 
         made_anew: &|asset| status.get(&asset) == Some(&TranscodeStatus::Untranscoded),
         taken_out: made_in(project, options, &cache),
     };
-    writes_of(project, options, &cache, &sizes)
+    writes_as_built(&rated, options, &cache, &sizes)
 }
 
 /// The most bytes of the disc folder and of the image of a disc of `kind` that are on the drive at once while the image is

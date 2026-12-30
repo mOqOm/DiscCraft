@@ -90,7 +90,7 @@ enum File {
 
 /// The samples of a file's H.264 track.
 struct Samples {
-    source: fs::File,
+    source: crate::read_trouble::ReadFile,
     file: File,
     track: usize,
     config: Config,
@@ -102,7 +102,7 @@ impl Samples {
     /// Those of the MP4 / QuickTime file `path`, when its track plays from its first picture on (M6.1239: and, looked at
     /// for open GOPs, when it has one after the first).
     fn of_mp4(path: &Path, look: Look) -> Option<Self> {
-        let source = fs::File::open(path).ok()?;
+        let source = crate::read_trouble::open_file(path).ok()?;
         let file = isobmff::open(&source).ok()?;
         let track = file.track_of_kind(isobmff::TrackKind::Video)?;
         let info = file.tracks.get(track)?;
@@ -148,7 +148,7 @@ impl Samples {
     /// Those of the Matroska file `path`, when it has two samples of one frame near its start (M6.1239: looked at for
     /// open GOPs, a leading picture of a key picture after the first).
     fn of_matroska(path: &Path, look: Look) -> Option<Self> {
-        let open = || fs::File::open(path).ok();
+        let open = || crate::read_trouble::open_file(path).ok();
         let mut demuxer = Demuxer::with_options(open()?, options(false)).ok()?;
         let track = demuxer.file().track_of_kind(matroska::TrackKind::Video)?;
         let info = demuxer.tracks().get(track)?;
@@ -217,7 +217,8 @@ impl Samples {
 
     fn of(path: &Path, look: Look) -> Option<Self> {
         let mut head = [0u8; 8];
-        std::io::Read::read_exact(&mut fs::File::open(path).ok()?, &mut head).ok()?;
+        std::io::Read::read_exact(&mut crate::read_trouble::open_file(path).ok()?, &mut head)
+            .ok()?;
         if head.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]) {
             return Self::of_matroska(path, look);
         }

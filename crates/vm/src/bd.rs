@@ -3,8 +3,8 @@
 //! small HDMV interpreter over them.
 //!
 //! The interpreter runs the commands the Blu-ray build writes (BD-ROM Part 3, the HDMV navigation commands): the
-//! branches (GoTo, JumpObject, JumpTitle, PlayPL, PlayPL at a mark), the compares, the GPR Set commands
-//! (Move, Add, Sub, Mul) and the SetSystem commands SetStream and SetButtonPage. Others are an error. A movie
+//! branches (GoTo, JumpObject, CallObject, JumpTitle, PlayPL, PlayPL at a mark, Resume), the compares, the GPR Set
+//! commands (Move, Add, Sub, Mul) and the SetSystem commands SetStream and SetButtonPage. Others are an error. A movie
 //! object that plays a playlist waits there; when the playlist ends ([`BdVm::finish`]) the object goes on from the
 //! next command. A menu is the interactive composition of the playing playlist's clip: the arrows move between the
 //! buttons by their neighbours, Enter runs the button's commands. A button's SetButtonPage turns the menu to that
@@ -38,15 +38,28 @@ const MAX_AUTO: usize = 1_000;
 const GPR_COUNT: u32 = 4096;
 /// No button.
 const NO_BUTTON: u16 = 0xFFFF;
+/// index.bdmv's First Playback or Top Menu without a movie object (M6.1648: Encore's First Play Stop and Title
+/// Button Not Set, docs/encore-behavior.md 9.98 and 9.149).
+const NO_OBJECT: u16 = 0xFFFF;
+/// UO mask table fields ([`BdPlaylist::uo_mask`]): the Top Menu key, the arrows and Enter in their order, a button's number,
+/// and the pop-up menu shown.
+const UO_MENU_CALL: u32 = 0;
+const UO_MOVE_UP: u32 = 14;
+const UO_MOVE_DOWN: u32 = 15;
+const UO_MOVE_LEFT: u32 = 16;
+const UO_MOVE_RIGHT: u32 = 17;
+const UO_ACTIVATE: u32 = 19;
+const UO_SELECT_AND_ACTIVATE: u32 = 20;
+const UO_POPUP_ON: u32 = 24;
 /// The register operand's PSR flag.
 const PSR_FLAG: u32 = 0x8000_0000;
 
 /// A built Blu-ray disc's navigation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BdDisc {
-    /// The movie object run when the disc starts.
+    /// The movie object run when the disc starts (0xFFFF: none, the disc stays stopped).
     pub first_playback: u16,
-    /// The movie object of the Top Menu key.
+    /// The movie object of the Top Menu key (0xFFFF: none, the key does nothing).
     pub top_menu: u16,
     /// Each title's movie object (title 1 first).
     pub titles: Vec<u16>,
@@ -67,6 +80,9 @@ pub struct BdPlaylist {
     pub pg_languages: Vec<[u8; 3]>,
     /// The interactive graphics of its (first) clip: a menu, or a pop-up menu over a title.
     pub menu: Option<BdMenu>,
+    /// M6.1657: the user operations it prohibits while it plays: its own UO mask table (field 0 in the most significant
+    /// bit), and that of its play item when it has just one.
+    pub uo_mask: u64,
 }
 
 /// A playlist's interactive graphics.
@@ -120,6 +136,13 @@ pub struct BdState {
     /// The title the Top Menu key suspended (M6.528: its movie object has the resume intention): the object and
     /// command it waits at, and the playlist and mark it played. Branch_Resume goes back to it.
     pub suspended: Option<(u16, usize, u32, u32)>,
+    /// M6.1659: the menu that was on screen then (its page and button), when it was one and not a title: Branch_Resume
+    /// brings it back with that button selected.
+    pub suspended_menu: Option<BdMenuView>,
+    /// M6.1680: the movie object a Branch_CallObject suspended, and the command after the call, which Branch_Resume goes
+    /// on from (DiscCraft's title that ends into its menu: its start). One suspension at a time: a call, the Top Menu
+    /// key and a jump to a title each put away the one before (as libbluray does in VLC 3.0.24).
+    pub called: Option<(u16, usize)>,
     /// The menu on screen.
     pub menu: Option<BdMenuView>,
     /// The general purpose registers that are not 0.
@@ -214,6 +237,10 @@ pub fn load_bdmv_from(files: &DiscFiles) -> Result<BdDisc, VmError> {
             .first()
             .map(|item| (languages(&item.audio), languages(&item.subtitles)))
             .unwrap_or_default();
+        let uo_mask = match playlist.items.as_slice() {
+            [item] => playlist.uo_mask | item.uo_mask,
+            _ => playlist.uo_mask,
+        };
         let _ = playlists.insert(
             number,
             BdPlaylist {
@@ -221,6 +248,7 @@ pub fn load_bdmv_from(files: &DiscFiles) -> Result<BdDisc, VmError> {
                 audio_languages,
                 pg_languages,
                 menu,
+                uo_mask,
             },
         );
     }
@@ -288,6 +316,8 @@ enum Command {
     Nop,
     GoTo(u32),
     JumpObject(u32),
+    /// Branch_CallObject (M6.1680).
+    CallObject(u32),
     JumpTitle(u32),
     /// PlayPL (at a mark): the playlist and the mark, each a number or a register (M6.430: a disc from another
     /// authoring tool plays at the mark a menu button left in a GPR).
@@ -363,6 +393,7 @@ fn decode(command: &disccraft_bdmv::mobj::NavCommand) -> Result<Command, VmError
         (0, 1) => match (op >> 16) & 0xF {
             0 => Ok(Command::JumpObject(dst)),
             1 => Ok(Command::JumpTitle(dst)),
+            2 => Ok(Command::CallObject(dst)),
             4 => Ok(Command::Resume),
             _ => Err(unsupported()),
         },
@@ -491,7 +522,9 @@ impl<'a> BdVm<'a> {
             },
             shown: false,
         };
-        vm.run_object(disc.first_playback, 0)?;
+        if disc.first_playback != NO_OBJECT {
+            vm.run_object(disc.first_playback, 0)?;
+        }
         vm.settle()?;
         Ok(vm)
     }
@@ -563,10 +596,58 @@ impl<'a> BdVm<'a> {
         self.settle()
     }
 
+    /// M6.1662: what the selected button of the menu on screen does, whatever the playing playlist prohibits: for a reader
+    /// of the disc, as the import of its menu, which asks where each button goes. [`BdVm::press`] is the viewer's, and
+    /// since M6.1657 Enter does nothing where the playlist prohibits it: of a disc whose menu prohibits selecting buttons,
+    /// the import found no button that played anything and refused the menu. Without a menu on screen nothing happens.
+    ///
+    /// # Errors
+    ///
+    /// As [`BdVm::press`].
+    pub fn activate_selected(&mut self) -> Result<(), VmError> {
+        let Some((_, view)) = self.menu() else {
+            return Ok(());
+        };
+        self.activate(view.page, view.button)?;
+        self.settle()
+    }
+
+    /// Whether the playing playlist prohibits the user operation of `field` of the UO mask table (M6.1657).
+    fn prohibits(&self, field: u32) -> bool {
+        self.uo_mask() & (1_u64 << 63_u32.saturating_sub(field)) != 0
+    }
+
+    /// M6.1659: the UO mask table of what plays ([`BdPlaylist::uo_mask`]); 0 while the disc is stopped.
+    pub fn uo_mask(&self) -> u64 {
+        match self.state.location {
+            BdLocation::Playing { playlist, .. } => self
+                .disc
+                .playlists
+                .get(&playlist)
+                .map_or(0, |playlist| playlist.uo_mask),
+            BdLocation::Stopped => 0,
+        }
+    }
+
+    /// Whether the playing playlist prohibits a button's number on the remote (M6.1657).
+    pub fn numbers_prohibited(&self) -> bool {
+        self.prohibits(UO_SELECT_AND_ACTIVATE)
+    }
+
     fn press_key(&mut self, key: Key) -> Result<(), VmError> {
         let Some((menu, view)) = self.menu() else {
             return Ok(());
         };
+        let field = match key {
+            Key::Enter => UO_ACTIVATE,
+            Key::Up => UO_MOVE_UP,
+            Key::Down => UO_MOVE_DOWN,
+            Key::Left => UO_MOVE_LEFT,
+            Key::Right => UO_MOVE_RIGHT,
+        };
+        if self.prohibits(field) {
+            return Ok(());
+        }
         let page = menu
             .pages
             .get(usize::from(view.page))
@@ -643,12 +724,15 @@ impl<'a> BdVm<'a> {
         self.settle()
     }
 
-    /// The Top Menu key: the disc's top menu object.
+    /// The Top Menu key: the disc's top menu object. A disc without one (0xFFFF) goes on as it was.
     ///
     /// # Errors
     ///
     /// As [`BdVm::press`].
     pub fn top_menu(&mut self) -> Result<(), VmError> {
+        if self.disc.top_menu == NO_OBJECT || self.prohibits(UO_MENU_CALL) {
+            return Ok(());
+        }
         // M6.528: a title whose movie object has the resume intention is suspended, for Branch_Resume.
         self.state.suspended = match (self.state.location, self.state.resume) {
             (BdLocation::Playing { playlist, mark }, Some((object, line)))
@@ -662,16 +746,26 @@ impl<'a> BdVm<'a> {
             }
             _ => None,
         };
+        self.state.suspended_menu = self
+            .menu()
+            .filter(|(menu, _)| !menu.popup)
+            .map(|(_, view)| view);
+        self.state.called = None;
         self.run_object(self.disc.top_menu, 0)?;
         self.settle()
     }
 
-    /// The pop-up menu key: shows or hides the playing playlist's pop-up menu. Without one nothing happens.
+    /// The pop-up menu key: shows or hides the playing playlist's pop-up menu. Without one, or when the playlist prohibits
+    /// showing it (M6.1657), nothing happens.
     pub fn popup_key(&mut self) {
         if !self.has_popup() {
             return;
         }
+        let kept_closed = self.prohibits(UO_POPUP_ON);
         if let Some(view) = self.state.menu.as_mut() {
+            if kept_closed && !view.open {
+                return;
+            }
             view.open = !view.open;
         }
     }
@@ -702,6 +796,8 @@ impl<'a> BdVm<'a> {
         self.state.menu = None;
         self.state.resume = None;
         self.state.suspended = None;
+        self.state.suspended_menu = None;
+        self.state.called = None;
     }
 
     /// Run movie object `object` from command `line`.
@@ -757,6 +853,21 @@ impl<'a> BdVm<'a> {
                     object = Some(target);
                     pc = 0;
                 }
+                Command::CallObject(target) => {
+                    // M6.1680: the object that calls is put away, to go on after the call when Branch_Resume comes back
+                    // (a button's own commands are not an object's: no disc of DiscCraft's calls from one).
+                    let caller = object.ok_or_else(|| {
+                        VmError::Unsupported("CallObject in a button's commands".to_string())
+                    })?;
+                    let target = u16::try_from(target)
+                        .map_err(|_| VmError::Invalid("movie object out of range".to_string()))?;
+                    commands = self.object_commands(target)?;
+                    self.state.called = Some((caller, pc));
+                    self.state.suspended = None;
+                    self.state.suspended_menu = None;
+                    object = Some(target);
+                    pc = 0;
+                }
                 Command::JumpTitle(title) => {
                     // Title 0 is the Top Menu and 0xFFFF the First Playback (as PSR 4 numbers them).
                     let target = match title {
@@ -769,6 +880,11 @@ impl<'a> BdVm<'a> {
                             .copied(),
                     }
                     .ok_or_else(|| VmError::Invalid(format!("title {title} does not exist")))?;
+                    // M6.1659: a jump to a title forgets what was suspended (VLC says "no suspended object" to a
+                    // Branch_Resume after it); a jump to a movie object does not.
+                    self.state.suspended = None;
+                    self.state.suspended_menu = None;
+                    self.state.called = None;
                     commands = self.object_commands(target)?;
                     object = Some(target);
                     pc = 0;
@@ -845,9 +961,19 @@ impl<'a> BdVm<'a> {
                     if let Some((title_object, title_line, playlist, mark)) =
                         self.state.suspended.take()
                     {
+                        if let Some(view) = self.state.suspended_menu.take() {
+                            self.state.button_page =
+                                (Some(view.button), Some(u16::from(view.page)));
+                        }
                         self.play(playlist, mark)?;
                         self.state.resume = Some((title_object, title_line));
                         return Ok(Ran::Playing);
+                    }
+                    // M6.1680: back to the object that called, after the call.
+                    if let Some((caller, line)) = self.state.called.take() {
+                        commands = self.object_commands(caller)?;
+                        object = Some(caller);
+                        pc = line;
                     }
                 }
                 Command::PopupOff => {
@@ -1091,6 +1217,7 @@ mod tests {
                 audio_languages: vec![*b"jpn", *b"eng"],
                 pg_languages: vec![*b"eng"],
                 menu: Some(popup),
+                uo_mask: 0,
             },
         );
         let _ = playlists.insert(
@@ -1100,6 +1227,7 @@ mod tests {
                 audio_languages: Vec::new(),
                 pg_languages: Vec::new(),
                 menu: Some(menu),
+                uo_mask: 0,
             },
         );
         BdDisc {
@@ -1243,6 +1371,55 @@ mod tests {
     /// M10.25: a menu's page 0 runs its auto-action button as it comes up, which turns to the page GPR 4 names; a
     /// button's Set_ButtonPage turns the menu on screen to another page at once (the playlist plays on); PSR 11
     /// is the page on screen and Set_Mul multiplies.
+    /// M6.1657: the keys a playlist's UO mask table prohibits do nothing: the Top Menu key, the pop-up menu's, the arrows,
+    /// Enter and the numbers. A pop-up already open still closes.
+    #[test]
+    fn the_keys_a_playlist_prohibits_do_nothing() -> Result<(), crate::VmError> {
+        let prohibiting = |playlist: u32, fields: &[u32]| {
+            let mut disc = disc();
+            if let Some(found) = disc.playlists.get_mut(&playlist) {
+                found.uo_mask = fields
+                    .iter()
+                    .fold(0, |mask, field| mask | 1 << (63 - field));
+            }
+            disc
+        };
+        let title = BdLocation::Playing {
+            playlist: 1,
+            mark: 0,
+        };
+        let free = prohibiting(1, &[]);
+        let mut vm = BdVm::start(&free)?;
+        vm.play(1, 0)?;
+        vm.popup_key();
+        assert!(vm.menu().is_some());
+        let open = vm.state().clone();
+        vm.top_menu()?;
+        assert_ne!(vm.state().location, title);
+
+        // The Top Menu key and the pop-up menu's.
+        let disc = prohibiting(1, &[0, 24]);
+        let mut vm = BdVm::start(&disc)?;
+        vm.play(1, 0)?;
+        vm.top_menu()?;
+        assert_eq!(vm.state().location, title);
+        vm.popup_key();
+        assert!(vm.menu().is_none() && !vm.numbers_prohibited());
+        let mut vm = BdVm::restore(&disc, open.clone());
+        vm.popup_key();
+        assert!(vm.menu().is_none());
+
+        // The buttons.
+        let disc = prohibiting(1, &[14, 15, 16, 17, 18, 19, 20]);
+        let mut vm = BdVm::restore(&disc, open.clone());
+        assert!(vm.numbers_prohibited());
+        for key in [Key::Up, Key::Down, Key::Left, Key::Right, Key::Enter] {
+            vm.press(key)?;
+            assert_eq!(*vm.state(), open, "{key:?}");
+        }
+        Ok(())
+    }
+
     #[test]
     fn a_buttons_set_button_page_turns_the_page_on_screen() -> Result<(), crate::VmError> {
         let disc = paged_disc();
@@ -1406,6 +1583,104 @@ mod tests {
         Ok(())
     }
 
+    /// M6.1680: a title that calls its menu as it ends (Branch_CallObject, then its own start twice, as DiscCraft's
+    /// Blu-ray does) plays from its start again on the menu's Resume, as often as it comes back. A later call puts the
+    /// earlier one away (a chapter's object that calls goes back to its title's start), a jump to a title forgets it,
+    /// the Top Menu key's suspension goes on where it was, and a called menu that ends by itself stops the disc.
+    #[test]
+    fn resume_in_a_called_menu_goes_on_after_the_call() -> Result<(), Box<dyn std::error::Error>> {
+        let mut disc = disc();
+        let menu_object = 3;
+        let again = |title| [NavCommand::jump_title(title), NavCommand::jump_title(title)];
+        if let Some(title) = disc.objects.get_mut(2) {
+            title.resume_intention = true;
+            title.commands = vec![NavCommand::play_pl(1), NavCommand::call_object(menu_object)];
+            title.commands.extend(again(1));
+        }
+        if let Some(chapter) = disc.objects.get_mut(4) {
+            chapter.commands = vec![
+                NavCommand::play_pl_mark(1, 1),
+                NavCommand::set_reg(2, 2),
+                NavCommand::call_object(menu_object),
+            ];
+            chapter.commands.extend(again(1));
+        }
+        // A third button, Resume, below the second.
+        if let Some(page) = disc
+            .playlists
+            .get_mut(&2)
+            .and_then(|playlist| playlist.menu.as_mut())
+            .and_then(|menu| menu.pages.first_mut())
+        {
+            if let Some(second) = page.buttons.get_mut(1) {
+                second.lower = 2;
+            }
+            page.buttons.push(button(2, 0, vec![NavCommand::resume()]));
+        }
+        let menu = BdLocation::Playing {
+            playlist: 2,
+            mark: 0,
+        };
+        let at = |mark| BdLocation::Playing { playlist: 1, mark };
+        let resume = |vm: &mut BdVm<'_>| -> Result<(), crate::VmError> {
+            while vm.menu().is_some_and(|(_, view)| view.button != 2) {
+                vm.press(Key::Down)?;
+            }
+            vm.press(Key::Enter)
+        };
+
+        let mut vm = BdVm::start(&disc)?;
+        vm.press(Key::Enter)?;
+        for _ in 0..3 {
+            vm.jump_mark(1)?;
+            vm.finish()?;
+            assert_eq!(vm.state().location, menu);
+            assert_eq!(vm.state().called, Some((2, 2)));
+            resume(&mut vm)?;
+            assert_eq!(vm.state().location, at(0));
+            assert_eq!(vm.state().called, None);
+        }
+
+        // A jump to a movie object keeps the call; the chapter's own call puts it away.
+        vm.finish()?;
+        vm.press(Key::Down)?;
+        vm.press(Key::Enter)?;
+        assert_eq!(vm.state().location, at(1));
+        assert_eq!(vm.state().called, Some((2, 2)));
+        vm.finish()?;
+        assert_eq!(vm.state().location, menu);
+        assert_eq!(vm.state().called, Some((4, 3)));
+        resume(&mut vm)?;
+        assert_eq!(vm.state().location, at(0));
+
+        // A jump to a title forgets it: the Top Menu key's suspension goes on where the title was.
+        vm.finish()?;
+        while vm.menu().is_some_and(|(_, view)| view.button != 0) {
+            vm.press(Key::Down)?;
+        }
+        vm.press(Key::Enter)?;
+        assert_eq!(vm.state().called, None);
+        vm.jump_mark(1)?;
+        vm.top_menu()?;
+        assert_eq!(vm.state().location, menu);
+        resume(&mut vm)?;
+        assert_eq!(vm.state().location, at(1));
+
+        // A called menu whose object ends by itself: the disc stops, and the title does not play again.
+        let mut ending = disc.clone();
+        if let Some(object) = ending.objects.get_mut(3) {
+            object.commands = vec![NavCommand::play_pl(2)];
+        }
+        let mut vm = BdVm::start(&ending)?;
+        vm.press(Key::Enter)?;
+        vm.finish()?;
+        assert_eq!(vm.state().called, Some((2, 2)));
+        vm.finish()?;
+        assert_eq!(vm.state().location, BdLocation::Stopped);
+        assert_eq!(vm.state().called, None);
+        Ok(())
+    }
+
     #[test]
     fn the_menu_its_buttons_the_titles_and_the_popup() -> Result<(), Box<dyn std::error::Error>> {
         let disc = disc();
@@ -1496,5 +1771,24 @@ mod tests {
         // An object that ends stops the disc.
         disc.objects = vec![object(vec![NavCommand::nop()])];
         assert!(BdVm::start(&disc).is_ok_and(|vm| vm.state().location == BdLocation::Stopped));
+    }
+
+    /// M6.1648: index.bdmv's 0xFFFF (Encore's First Play Stop and Title Button Not Set, docs/encore-behavior.md
+    /// 9.98 and 9.149): no First Playback leaves the disc stopped, no Top Menu leaves the Top Menu key doing nothing
+    /// (the title goes on and is not suspended); a title can still start.
+    #[test]
+    fn no_first_playback_or_top_menu_is_no_error() -> Result<(), crate::VmError> {
+        let mut disc = disc();
+        disc.top_menu = 0xFFFF;
+        let mut vm = BdVm::start(&disc)?;
+        vm.play(1, 1)?;
+        let playing = vm.state().clone();
+        vm.top_menu()?;
+        assert_eq!(vm.state(), &playing);
+        assert_eq!(vm.state().suspended, None);
+        disc.first_playback = 0xFFFF;
+        let vm = BdVm::start(&disc)?;
+        assert_eq!(vm.state().location, BdLocation::Stopped);
+        Ok(())
     }
 }

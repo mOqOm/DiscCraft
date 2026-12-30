@@ -499,7 +499,8 @@ fn a_still_menu_is_still_and_a_moving_one_plays_as_often_as_on_the_disc() {
             layers: None,
         };
         moving.duration_seconds = None;
-        moving.loops = Some(MenuLoops::Times(3));
+        // (M6.1668: the count is the plays after the first.)
+        moving.loops = Some(MenuLoops::Times(2));
         moving.loop_point = Some(Tick(30 * FRAME));
     }
     let (made, _, moving) = imported(&p, dir);
@@ -509,7 +510,7 @@ fn a_still_menu_is_still_and_a_moving_one_plays_as_often_as_on_the_disc() {
         moving.background
     );
     assert!(moving.widescreen, "{moving:?}");
-    assert_eq!(moving.loops, Some(MenuLoops::Times(3)));
+    assert_eq!(moving.loops, Some(MenuLoops::Times(2)));
     assert_eq!(moving.loop_point, Some(Tick(30 * FRAME)));
     assert!(
         matches!(moving.end_action, Link::Timeline { chapter: 0, .. }),
@@ -1038,4 +1039,63 @@ fn a_titles_pop_up_menu_is_named_as_left_out() {
         .timeline(TimelineId(films[0].as_u64().unwrap()))
         .unwrap();
     assert_eq!(found.popup_menu, Link::NotSet);
+}
+
+/// M6.1662: the menu of a disc that prohibits selecting its buttons (a menu's **User Operations**, or the disc's) comes in
+/// with its buttons, as the disc's buttons go. Since M6.1657 the disc's prohibitions hold in the virtual player the import
+/// asks where each button goes, and Enter did nothing there: the import found no button that played anything and refused
+/// the menu ("no button of the disc's menu plays anything a DVD can carry").
+#[test]
+fn a_menu_that_prohibits_selecting_its_buttons_comes_in_with_them() {
+    let Some(ffmpeg) = ffmpeg() else {
+        eprintln!("ffmpeg not found; skipping");
+        return;
+    };
+    let dir = disccraft_test_support::TempDir::new("bluray-menu-prohibits").unwrap();
+    let dir = dir.path();
+    let (mut p, film, menu) = film(&ffmpeg, dir);
+    let to_film = Link::Timeline {
+        id: film,
+        chapter: 0,
+    };
+    p.add_button(menu, "Play".to_string(), None, to_film)
+        .unwrap();
+    let mut wrong = Vec::new();
+    for (name, on_the_disc) in [("menu", false), ("disc", true)] {
+        let mut p = p.clone();
+        let prohibited = vec![UserOp::ButtonSelect, UserOp::TitleMenu, UserOp::RootMenu];
+        if on_the_disc {
+            p.settings.prohibited_ops = prohibited;
+        } else {
+            p.menu_mut(menu).unwrap().prohibited_ops = prohibited;
+        }
+        let disc = build_disc(&p, dir);
+        let mut session = Session::new();
+        let made = session.execute(
+            "menu.importBluray",
+            &json!({ "path": disc.to_string_lossy() }),
+        );
+        let _ = std::fs::remove_dir_all(&disc);
+        let made = match made {
+            Ok(made) => made,
+            Err(error) => {
+                wrong.push(format!("{name}: {error}"));
+                continue;
+            }
+        };
+        let id = MenuId(made["menu"].as_u64().unwrap());
+        let links: Vec<_> = session
+            .project
+            .menu(id)
+            .unwrap()
+            .buttons
+            .iter()
+            .map(|button| button.link.clone())
+            .collect();
+        match links.as_slice() {
+            [Link::Timeline { chapter: 0, .. }] => {}
+            other => wrong.push(format!("{name}: {other:?} ({made})")),
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }

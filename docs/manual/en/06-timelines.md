@@ -23,23 +23,31 @@ it). **File ▸ Import ▸ Timeline…** opens its timeline in the Timeline View
 chosen, Properties and the keyboard stay where they were. A timeline made of a file DiscCraft is still opening (one
 just imported, or one chosen in **File ▸ Import ▸ Timeline…**: a long one, or one on a network drive, takes seconds) is
 made once the file is open (with **File ▸ Import ▸ Timeline…**, its asset too, in the same **Edit ▸ Undo**), while the
-window goes on: the status bar says **Reading ‹name›…** meanwhile, and edits made then follow it. Drag a video from the
+window goes on: the status bar says **Reading ‹name›…** meanwhile, and edits made then follow it. **Stop Reading** on the
+status bar meanwhile leaves out the imports and timelines still waiting for their files (on a drive that does not answer,
+they would wait for as long as DiscCraft runs); one asked for meanwhile whose file is read already is made all the same.
+An edit asked for meanwhile that names items by their place in a list (a button, a text, a chapter, a slide, a clip, a track,
+a subtitle, an item of a playlist, or where a link goes) is not made when an edit that waits before it may change their
+places (one that deletes, adds or moves items of that list, an **Edit ▸ Undo** or **Edit ▸ Redo**): the status bar says
+**Waiting for ‹name›: do it again once the edits before it are made.**, and nothing changes. Drag a video from the
 Project panel onto an empty timeline and it becomes the first clip. As in Encore, a timeline with neither video nor
 audio is built too: its title is 1.28 seconds of black and silence (38 frames on an NTSC DVD), the Monitor shows it
 black, and the project check says nothing of it.
 
 A timeline of sound only (**File ▸ Import ▸ Timeline…** of a sound file, as in Encore, or an empty timeline given an
 audio track) plays black, with its sound, in the Monitor and on the disc: it lasts as long as its longest audio track,
-in whole frames, as Encore's DVD makes it, and its chapter points can go on any frame. The build makes the black video
-in its cache; the timeline itself keeps no video. The disc's usage estimate counts its sound with the other titles.
-**Set Poster Frame** and **Save Frame as File…** are grey there, as in Encore.
+in the frames Encore's DVD counts for it (a last frame counts once three quarters of it is sound: 8 seconds of sound
+make 240 frames of NTSC, 200 of PAL), and its chapter points can go on any frame. The build makes the black video in its
+cache; the timeline itself keeps no video. The disc's usage estimate counts its sound with the other titles. **Set
+Poster Frame** and **Save Frame as File…** are grey there, as in Encore.
 
 When an audio track goes on past the end of the video, the timeline lasts, as in Encore, to the end of its longest audio
-track, in whole frames (sound less than a frame longer adds nothing): after the video it plays black with the sound, in
-the Monitor, the Project Preview and on the disc, and its chapter points can go on any frame there. **Set Poster Frame**
-and **Save Frame as File…** are grey after the video. The build makes the black in its cache and puts it after the last
-clip, in the clip's own shape when it goes on a DVD as it is 352 or 704 wide, or as MPEG-1. A subtitle shown past the
-video and the sound (of text, or a picture of a VobSub or a `.sup` file) makes the timeline go on in black to its end in
+track, in the same frames (sound less than three quarters of a frame longer adds nothing): after the video it plays
+black with the sound, in the Monitor, the Project Preview and on the disc, and its chapter points can go on any frame
+there. **Set Poster Frame** and **Save Frame as File…** are grey after the video. The build makes the black in its cache
+and puts it after the last clip, in the clip's own shape when it goes on a DVD as it is 352 or 704 wide, or as MPEG-1. A
+subtitle shown past the video and the sound (of text, or a picture of a VobSub or a `.sup` file) makes the timeline go
+on in black to its end in
 the same way. When trimming, moving or
 deleting an audio clip makes the timeline shorter, the chapter points left past its end stay, as in Encore: the timeline
 goes on in black to 12 frames after the last of them, on the disc too. Nothing new can be put there. A file put in the
@@ -155,8 +163,10 @@ junction (up to 99 clips per title).
 > - Just after such a file is imported (or the project opened), DiscCraft reads where its GOPs start, a few seconds for a
 >   long file. A chapter, trim or move made then (and an Alt step to the next GOP in the Monitor) waits for that read
 >   without holding the window: **Reading ‹name›…** shows in the status bar, and the edit is made once the file is read,
->   as one **Edit ▸ Undo**. Edits made meanwhile follow it in order, and so does a save (**Reading ‹name›… The project is
->   saved once it is read.**), so what is saved has them. Closing the project or DiscCraft, opening or making another
+>   as one **Edit ▸ Undo**. Edits made meanwhile follow it in order, each on what was chosen when you made it (a **Delete**
+>   removes the item chosen then, not one still being imported). A save meanwhile saves the project as it is, without
+>   them (**Saved: ‹path› (without the edits waiting for ‹name›: they are made once it is read)**); once they are made the
+>   project has unsaved changes again. Closing the project or DiscCraft, opening or making another
 >   project, **Build**, **Transcode Now** and **Render** wait for them too, with **Reading ‹name›…** and **The edits made
 >   while it is read are made first, then DiscCraft goes on.** in a dialog; its **Cancel** gives up waiting (the edits are
 >   still made once the file is read).
@@ -216,12 +226,15 @@ junction (up to 99 clips per title).
   inside a chosen video clip with it, the others as far, to a GOP start), and **Ripple Delete** removes them too (the first
   stays, and the other chapter points do not move). Chapter points chosen alone move together by a drag of one's flag,
   and **Delete** removes them; the arrow keys move the playhead and not them, and a box does not choose them. The
-  Properties panel shows the sheet of the clips chosen (their shared values); with clips of different kinds, or clips and
-  chapter points, chosen, it shows **Mixed Selection**, and with chapter points alone, Encore's **Chapter** sheet of them
-  all (a name they do not share reads **<< ‹n› Values >>**; a name, an end action or an override set there goes to each).
+  Properties panel shows the sheet of the clips chosen (their shared values; a **Duration:** or **In point:** typed in the
+  **Subtitle Clip** sheet goes to each subtitle clip chosen: [11.3](11-subtitles.md#113-appearance)); with clips of
+  different kinds, or clips and chapter points, chosen, it shows **Mixed Selection**, and with chapter points alone,
+  Encore's **Chapter** sheet of them all (a name they do not share reads **<< ‹n› Values >>**; a name, an end action or
+  an override set there goes to each).
 - For program stream (`.mpg` / `.vob`) and transport stream (`.ts` and the like) clips, chapters and trims also snap to
   GOP boundaries.
-- Chapter snapping is decided clip by clip. In a clip that is converted, a chapter stays at the frame where you set it,
+- Chapter snapping is decided clip by clip. In a clip that is converted, a chapter stays at the frame where you set it
+  (but for the MPEG-1 and MPEG-2 files below),
   and the conversion starts a GOP there, so that a player starts the chapter at that frame (also a frame after the clip's
   start, after another chapter or before the clip's end, and in the black of a gap on an HD Blu-ray);
   in an MPEG-2 clip that goes onto the disc as it is, it moves to the start of a GOP of that clip. A chapter that a
@@ -229,6 +242,13 @@ junction (up to 99 clips per title).
   to it, without passing another chapter, where Encore's DVD build puts it. Where two chapters come
   to be in one GOP on a DVD (they were set while the clip was to be converted, for example), one starts at the GOP beside
   it, and the project check says so.
+- In clips of MPEG-1 and MPEG-2 program stream and elementary stream files (`.mpg`, `.m2v` and the like, at the disc's
+  frame rate), chapters go to a GOP start of the file also where it is converted (set to be transcoded, an SD file on an
+  HD Blu-ray, and so on), as in Encore: the conversion starts a GOP there. H.264, DV and other files do not snap. Where
+  chapters snap, **Add Chapter Point** puts one at the GOP start at or before the playhead (the next one when that is
+  taken), and dragging a flag or typing its **In:** in Properties puts it at the nearest GOP start, or leaves it where it
+  was when another chapter is there, as in Encore. Chapters set before do not move when the project is opened or its
+  authoring mode changed.
 
 ![A box dragged from an empty place of the tracks: the clips it touches are chosen](../images/en/timelines/marquee.png)
 
@@ -242,7 +262,8 @@ Dropping audio and subtitle assets into the Timeline Viewer places them in the f
   preview; at once, as its **Add Chapter** does, also with its frame maximized, and the panels stay as they are).
   Working in another panel (the Project, Menus or Timelines panel, the Menu or Slideshow Viewer, the Flowchart), the
   row is grey and `*` does nothing, whatever is chosen: click the Timeline Viewer first, or open the timeline (a
-  double-click or Enter in the Project panel puts you to work in its viewer).
+  double-click or Enter in the Project panel, and a double-click or **Open** in the right-click menu of its box or its
+  item in the tray of the Flowchart, puts you to work in its viewer).
 - With the playhead on a chapter point (the first is at the start), **Add Chapter Point**, the Monitor's and the Timeline
   Viewer's **Add Chapter** are grey and `*` does nothing, as in Encore.
 - A timeline takes up to 99 chapter points, on a DVD and on a Blu-ray Disc: with 99, **Add Chapter Point**,
@@ -265,11 +286,16 @@ Dropping audio and subtitle assets into the Timeline Viewer places them in the f
   once this chapter has played (not set: on into the next chapter), and where it goes after the title the End Action
   plays (grey until the End Action plays a timeline, slideshow or playlist; it has no **Last menu**). They work as the
   timeline's ([6.5](#65-end-action-override-remote-menu)), with the same pick whip, ▶ and **Specify Link…** (its
-  **Link Back to Here** is the chapter itself). A chapter playlist plays its chapters without them, as Encore's does,
-  and so does a Blu-ray's playlist its items. On a Blu-ray the timeline is split into parts after each chapter with an
+  **Link Back to Here** is the chapter itself). A chapter playlist plays its chapters without them, as Encore's does.
+  In a playlist, as in Encore, the timeline ends as an item at the end of the first chapter with an End Action from
+  where the item starts, and the playlist goes on with its next item without that chapter's End Action and Override.
+  On a Blu-ray the timeline is split into parts after each chapter with an
   End Action, as Encore splits it; unlike Encore's, it stays one title (the other titles keep their numbers), and an
   override pending from what led to the timeline goes first, as on Encore's Blu-ray. A timeline with parental chapters
-  ([14.4](14-build.md#144-region-and-parental-level)) is split the same way in each of its versions, as on a DVD.
+  ([14.4](14-build.md#144-region-and-parental-level)) is split the same way in each of its versions, as on a DVD. Next on
+  the last chapter of a part (a chapter that is not the timeline's last) does nothing on a player, and the part plays on to
+  its end; so does the preview of a built disc (`preview.key`'s `next`). The Project Preview goes on to the next chapter, as
+  on a DVD.
 
 ![Timeline Viewer: Flags below the ruler are chapters, subtitle tracks are below](../images/en/timelines/timeline.png)
 

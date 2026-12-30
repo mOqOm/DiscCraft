@@ -92,7 +92,7 @@ const MPEG2_SEQUENCE_HEADER: [u8; 4] = [0, 0, 1, 0xb3];
 #[must_use]
 pub fn is_mpeg2_of_broken_frames(path: &Path) -> bool {
     let mut head = [0u8; 8];
-    std::fs::File::open(path)
+    crate::read_trouble::open_file(path)
         .and_then(|mut file| std::io::Read::read_exact(&mut file, &mut head))
         .is_ok()
         && head.starts_with(&MPEG2_SEQUENCE_HEADER)
@@ -105,7 +105,7 @@ pub fn is_mpeg2_of_broken_frames(path: &Path) -> bool {
 #[must_use]
 pub fn is_mpeg2_stream(path: &Path) -> bool {
     let mut head = [0u8; 4];
-    std::fs::File::open(path)
+    crate::read_trouble::open_file(path)
         .and_then(|mut file| std::io::Read::read_exact(&mut file, &mut head))
         .is_ok()
         && head == MPEG2_SEQUENCE_HEADER
@@ -134,7 +134,7 @@ fn open_mpeg2(
     path: &Path,
     reader: &SharedReader,
 ) -> Result<Arc<dyn MediaSource>, TranscodeError> {
-    let file = std::fs::File::open(path)
+    let file = crate::read_trouble::open_file(path)
         .map_err(|error| TranscodeError::Decode(format!("{}: {error}", path.display())))?;
     // M6.770: also one cut out of a longer recording, whose first GOP is an open one.
     let stream = disccraft_psmux::es::parse_cut_video_reader(std::io::BufReader::new(file), 0)

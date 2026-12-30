@@ -98,7 +98,8 @@ pub fn pixel_aspect(input: &Path) -> Result<(u32, u32), TranscodeError> {
 /// size, which did not change: they are made once more).
 #[must_use]
 pub fn drew_others_with_its_pixels(input: &Path) -> bool {
-    !crate::other_kinds(input).is_empty() && pixel_aspect(input).is_ok_and(|par| par.0 != par.1)
+    // (M6.1674: its pixels first: that its pictures change is looked for through all of its key pictures.)
+    pixel_aspect(input).is_ok_and(|par| par.0 != par.1) && !crate::other_kinds(input).is_empty()
 }
 
 /// M6.836: whether the pictures of the video at `input` were drawn too narrow on a disc of `standard`, on a title that is

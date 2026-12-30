@@ -21,8 +21,10 @@ mod aside_menus;
 mod menus;
 /// The register that counts a moving menu's plays (the preview keeps it over a page turn).
 pub use disccraft_nav::MENU_LOOPS_GPRM;
+/// M6.1680: the registers of the playlist that plays and of the override that waits.
+pub use disccraft_nav::PLAYLIST_AND_OVERRIDE_GPRMS;
 pub use menus::{
-    ClipPlays, HdMotionMenu, MenuBytes, MenuSound, MenuTimes, MotionMenu, clip_plays,
+    ClipPlays, HdMotionMenu, MenuBytes, MenuSound, MenuTimes, MotionMenu, PreviewNames, clip_plays,
     encode_hd_motion_menu, encode_motion_menu, hd_menu_options, menu_play_seconds,
     menu_plays_again, menu_times, menus_cut,
 };
@@ -77,6 +79,8 @@ pub use h264_cut::{
     CutPoints, Encoded, TrimmedClip, TrimmedPassthrough, bd_cut_points, cut_index_dir,
 };
 pub use h264_open::{fits_a_buffer, fits_the_buffer};
+/// M6.1658: the cache the estimates look for rendered slideshows in.
+pub use prepare::ShowsIn;
 pub use prepare::{
     BdLongGop, BdMisfit, ClipOverRoom, DvdMisfit, Estimate, HdBudget, LAYER0_MAX_SECTORS,
     LayerEstimate, LongGop, OverRoom, PaceMisfit, PlayedIn, TimelineRate, TooMuchSound,
@@ -86,22 +90,26 @@ pub use prepare::{
     container_gop_starts, dvd_mismatch, encode_hd_slideshow, estimate, file_still_looked_at,
     frames_anew, hd_budget, hd_default_kbps, hd_menu_kbps, hd_slideshow_rendered, is_put_on_time,
     is_too_much_sound, long_gop_cuts, long_gops, made_fields, mux_bytes, pace_misfits,
-    plays_other_kinds, rooms_too_small, sound_made_bytes, sound_only_frames, sound_only_seconds,
-    still_looked_at, taken_out_bytes, timeline_rates, title_room_kbps, too_much_sound,
-    transcode_status, transcoded_video, video_fits_as_is, video_fits_bluray_as, video_fits_disc,
-    with_black_for_sound,
+    plays_other_kinds, rooms_too_small, sound_frames_at, sound_made_bytes, sound_only_frames,
+    sound_only_seconds, still_looked_at, taken_out_bytes, timeline_rates, title_room_kbps,
+    too_much_sound, transcode_status, transcoded_video, video_fits_as_is, video_fits_bluray_as,
+    video_fits_bluray_but_for_kinds, video_fits_disc, with_black_for_sound,
 };
 pub use prepare::{
-    CHAPTER_TAIL_FRAMES, audio_clip_end_frame, black_after_video, check_gap_length,
-    check_title_length, content_end_frame, is_built_black, sound_end_frame, title_end_frame,
-    with_black_after_video,
+    CHAPTER_TAIL_FRAMES, audio_clip_end_frame, black_after_video, built_black_seconds,
+    check_gap_length, check_title_length, content_end_frame, hd_black_made_bytes,
+    hd_black_notes_of, is_built_black, note_hd_blacks, sound_end_frame, sound_file_frames,
+    title_end_frame, with_black_after_video,
 };
 pub use prepare::{ClipSizes, SILENCE_SECONDS, clip_sizes, with_silent_tracks};
 /// M6.1616: a disc that came out larger than the project's, made again at lower rates so that it fits.
 pub use prepare::{DiscFit, FitWatch, disc_fit, forget_fit};
+pub use prepare::{
+    TitleNotes, black_made_bytes, converted_video_bytes, joined_video_bytes,
+    motion_menus_made_bytes, note_titles, title_notes_of,
+};
 pub use prepare::{as_built, has_still_clips, is_still, still_frames, with_rendered_stills};
 pub use prepare::{clip_sound_seconds, held_seconds, sound_past_pictures};
-pub use prepare::{converted_video_bytes, joined_video_bytes, motion_menus_made_bytes};
 pub use sup::PgSegment;
 
 pub use preview::{disc_model, preview_model, preview_project};
@@ -110,7 +118,8 @@ mod stops;
 mod title_format;
 pub use stops::{
     BuildStop, Fault, LeftOff, StopItem, barely_sent, build_stops, certain_stops, chapters_moved,
-    left_off, of_the_disc, refusal, sound_left_out, undecodable_message, without,
+    counted_on_the_disc, left_off, of_the_disc, refusal, sound_left_out, undecodable_message,
+    with_parental_titles, without,
 };
 pub use title_format::{
     asset_bd_codec, asset_bd_mpeg2, asset_bd_video, asset_timecode_rate, asset_timecode_rate_by,
@@ -130,9 +139,17 @@ pub use parallel::set_parallel_transcodes;
 mod subtitle_load;
 pub use subtitle_load::{SubtitleTracks, bd_subtitles, subtitle_graphics};
 
+/// M6.1673: closes the media files kept open in a folder (a build's cache): see `disccraft_transcode::close_media_in`.
+pub use disccraft_transcode::close_media_in;
 /// M6.1563: lets the readers of the files converted since the last time go, with the pictures they decoded ahead: see
 /// `disccraft_transcode::let_go_of_converted_pictures`.
 pub use disccraft_transcode::let_go_of_converted_pictures;
+/// M6.1416: whether a media file is open (its length known), opening it on a thread of its own, and whether it is still
+/// being opened so. M6.1660: what the window asks of a file's headers, asked ahead of it on a thread of its own, and whether
+/// it is open as media.
+pub use disccraft_transcode::{
+    Ahead, ask_ahead, asked_ahead, asking_ahead, media_open, probe_ready, warm, warming,
+};
 /// M6.1367: a thread that does not wait for what is worked out of media files on threads of their own (the window's), and
 /// whether an MPEG-2 video's GOPs are being read. M6.1399: an edit put off while they are, and those it found unread.
 pub use disccraft_transcode::{
@@ -142,9 +159,8 @@ pub use disccraft_transcode::{
 /// Asks the running transcodes to stop, lets them run again, and what a stopped one says: see
 /// `disccraft_transcode::request_stop`.
 pub use disccraft_transcode::{STOPPED, clear_stop, request_stop, stop_requested};
-/// M6.1416: whether a media file is open (its length known), opening it on a thread of its own, and whether it is still
-/// being opened so.
-pub use disccraft_transcode::{probe_ready, warm, warming};
+/// M6.1663: whether reading a file failed after a moment (an edit put off waits for it no more).
+pub use disccraft_transcode::{reading_failed_since, reading_failures};
 
 /// Tells the media reader what `project` chose for its files' pictures (Interpret Footage: a pixel aspect ratio
 /// of the project's choosing), before the project is built, transcoded or asked for its transcode status. The
@@ -373,8 +389,9 @@ pub fn build_video_ts(project: &Project, out_dir: &Path) -> Result<DvdBuildRepor
 }
 
 /// Encore's Transcode Now: makes the transcodes a build of `project` would make and keeps them in `cache_dir`,
-/// where the build then finds them. With `only`, just those of the timelines that play that asset. For a DVD, or
-/// a Blu-ray with SD video (an HD Blu-ray's titles are made by `disccraft_bd::transcode_now`).
+/// where the build then finds them. With `only`, just those of the timelines that play that asset. For a DVD (a
+/// Blu-ray's SD titles in MPEG-2: [`transcode_bd_titles_now`]; those it encodes itself are made by
+/// `disccraft_bd::transcode_now`).
 ///
 /// # Errors
 ///
@@ -385,9 +402,64 @@ pub fn transcode_now(
     only: Option<disccraft_project::AssetId>,
     progress: &mut dyn FnMut(&str, f32),
 ) -> Result<(), DvdError> {
+    // (M6.1655: what each title is made of, as the build notes it.)
+    let notes = prepare::title_notes(project, cache_dir);
+    transcode_titles_now(project, cache_dir, (only, &notes), progress)
+}
+
+/// M6.1655: [`transcode_now`] of the titles in MPEG-2 of an SD Blu-ray, `project` as its build has changed it for itself,
+/// with `notes` of what each of them is made of worked out before that ([`title_notes_of`]), as its build has them.
+///
+/// # Errors
+///
+/// As [`transcode_now`].
+pub fn transcode_bd_titles_now(
+    project: &Project,
+    cache_dir: &Path,
+    (only, notes): (Option<disccraft_project::AssetId>, &TitleNotes),
+    progress: &mut dyn FnMut(&str, f32),
+) -> Result<(), DvdError> {
+    transcode_titles_now(project, cache_dir, (only, notes.notes()), progress)
+}
+
+/// [`transcode_now`], with `notes` ([`prepare::title_notes`]) of the project as the build is given it. M6.1655: and each
+/// title as the build prepares it ([`ReadyTitle::of`]), of the timelines that play `only`: a DVD's with the videos in
+/// place of its parental chapters (with `only`, of the timelines whose chapters that asset takes the place of too), which
+/// were left to the build (it converted them, and the transcode status said they were not until then); and the video of
+/// each noted ([`prepare::note_title_videos`]): the room the next build asked for counted the video joined of its clips,
+/// and its black, again (of a DVD's 10-second title with 50 seconds of sound after it, 11.12 MB of nothing it wrote).
+fn transcode_titles_now(
+    project: &Project,
+    cache_dir: &Path,
+    (only, notes): (Option<disccraft_project::AssetId>, &[(u64, PathBuf)]),
+    progress: &mut dyn FnMut(&str, f32),
+) -> Result<(), DvdError> {
     let sounded = prepare::as_built(project, cache_dir, &|_, _| None)?;
-    let budget = prepare::budget(&sounded)?;
-    prepare::prepare_all_of(&sounded, cache_dir, &budget, progress, true, only)
+    let project: &Project = &sounded;
+    let budget = prepare::budget(project)?;
+    prepare::prepare_all_of(project, cache_dir, &budget, progress, true, only)?;
+    let plays = |timeline: &disccraft_project::Timeline| {
+        only.is_none_or(|asset| {
+            let alternatives = timeline.parental_chapters.iter();
+            prepare::timeline_uses(timeline, asset)
+                || alternatives
+                    .map(|parental| parental.alternative)
+                    .any(|alternative| alternative == asset)
+        })
+    };
+    let mut videos = std::collections::BTreeMap::new();
+    for timeline in project.timelines.values() {
+        if !plays(timeline) || encodes_title(project, timeline) {
+            continue;
+        }
+        let extended =
+            parental::extended_timeline(project, timeline, (cache_dir, &budget), progress)?;
+        let played = extended.as_ref().map_or(timeline, |(extended, _)| extended);
+        let prepared = prepare::prepare_title(project, played, cache_dir, &budget, progress)?;
+        let _ = videos.insert(timeline.id.0, prepared.video_path);
+    }
+    prepare::note_title_videos(notes, |id| videos.get(&id).cloned(), cache_dir);
+    Ok(())
 }
 
 pub use disccraft_transcode::slideshow::Motion as SlideMotion;

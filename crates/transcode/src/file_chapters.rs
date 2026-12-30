@@ -12,14 +12,25 @@ const MAX_CHAPTERS: usize = 999;
 
 /// The chapters of `path` as (seconds from the start, title), in time order; empty when the file has none or is
 /// not a Matroska or MP4 / QuickTime file. Only the file's headers are read.
+///
+/// M6.1660: kept while the file stays as it is ([`crate::Answers::of_read`]): read again each time a timeline was made of
+/// the file, on the window's thread.
 #[must_use]
 pub fn file_chapters(path: &Path) -> Vec<(f64, String)> {
+    static KNOWN: crate::Answers<(), Vec<(f64, String)>> = crate::Answers::new();
+    KNOWN
+        .of_read(path, (), || chapters_now(path))
+        .unwrap_or_default()
+}
+
+/// [`file_chapters`] from the file; `None` when its first bytes cannot be read.
+fn chapters_now(path: &Path) -> Option<Vec<(f64, String)>> {
     let mut head = [0u8; 8];
-    let read = std::fs::File::open(path)
+    let read = crate::read_trouble::open_file(path)
         .and_then(|mut file| std::io::Read::read_exact(&mut file, &mut head))
         .is_ok();
     if !read {
-        return Vec::new();
+        return None;
     }
     let mut chapters = if head.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]) {
         matroska(path).unwrap_or_default()
@@ -35,11 +46,11 @@ pub fn file_chapters(path: &Path) -> Vec<(f64, String)> {
     chapters.sort_by(|a, b| a.0.total_cmp(&b.0));
     chapters.dedup_by(|a, b| (a.0 - b.0).abs() < 1e-3);
     chapters.truncate(MAX_CHAPTERS);
-    chapters
+    Some(chapters)
 }
 
 fn matroska(path: &Path) -> Option<Vec<(f64, String)>> {
-    let source = std::fs::File::open(path).ok()?;
+    let source = crate::read_trouble::open_file(path).ok()?;
     let options = OpenOptions {
         index: false,
         verify_crc: false,
@@ -69,7 +80,7 @@ fn matroska(path: &Path) -> Option<Vec<(f64, String)>> {
 }
 
 fn mp4(path: &Path) -> Option<Vec<(f64, String)>> {
-    let source = std::fs::File::open(path).ok()?;
+    let source = crate::read_trouble::open_file(path).ok()?;
     let file = isobmff::open(&source).ok()?;
     if file.timescale == 0 {
         return None;

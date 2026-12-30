@@ -7,7 +7,6 @@
 //! held upright: the other paths show it turned) is not read here; M12.57: a turned one is, with its turn
 //! ([`CodedVideo::turn`]), a mirrored one still not.
 
-use std::fs;
 use std::path::Path;
 
 use craft_media::isobmff::{self, AvcConfig, CodecConfig, HevcConfig, Mp4File};
@@ -34,7 +33,7 @@ pub(crate) enum CodedCodec {
 /// Where the pictures come from.
 enum Container {
     Mp4 {
-        source: fs::File,
+        source: crate::read_trouble::ReadFile,
         file: Box<Mp4File>,
         track: usize,
         timescale: i128,
@@ -43,13 +42,13 @@ enum Container {
         next: usize,
     },
     Mkv {
-        demuxer: Box<Demuxer<fs::File>>,
+        demuxer: Box<Demuxer<crate::read_trouble::ReadFile>>,
         track: usize,
         /// The time of the file's start, nanoseconds (unknown: the first picture's).
         origin: Option<i64>,
     },
     Ts {
-        source: fs::File,
+        source: crate::read_trouble::ReadFile,
         file: std::sync::Arc<mpegts::File>,
         stream: usize,
         /// The 90 kHz time of the first shown picture.
@@ -176,7 +175,7 @@ impl CodedVideo {
         if !crate::ts_index::joints(path).is_empty() {
             return None;
         }
-        let (source, file) = crate::ts_index::open(path)?;
+        let (source, file) = crate::ts_index::opened(path)?;
         let stream = file.find(mpegts::Kind::Video, |codec| {
             matches!(codec, mpegts::Codec::H264 | mpegts::Codec::Hevc)
         })?;
@@ -204,7 +203,7 @@ impl CodedVideo {
     }
 
     fn open_mp4(path: &Path) -> Option<Self> {
-        let source = fs::File::open(path).ok()?;
+        let source = crate::read_trouble::open_file(path).ok()?;
         let file = isobmff::open(&source).ok()?;
         let track = file.track_of_kind(isobmff::TrackKind::Video)?;
         let info = file.tracks.get(track)?;
@@ -252,7 +251,7 @@ impl CodedVideo {
     }
 
     fn open_mkv(path: &Path) -> Option<Self> {
-        let source = fs::File::open(path).ok()?;
+        let source = crate::read_trouble::open_file(path).ok()?;
         let options = OpenOptions {
             index: false,
             verify_crc: false,
@@ -287,7 +286,7 @@ impl CodedVideo {
         };
         // M6.779: the file's start, not its first picture's time: its sound may start before it, and an AVCHD
         // recording's first picture has two B pictures shown before it.
-        let origin = fs::File::open(path)
+        let origin = crate::read_trouble::open_file(path)
             .ok()
             .and_then(|mut file| crate::mkv_probe::first_block_ns(&mut file, demuxer.file(), track))
             .and_then(|start| i64::try_from(start).ok());

@@ -168,7 +168,7 @@ impl DvdSamples {
 /// for, into a file the media reader opens, and kept (in the probe cache's folder, else the temporary one) by the
 /// file's path, size and time. `None` for a file that is not a transport stream with a sound this can take out.
 pub(crate) fn placed(path: &Path) -> Option<PlacedSound> {
-    let (source, file) = crate::ts_index::open(path)?;
+    let (source, file) = crate::ts_index::opened(path)?;
     let stream = file.streams.iter().position(is_taken_out)?;
     let sound = extract(path, &source, &file, (stream, 0))?;
     let first = crate::leading::video_start_90k(&file)
@@ -180,7 +180,7 @@ pub(crate) fn placed(path: &Path) -> Option<PlacedSound> {
 /// M6.774: every sound stream of `path` that [`placed`] can take out, in the stream's order, counted from the time
 /// `first` (90 kHz).
 pub(crate) fn all_placed(path: &Path, first: i64) -> Vec<PlacedSound> {
-    let Some((source, file)) = crate::ts_index::open(path) else {
+    let Some((source, file)) = crate::ts_index::opened(path) else {
         return Vec::new();
     };
     file.streams
@@ -206,7 +206,7 @@ pub(crate) fn misplayed(
     if crate::media_cache::fact(MISPLAYED, path).as_deref() == Some("0") {
         return Vec::new();
     }
-    let source = fs::File::open(path).ok();
+    let source = crate::read_trouble::open_file(path).ok();
     let (Some(source), Some(sounds)) = (source, listed(file, media)) else {
         return Vec::new();
     };
@@ -264,7 +264,7 @@ fn is_lpcm(stream: &Stream) -> bool {
 /// Whether the media reader does not play the sound stream `stream` of the index `file` as it is: it cuts and stretches
 /// one whose times waver by those times (M6.854), AAC that lists its channels is silent (M6.855), of one whose channels
 /// change it plays the first kind's only (M6.856), and a DVD's LPCM it plays without its gaps (M6.1130).
-fn is_misplayed(source: &fs::File, file: &File, stream: usize) -> bool {
+fn is_misplayed(source: &crate::read_trouble::ReadFile, file: &File, stream: usize) -> bool {
     wavers(source, file, stream)
         || has_other_channels(source, file, stream)
         || dvd_runs(source, file, stream).is_some()
@@ -275,7 +275,11 @@ fn is_misplayed(source: &fs::File, file: &File, stream: usize) -> bool {
 /// (recordings joined to one file by copying, a recorder that was paused) the sound was two seconds early from there on.
 /// (A Blu-ray's LPCM it plays by the time of each packet.) `None` as well where the clock is set anew (files joined with
 /// `copy /b`): the times say nothing there, and one recording's sound does follow the other's.
-fn dvd_runs(source: &fs::File, file: &File, stream: usize) -> Option<SampleRuns> {
+fn dvd_runs(
+    source: &crate::read_trouble::ReadFile,
+    file: &File,
+    stream: usize,
+) -> Option<SampleRuns> {
     let audio = file
         .streams
         .get(stream)
@@ -287,7 +291,7 @@ fn dvd_runs(source: &fs::File, file: &File, stream: usize) -> Option<SampleRuns>
 /// M6.1130: the LPCM of stream `stream` of the index `file` from unit number `from` on, which are heard at `times`, in the
 /// runs that those tell; `None` for other sound.
 fn sample_runs(
-    source: &fs::File,
+    source: &crate::read_trouble::ReadFile,
     file: &File,
     stream: usize,
     (from, times): (usize, &mut dyn Iterator<Item = Option<i64>>),
@@ -342,7 +346,7 @@ pub(crate) fn looked_at(count: usize, sounds: usize) -> std::collections::BTreeS
 /// Whether the channels of the frames in the stream `stream` of the index `file` are not all alike (M6.856), or those of
 /// AAC are listed (M6.855). Frames over the whole of it are looked at, its first and its last among them (a recording often
 /// starts with a few seconds of the programme before).
-fn has_other_channels(source: &fs::File, file: &File, stream: usize) -> bool {
+fn has_other_channels(source: &crate::read_trouble::ReadFile, file: &File, stream: usize) -> bool {
     let Some(audio) = file.streams.get(stream) else {
         return false;
     };
@@ -378,7 +382,7 @@ fn has_other_channels(source: &fs::File, file: &File, stream: usize) -> bool {
 
 /// Whether the times of the sound stream `stream` of the index `file` waver: the media reader, which starts where the
 /// stream does, plays some of its frames elsewhere than one after the other though they have no gap.
-fn wavers(source: &fs::File, file: &File, stream: usize) -> bool {
+fn wavers(source: &crate::read_trouble::ReadFile, file: &File, stream: usize) -> bool {
     let Some(audio) = file
         .streams
         .get(stream)
@@ -432,7 +436,12 @@ fn from_the_video(file: &File, audio: &Stream) -> (usize, Vec<Option<i64>>) {
 
 /// M6.855: the frame that the file of the stream `stream` of the index `file` starts at, when its frame `first` is the
 /// first one heard: an earlier one when AAC lists its channels there and not in that one (some write the list once).
-fn listed_from(source: &fs::File, file: &File, stream: usize, first: usize) -> usize {
+fn listed_from(
+    source: &crate::read_trouble::ReadFile,
+    file: &File,
+    stream: usize,
+    first: usize,
+) -> usize {
     let frame = |unit: usize| read_unit(source, file, stream, unit).ok();
     let lists = |unit: &usize| {
         frame(*unit).is_some_and(|frame| crate::aac::program_config(&frame).is_some())
@@ -457,7 +466,7 @@ fn listed_from(source: &fs::File, file: &File, stream: usize, first: usize) -> u
 /// M6.854: how long the sound frames of stream `stream` of the index `file` are, as the header of the first one says;
 /// what most of their times tell ([`usual_length`]) for LPCM, and where their times over a second say that a frame is
 /// something else (a frame in several units).
-fn frame_length(source: &fs::File, file: &File, stream: usize) -> FrameLength {
+fn frame_length(source: &crate::read_trouble::ReadFile, file: &File, stream: usize) -> FrameLength {
     let times: Vec<Option<i64>> = file.streams.get(stream).map_or_else(Vec::new, |audio| {
         audio.units.iter().map(|unit| unit.pts).collect()
     });
@@ -509,7 +518,7 @@ pub fn stream_was_misplayed(path: &Path) -> bool {
     if let Some(known) = crate::media_cache::fact(MISPLAYED, path) {
         return known == "1";
     }
-    let Some((source, file)) = crate::ts_index::open(path) else {
+    let Some((source, file)) = crate::ts_index::opened(path) else {
         return false;
     };
     let answer = (0..file.streams.len()).any(|stream| is_misplayed(&source, &file, stream));
@@ -520,7 +529,7 @@ pub fn stream_was_misplayed(path: &Path) -> bool {
 /// [`placed`]'s file of stream `stream` of the index `file`, the sound number `number` of it.
 fn extract(
     path: &Path,
-    source: &fs::File,
+    source: &crate::read_trouble::ReadFile,
     file: &File,
     (stream, number): (usize, usize),
 ) -> Option<Extracted> {
@@ -692,7 +701,7 @@ fn filled_in(stated: &[Option<i64>]) -> Vec<Option<i64>> {
 /// written (`NoCacheWrites`).
 fn cache_dir() -> Option<PathBuf> {
     let dir = crate::media_cache::writable_cache_dir().unwrap_or_else(|| {
-        let dir = disccraft_project::temporary_folder().join("disccraft-ts-audio");
+        let dir = disccraft_project::temporary_folder().join(crate::temp_cache::TS_AUDIO);
         crate::temp_cache::tidy(&dir);
         dir
     });
@@ -703,7 +712,10 @@ fn cache_dir() -> Option<PathBuf> {
 /// The file something is taken out of the sound number `number` of `path` into, named `what` and what they are.
 pub(crate) fn file_for(path: &Path, what: &str, number: usize, extension: &str) -> Option<PathBuf> {
     let name = format!("{what}-{:016x}.{extension}", sound_hash(path, number)?);
-    Some(cache_dir()?.join(name))
+    let file = cache_dir()?.join(name);
+    // M6.1686: one taken out before is used again.
+    crate::temp_cache::used(&file);
+    Some(file)
 }
 
 /// A name for the sound number `number` of the file `path` as it is now (its path, size and time).
@@ -1000,7 +1012,7 @@ mod tests {
                 .arg(&path)
                 .status()?;
             assert!(done.success());
-            let (source, file) = crate::ts_index::open(&path).ok_or("no index")?;
+            let (source, file) = crate::ts_index::opened(&path).ok_or("no index")?;
             let stream = file.streams.iter().position(super::is_taken_out);
             let stream = stream.ok_or("not taken out")?;
             let taken = super::extract(&path, &source, &file, (stream, 0)).ok_or("no sound")?;

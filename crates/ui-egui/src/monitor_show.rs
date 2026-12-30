@@ -299,12 +299,18 @@ impl DiscCraftApp {
                 Player::start_black(audio, (from, seconds), fps, Some(size), speed)
             }
         };
-        self.begin_playback(OnMonitor::Show(id), (player, device, None), from);
+        let sound = crate::playback::SoundOn::Now;
+        self.begin_playback(OnMonitor::Show(id), (player, device, None, sound), from);
+        // M6.1635: its sound ends with it, as in the preview; the output is kept for that to be heard when the playback ends
+        // (`HeardOut`).
+        if let Some(playback) = &self.playback {
+            playback.sound_ends((seconds - from) / speed);
+        }
         ctx.request_repaint();
     }
 
-    /// How long slideshow `id` without slides plays: its sounds' whole frames (0 with slides, and while their length is not
-    /// known).
+    /// How long slideshow `id` without slides plays: its sounds' frames as Encore counts them (M6.1661; 0 with slides,
+    /// and while their length is not known).
     fn sound_only_show_seconds(&mut self, id: u64) -> f64 {
         let empty = self
             .session
@@ -761,12 +767,23 @@ mod tests {
             at(&window, show)
         );
         assert!(middle(&mut window)[2] > 180);
-        // Undone while it plays: it stops where it is.
+        // Undone while it plays: it stops where it is. M6.1664: once its first picture is shown, which is that of frame
+        // 299 (from 9.977 s), whose time the playhead takes; the test went by 10 s, and failed when the picture was
+        // there in the first pass.
         play(&mut window, 10.0);
+        let started = Instant::now();
+        while at(&window, show) == 10.0 {
+            assert!(started.elapsed() < disccraft_test_support::LONGEST_WAIT);
+            assert!(window.app.is_playing());
+            std::thread::sleep(Duration::from_millis(5));
+            let _ = window.pass(Vec::new());
+        }
+        let here = at(&window, show);
         window.app.undo();
         let _ = window.pass(Vec::new());
         assert!(!window.app.is_playing());
-        assert!((10.0..60.0).contains(&at(&window, show)));
+        assert_eq!(at(&window, show), here);
+        assert!((299.0 * 1_001.0 / 30_000.0..60.0).contains(&here), "{here}");
         // Another order, and Loop Audio: it goes on.
         play(&mut window, 10.0);
         let _ = window.run(

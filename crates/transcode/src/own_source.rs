@@ -519,7 +519,7 @@ pub(crate) struct Shared {
     pub(crate) reader: SharedReader,
     /// The file `reader` reads whole, when it does: its version is the reader's. craft-media's index stores know a file
     /// by it, and scan one without it again in every run (M9.174).
-    whole: Option<Arc<std::fs::File>>,
+    whole: Option<Arc<crate::read_trouble::ReadFile>>,
 }
 
 impl Shared {
@@ -534,7 +534,7 @@ impl Shared {
     /// `reader`, which reads the file `whole` from its start to its end when that is given (and is as long).
     pub(crate) fn of(reader: &SharedReader, whole: Option<&std::path::Path>) -> Self {
         let whole = whole
-            .and_then(|path| std::fs::File::open(path).ok())
+            .and_then(|path| crate::read_trouble::open_file(path).ok())
             .filter(|file| file.metadata().is_ok_and(|told| told.len() == reader.len()));
         Self {
             reader: reader.clone(),

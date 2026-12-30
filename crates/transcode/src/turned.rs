@@ -4,7 +4,6 @@
 //! turned by another angle, it shows as they are coded. M6.959: mirrored ones ([`Mirror`]) are mirrored behind it
 //! ([`crate::mirrored`]).
 
-use std::fs;
 use std::path::Path;
 
 use craft_media::isobmff::{self, TrackKind};
@@ -26,7 +25,7 @@ pub fn is_turned(path: &Path) -> bool {
 
 /// [`is_turned`], read; `None` when the file cannot be opened now (another program may hold it), to be asked again.
 fn turned(path: &Path) -> Option<bool> {
-    drop(fs::File::open(path).ok()?);
+    drop(crate::read_trouble::open_file(path).ok()?);
     Some(match mp4_matrix(path) {
         Some(matrix) => matrix_turns(&matrix) || matrix_mirrors(&matrix).is_some(),
         None => matroska_video(path)
@@ -103,7 +102,7 @@ pub(crate) fn matroska_is_on_its_side(path: &Path) -> bool {
 
 /// The matrix the video of an MP4 or QuickTime file is shown by; `None` for a file that is not one with video.
 fn mp4_matrix(path: &Path) -> Option<[i32; 9]> {
-    let source = fs::File::open(path).ok()?;
+    let source = crate::read_trouble::open_file(path).ok()?;
     #[cfg(test)]
     MP4S_READ.set(MP4S_READ.get().saturating_add(1));
     let file = isobmff::open(&source).ok()?;
@@ -119,7 +118,7 @@ thread_local! {
 
 /// What the Matroska file `path` says of its video, from its header.
 fn matroska_video(path: &Path) -> Option<VideoInfo> {
-    let source = fs::File::open(path).ok()?;
+    let source = crate::read_trouble::open_file(path).ok()?;
     let options = OpenOptions {
         index: false,
         verify_crc: false,
@@ -195,6 +194,7 @@ fn far(large: [i64; 2], small: [i64; 2]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     #[test]
     fn a_turn_is_told_from_a_mirror_and_a_scale() {

@@ -121,16 +121,13 @@ pub(super) fn long_ones(path: &Path, standard: VideoStandard) -> Arc<[LongGop]> 
 
 /// [`Known`] of the GOPs of `path` on a DVD of `standard`; `None` while they cannot be read.
 fn known(path: &Path, standard: VideoStandard) -> Option<Arc<Known>> {
-    type Key = (PathBuf, u64, Option<std::time::SystemTime>, bool);
+    type Key = (PathBuf, (u64, u64), bool);
     static KNOWN: OnceLock<Mutex<HashMap<Key, Arc<Known>>>> = OnceLock::new();
-    let metadata = std::fs::metadata(path).ok()?;
+    // M6.1641: the file's size and time as the look of the edit saw them (the system was asked again each time: twice
+    // for each file each time the length of a timeline's clips was found, which a move of clips does ten times).
+    let stamp = disccraft_transcode::file_stamp(path)?;
     let pal = standard == VideoStandard::Pal;
-    let key = (
-        path.to_path_buf(),
-        metadata.len(),
-        metadata.modified().ok(),
-        pal,
-    );
+    let key = (path.to_path_buf(), stamp, pal);
     let known = KNOWN.get_or_init(Mutex::default);
     let found = known.lock().ok().and_then(|known| known.get(&key).cloned());
     if found.is_some() {
@@ -650,5 +647,30 @@ pub(super) mod tests {
         );
         let standard = VideoStandard::Pal;
         assert_eq!(LongGop { standard, ..gop }.most_frames(), 15);
+    }
+
+    /// M6.1641: while a look is held (an edit, the project check), the long GOPs of a file are those of the file as the
+    /// look first saw it, as all else of it is, and the next look sees the file as it is then. They asked the system
+    /// for the file's size and time each time (twice for each file each time an edit found how long a timeline's clips
+    /// are: 26 of the 40 milliseconds of clips moved together on six timelines of 60 files), and the GOPs of a file
+    /// that changed while a look was held were found of the file as the look had seen it and kept as those of the new
+    /// one: after the look too.
+    #[test]
+    fn the_long_gops_are_of_the_file_as_the_look_saw_it() -> Result<(), Box<dyn Error>> {
+        let dir = disccraft_test_support::TempDir::new("long-gops-looked")?;
+        let path = dir.path().join("clip.m2v");
+        std::fs::write(&path, video(VideoStandard::Ntsc, &[15, 15, 2], false)?)?;
+        let (project, asset, _) = playing(&path, VideoStandard::Ntsc)?;
+        let look = disccraft_transcode::OneLook::new();
+        assert_eq!(longest(&project, asset), None);
+        // Another file in its place, with a GOP longer than a DVD allows.
+        std::fs::write(&path, video(VideoStandard::Ntsc, &[30, 15, 2], false)?)?;
+        assert_eq!(longest(&project, asset), None, "in the look");
+        assert!(asset_goes_as_is(&project, asset), "in the look");
+        drop(look);
+        let _look = disccraft_transcode::OneLook::new();
+        assert_eq!(longest(&project, asset), Some((30, 0)), "in the next look");
+        assert!(!asset_goes_as_is(&project, asset), "in the next look");
+        Ok(())
     }
 }

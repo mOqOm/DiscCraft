@@ -19,7 +19,7 @@ pub fn is_flac(path: &Path) -> bool {
 }
 
 fn starts_with_flac(path: &Path) -> std::io::Result<bool> {
-    let mut file = File::open(path)?;
+    let mut file = crate::read_trouble::open_file(path)?;
     let mut marker = [0; 4];
     file.read_exact(&mut marker)?;
     if marker.starts_with(b"ID3") {

@@ -249,6 +249,7 @@ enum Sub {
 
 fn main() -> ExitCode {
     disccraft_platform::bound_transcodes_by_memory();
+    disccraft_platform::bound_transcodes_by_room();
     // M6.1545: what a build or a check let go is given back to the system a second or two after, also while `mcp`
     // waits for the next command.
     disccraft_platform::give_back_memory_in_time();
@@ -1032,7 +1033,21 @@ fn build_project(
         params.insert("fit".to_string(), Value::Bool(true));
     }
 
-    let result = session.execute("build.start", &Value::Object(params))?;
+    let result = session
+        .execute("build.start", &Value::Object(params))
+        .map_err(|error| {
+            // M6.1633: a DVD image larger than two layers is not made; lower rates may make it fit, as they may a disc
+            // that came out larger than the one chosen.
+            match disccraft_build::fit_after(&error) {
+                Some(found) if !fit => format!(
+                    "{error}\nnote: building again with --fit lowers the bit rate DiscCraft chose for the video from {} \
+                     to {} kbit/s, so that the disc fits",
+                    found.bitrate_before / 1000,
+                    found.bitrate_after / 1000
+                ),
+                _ => error,
+            }
+        })?;
     print_build_summary(&result)
 }
 
@@ -1158,11 +1173,13 @@ fn print_build_summary(result: &Value) -> Result<(), String> {
     }
     // M6.1398: and what the build found as it made the titles' video: a clip DiscCraft converted at a bit rate of its own
     // that a player may not have in time. (The check's errors it was built with were told before it.) M6.1569: and that the
-    // disc came out larger than the one chosen.
+    // disc came out larger than the one chosen. M6.1679: and a clip's video kept over its bit rate for want of room.
     let problems = result.get("problems").and_then(Value::as_array).into_iter();
     let found = problems.flatten().filter(|problem| {
         let code = problem.get("code").and_then(Value::as_str);
-        code == Some("timelineBitrateTooHigh") || code == Some(disccraft_build::DISC_TOO_LARGE)
+        code == Some("timelineBitrateTooHigh")
+            || code == Some(disccraft_build::DISC_TOO_LARGE)
+            || code == Some(disccraft_build::VIDEO_KEPT_OVER)
     });
     for message in found.filter_map(|problem| problem.get("message")?.as_str()) {
         eprintln!("warning: {message}");

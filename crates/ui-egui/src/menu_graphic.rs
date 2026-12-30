@@ -94,8 +94,10 @@ pub(crate) fn shape_label(shape: ShapeKind) -> &'static str {
 
 /// What can be dropped on a menu.
 fn drop_words() -> String {
-    tl!("Drop an image, a video, a timeline, a menu, a slideshow or a playlist on the menu")
-        .to_owned()
+    tl!(
+        "Drop an image, a video, a sound, a timeline, a menu, a slideshow or a playlist on the menu"
+    )
+    .to_owned()
 }
 
 impl DiscCraftApp {
@@ -659,29 +661,52 @@ impl DiscCraftApp {
         let Some(payload) = crate::pickwhip::released::<DragRow>(response) else {
             return;
         };
-        let (x, y) = drop_point(ui);
-        let id = payload.0;
-        let project = &self.session.project;
+        let at = drop_point(ui);
+        self.put_row_on_menu(menu, frame, payload.0, Some(at));
+    }
 
+    /// The Project panel row `id` put on `menu`: dropped on its canvas at `at` (frame pixels), or (M6.1687, `None`)
+    /// pasted with the Menu Viewer in use, as Encore CS6 pastes a copied row there (docs/encore-behavior.md 9.157): an
+    /// image placed centred, a video's new timeline and a timeline, menu, slideshow, playlist or chapter playlist a
+    /// button placed as the Library's Place places one, a sound the menu's audio.
+    pub(crate) fn put_row_on_menu(
+        &mut self,
+        menu: &Menu,
+        frame: (u16, u16),
+        id: u64,
+        at: Option<(u16, u16)>,
+    ) {
+        let project = &self.session.project;
         if let Some(asset) = project.assets.get(&AssetId(id)) {
-            if asset.kind == AssetKind::Image {
+            match (asset.kind, at) {
                 // On a replacement layer the still takes the layer's place (Encore): DiscCraft's own, then the PSD's
                 // (M6.1525); elsewhere it is a new layer.
-                match replacement_layer_at(menu, (x, y)) {
+                (AssetKind::Image, Some((x, y))) => match replacement_layer_at(menu, (x, y)) {
                     Some(index) => self.replace_layer_image(menu.id, index, AssetId(id)),
                     None => match self.psd_replacement_layer_at(menu, frame, (x, y)) {
                         Some(layer) => self.replace_psd_layer(menu.id, layer, AssetId(id)),
                         None => self.place_image_at(menu.id, AssetId(id), Some((x, y))),
                     },
+                },
+                (AssetKind::Image, None) => self.place_image(menu.id, AssetId(id)),
+                (AssetKind::Video, _) => {
+                    // M6.1467: a timeline is made of a video, and a button that plays it (Encore).
+                    let menu = menu.id;
+                    let renumbers = crate::put_off_numbers::Renumbers::menu(menu.0);
+                    self.once_opened(AssetId(id), renumbers, move |app| {
+                        app.drop_video_on_menu(menu, id, at);
+                    });
                 }
-            } else if asset.kind == AssetKind::Video {
-                // M6.1467: a timeline is made of a video, and a button that plays it (Encore).
-                let menu = menu.id;
-                self.once_opened(AssetId(id), move |app| {
-                    app.drop_video_on_menu(menu, id, (x, y));
-                });
-            } else {
-                self.status = drop_words();
+                // M6.1687: a sound is the menu's audio (Encore CS6, as its Audio field's pick whip sets it).
+                (AssetKind::Audio, _) => {
+                    if menu.audio != Some(AssetId(id)) {
+                        let _ = self.run_command(
+                            "menu.setAudio",
+                            json!({ "menu": menu.id.0, "asset": id }),
+                        );
+                    }
+                }
+                (AssetKind::Subtitle | AssetKind::Other, _) => self.status = drop_words(),
             }
             return;
         }
@@ -714,11 +739,50 @@ impl DiscCraftApp {
             self.status = drop_words();
             return;
         };
-        self.drop_link_on_menu(menu.id, (&label, &link), (x, y));
+        self.drop_link_on_menu(menu.id, (&label, &link), at);
     }
 
-    /// M6.1467: a new timeline of the video `asset`, and the button that plays it on `menu` at `at`.
-    fn drop_video_on_menu(&mut self, menu: MenuId, asset: u64, at: (u16, u16)) {
+    /// M6.1687: the menu Paste puts the Project panel row copied last on (Encore CS6, docs/encore-behavior.md 9.157): the
+    /// one in the Menu Viewer while it is the panel in use, when the row is an image, a video or a sound, or an item
+    /// Copy keeps (a timeline, a menu, a slideshow, a playlist or a chapter playlist).
+    pub(crate) fn menu_paste_target(&self) -> Option<MenuId> {
+        if self.active_panel != Some(crate::workspace::Panel::MenuViewer) {
+            return None;
+        }
+        let menu = self.edit_menu_target()?;
+        let fits = match self.project_clipboard {
+            Selection::Asset(id) => self.session.project.assets.get(&id).is_some_and(|asset| {
+                matches!(
+                    asset.kind,
+                    AssetKind::Image | AssetKind::Video | AssetKind::Audio
+                )
+            }),
+            other => self.copyable_item(other).is_some(),
+        };
+        fits.then_some(menu)
+    }
+
+    /// M6.1687: Paste in the Menu Viewer: the Project panel row copied last put on `menu` ([`Self::put_row_on_menu`]).
+    pub(crate) fn paste_on_menu(&mut self, menu: MenuId) {
+        let id = match self.project_clipboard {
+            Selection::Asset(id) => id.0,
+            Selection::Timeline(id) => id.0,
+            Selection::Menu(id) => id.0,
+            Selection::Slideshow(id) | Selection::Playlist(id) | Selection::ChapterPlaylist(id) => {
+                id
+            }
+            Selection::None | Selection::Folder(_) => return,
+        };
+        let Some(found) = self.session.project.menu(menu).cloned() else {
+            return;
+        };
+        let frame = disccraft_project::frame_size(&self.session.project.settings);
+        self.put_row_on_menu(&found, frame, id, None);
+    }
+
+    /// M6.1467: a new timeline of the video `asset`, and the button that plays it on `menu` at `at` (M6.1687: `None`,
+    /// pasted: where the Library's Place puts one).
+    fn drop_video_on_menu(&mut self, menu: MenuId, asset: u64, at: Option<(u16, u16)>) {
         let made = self.run_command("timeline.create", crate::gui_params::timeline_create(asset));
         let made = made.as_ref().and_then(|value| value.get("timeline"));
         let Some(id) = made.and_then(serde_json::Value::as_u64).map(TimelineId) else {
@@ -732,30 +796,37 @@ impl DiscCraftApp {
         self.drop_link_on_menu(menu, (&name.unwrap_or_default(), &link), at);
     }
 
-    /// The button that plays `link`, called `label`, on `menu` at `at` (frame pixels).
+    /// The button that plays `link`, called `label`, on `menu` at `at` (frame pixels; M6.1687: `None`, pasted: where
+    /// the Library's Place puts one, or a plain button where Add Button puts it).
     fn drop_link_on_menu(
         &mut self,
         menu: MenuId,
         (label, link): (&str, &Link),
-        (x, y): (u16, u16),
+        at: Option<(u16, u16)>,
     ) {
         // M6.1467: the Library's default button, as in Encore; without one (a set with no button) a plain one.
-        if self.drop_as_default_button(menu, link, (x, y)) {
+        if self.drop_as_default_button(menu, link, at) {
             return;
         }
-        let frame = disccraft_project::frame_size(&self.session.project.settings);
-        // A default-sized button centred on the drop point (kept inside the frame).
-        let size = disccraft_project::auto_button_rect(0, &self.session.project.settings);
-        let rect = clamp_rect(
-            Rect {
-                x: x.saturating_sub(size.w / 2),
-                y: y.saturating_sub(size.h / 2),
-                w: size.w,
-                h: size.h,
-            },
-            frame,
-        );
-        let mut params = json!({ "menu": menu.0, "label": label, "rect": { "x": rect.x, "y": rect.y, "w": rect.w, "h": rect.h } });
+        let mut params = json!({ "menu": menu.0, "label": label });
+        if let (Some((x, y)), Some(map)) = (at, params.as_object_mut()) {
+            let frame = disccraft_project::frame_size(&self.session.project.settings);
+            // A default-sized button centred on the drop point (kept inside the frame).
+            let size = disccraft_project::auto_button_rect(0, &self.session.project.settings);
+            let rect = clamp_rect(
+                Rect {
+                    x: x.saturating_sub(size.w / 2),
+                    y: y.saturating_sub(size.h / 2),
+                    w: size.w,
+                    h: size.h,
+                },
+                frame,
+            );
+            let _ = map.insert(
+                "rect".to_owned(),
+                json!({ "x": rect.x, "y": rect.y, "w": rect.w, "h": rect.h }),
+            );
+        }
         if let (Some(map), Ok(target)) = (params.as_object_mut(), serde_json::to_value(link)) {
             let _ = map.insert("target".to_owned(), target);
         }
@@ -1123,9 +1194,10 @@ mod drop_tests {
     use serde_json::json;
 
     /// M6.622: items dragged from the Project panel onto the menu in the viewer: a picture becomes an image layer, a
-    /// timeline a button linked to it, a sound says what can be dropped there. M6.1467, as in Encore: the button is the
-    /// Library's default one with its own text (it was a plain one named after the timeline); another menu makes one too,
-    /// and a video one that plays the timeline made of it.
+    /// timeline a button linked to it. M6.1467, as in Encore: the button is the Library's default one with its own text
+    /// (it was a plain one named after the timeline); another menu makes one too, and a video one that plays the
+    /// timeline made of it. M6.1687 (Encore CS6, docs/encore-behavior.md 9.157): a sound is the menu's audio (the window
+    /// said what can be dropped there).
     #[test]
     fn project_items_dropped_on_the_menu_become_layers_and_buttons() {
         let dir =
@@ -1225,7 +1297,18 @@ mod drop_tests {
         let _ = window.drag(from, canvas(&window));
         let _ = window.settle_media();
         disccraft_transcode::slow_opens_for_tests(&late, std::time::Duration::ZERO);
-        assert_eq!(window.app.status, drop_words());
+        let project = &window.app.session.project;
+        let sound = project
+            .assets
+            .iter()
+            .find(|(_, asset)| asset.path.ends_with("sound.wav"));
+        assert_eq!(
+            menu_now(&window).audio,
+            sound.map(|(id, _)| *id),
+            "{}",
+            window.app.status
+        );
+        assert_ne!(window.app.status, drop_words());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

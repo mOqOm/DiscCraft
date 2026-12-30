@@ -520,8 +520,8 @@ fn a_motion_menu_becomes_a_clip_that_loops_with_its_sound() {
     };
     m.audio = Some(song);
     m.loop_point = Some(Tick(TICKS_PER_SECOND));
-    // Two plays, then twice the 30 in a row.
-    m.loops = Some(MenuLoops::Times(62));
+    // Two plays, then twice the 30 in a row (M6.1668: the count is the plays after the first).
+    m.loops = Some(MenuLoops::Times(61));
     m.end_action = Link::Timeline { id: t, chapter: 0 };
     p.settings.first_play = Link::Menu {
         id: menu,

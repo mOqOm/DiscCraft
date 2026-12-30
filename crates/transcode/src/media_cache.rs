@@ -15,7 +15,8 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+use std::time::Duration;
 
 use crate::source::Source;
 
@@ -302,6 +303,11 @@ impl FileKey {
         (self.len, self.modified_nanos)
     }
 
+    /// M6.1660: the file's whole path.
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
     /// M6.1477: the file whether or not its sound that moved is heard as one, for what is the same either way.
     pub(crate) fn apart(self) -> Self {
         Self {
@@ -513,6 +519,28 @@ pub fn close_media(path: &Path) {
     }
 }
 
+/// M6.1673: closes the media files kept open in the folder `folder` and in the folders inside it, as [`close_media`] does
+/// (by their paths alone): the files of a build's cache that DiscCraft read (the black a build made for a sound alone, the
+/// menus rendered there that the project preview played) stayed open until it quit, and on Windows no folder can be renamed
+/// or moved while a file in it is open: Save As did not take the project's transcodes along (the next build converted them
+/// again), and the cache's folder, and the output folder with the cache of a project not saved yet in it, could not be moved
+/// or deleted. What still reads one keeps it until it is done; asked for again, it is opened again.
+pub fn close_media_in(folder: &Path) {
+    let folder = std::path::absolute(folder).unwrap_or_else(|_| folder.to_path_buf());
+    let gone: Vec<(FileKey, Slot)> = {
+        let Ok(mut open) = OPEN.lock() else {
+            return;
+        };
+        let (gone, kept) = std::mem::take(&mut *open)
+            .into_iter()
+            .partition(|(key, _)| key.path.starts_with(&folder));
+        *open = kept;
+        gone
+    };
+    // (Let go of with the list not held: a source's decoder may take a moment to end.)
+    drop(gone);
+}
+
 /// Whether `path` is open already (not being opened: that is not ready yet).
 fn is_open(path: &Path) -> bool {
     FileKey::of(path).is_some_and(|key| is_open_file(&key))
@@ -536,7 +564,46 @@ struct Facts {
     values: HashMap<String, String>,
     /// M6.1519: the lines of the facts kept since they were last written to `file` ([`write_kept`]).
     unwritten: Vec<String>,
+    /// M6.1634: the keys of the facts found while their file could not be read ([`may_be_remembered`]): kept while the
+    /// program runs, so that what asks for them does not find them out over and over, but not written to `file`, and
+    /// found out again once the file can be read. M6.1640: and of those found of a file reading of which failed on the way.
+    unsure: HashMap<String, Doubt>,
 }
+
+/// Why a fact is not written to the facts' file ([`Facts::unsure`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Doubt {
+    /// M6.1634: the file could not be read when it was kept: it is given while it cannot, and found out again once it can.
+    Unread,
+    /// M6.1640: reading the file failed in this run ([`crate::read_trouble`]), the last time as of `failure`. It is given
+    /// until `until`, then found out again, at most once each `wait`; `until` is `None` once it was found out again with no
+    /// failure since: it is given while the program runs.
+    Failed {
+        failure: u64,
+        until: Option<std::time::Instant>,
+        wait: Duration,
+    },
+}
+
+/// How a fact is kept ([`keep`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kept {
+    /// Written to the facts' file.
+    Sure,
+    /// [`Doubt::Unread`].
+    Unread,
+    /// [`Doubt::Failed`], as of the failure numbered so.
+    Failed(u64),
+}
+
+/// M6.1640: how long a fact found of a file reading of which failed is given before it is found out again, the first time
+/// ([`Doubt::Failed`]); each time a reading fails again in the meantime, twice as long, up to [`MOST_FAILED_WAIT`]. A
+/// network that went comes back in seconds or minutes; a disk with a place it cannot read fails each time, and each time
+/// may be a reading of all of a long file.
+const FAILED_WAIT: Duration = Duration::from_secs(10);
+
+/// M6.1640: the longest wait of [`FAILED_WAIT`].
+pub(crate) const MOST_FAILED_WAIT: Duration = Duration::from_secs(60 * 60);
 
 /// M6.1011: kept without a folder too (the command line, the MCP server): only [`MAX_OPEN`] files stay open, and a
 /// project of more had each of them read again for every question, hundreds of times for one check.
@@ -598,6 +665,7 @@ pub fn enable_probe_cache(dir: &Path) {
             file: Some(file),
             values: lines.into_iter().collect(),
             unwritten,
+            unsure: HashMap::new(),
         };
     }
     // M12.27: the sample tables of Matroska files are kept here too, so a large MKV is not scanned again each
@@ -678,8 +746,12 @@ pub(crate) fn writable_cache_dir() -> Option<PathBuf> {
 const MKV_INDEX_DIR: &str = "mkv-index";
 /// The folder in the probe cache the transport and program stream indexes are kept in.
 const TS_INDEX_DIR: &str = "ts-index";
-/// The most bytes the indexes of one folder take: past it, the least lately written go.
+/// The most bytes the indexes of one folder take: past it, the least lately used go.
 const INDEX_BYTES: u64 = 1 << 30;
+/// M6.1691: how long ago an index is written before a read makes it used now: the indexes go least lately used first
+/// ([`IndexFiles::trim_to`]), and a day is as near as that needs to be told (an index read again within it is left as it is,
+/// not written every time it is read).
+const INDEX_USED_AFTER: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// Indexes craft-media keeps between runs (its index stores: Matroska, M12.27; MPEG-2 transport and program
 /// streams, M12.31), a file each in `dir`, named by the key craft-media gives (the file's length and hashes of
@@ -697,16 +769,25 @@ impl IndexFiles {
         .then(|| self.dir.join(format!("{key}.idx")))
     }
 
-    /// Takes the least lately written indexes away until they take at most [`INDEX_BYTES`].
+    /// Takes the least lately used indexes away until they take at most [`INDEX_BYTES`].
     fn trim(&self) {
+        self.trim_to(INDEX_BYTES);
+    }
+
+    /// Takes the least lately used indexes away until they take at most `most` bytes. M6.1691: by the time of each file
+    /// itself (not its folder's entry, which on Windows keeps the time a file was opened with while it is open, M6.1686),
+    /// which [`IndexFiles::load_index`] makes now: they went least lately written first, so that one read every run but
+    /// written long ago went before one written since and not read again (and the whole file it indexes was read again
+    /// the next time it was opened).
+    fn trim_to(&self, most: u64) {
         let Ok(entries) = std::fs::read_dir(&self.dir) else {
             return;
         };
         let mut files: Vec<(std::time::SystemTime, u64, PathBuf)> = entries
             .filter_map(Result::ok)
             .filter_map(|entry| {
-                let meta = entry.metadata().ok()?;
                 let path = entry.path();
+                let meta = std::fs::symlink_metadata(&path).ok()?;
                 (meta.is_file() && path.extension().is_some_and(|ext| ext == "idx")).then(|| {
                     (
                         meta.modified().ok().unwrap_or(std::time::UNIX_EPOCH),
@@ -719,7 +800,7 @@ impl IndexFiles {
         let mut total: u64 = files.iter().map(|(_, len, _)| *len).sum();
         files.sort();
         for (_, len, path) in files {
-            if total <= INDEX_BYTES {
+            if total <= most {
                 break;
             }
             if std::fs::remove_file(&path).is_ok() {
@@ -728,9 +809,19 @@ impl IndexFiles {
         }
     }
 
-    /// The index saved under `key`.
+    /// The index saved under `key`; M6.1691: one older than [`INDEX_USED_AFTER`] is used now ([`IndexFiles::trim_to`]).
     fn load_index(&self, key: &str) -> Option<Vec<u8>> {
-        std::fs::read(self.file(key)?).ok()
+        let file = self.file(key)?;
+        let index = std::fs::read(&file).ok()?;
+        let old = std::fs::symlink_metadata(&file)
+            .and_then(|metadata| metadata.modified())
+            .ok()
+            .and_then(|modified| std::time::SystemTime::now().duration_since(modified).ok())
+            .is_some_and(|age| age > INDEX_USED_AFTER);
+        if old && may_write() {
+            crate::temp_cache::used(&file);
+        }
+        Some(index)
     }
 
     /// Keeps `index` under `key` (written whole under another name first), then trims the folder.
@@ -875,6 +966,7 @@ pub fn clear_probe_cache() -> Cleaned {
     if let Ok(mut facts) = FACTS.lock() {
         facts.values.clear();
         facts.unwritten.clear();
+        facts.unsure.clear();
     }
     let mut cleaned = Cleaned::default();
     let Some(dir) = cache_dir() else {
@@ -918,6 +1010,11 @@ fn cache_dir() -> Option<PathBuf> {
 }
 
 fn fact_key(kind: &str, path: &Path) -> Option<String> {
+    fact_key_of_the_file(kind, path).map(|(key, _)| key)
+}
+
+/// [`fact_key`], with the file as it is now.
+fn fact_key_of_the_file(kind: &str, path: &Path) -> Option<(String, FileKey)> {
     let file = FileKey::of(path)?;
     // M6.1151: what was remembered of the programme that was taken before is not true of the one that is.
     let which = match crate::programmes::was_another(&file, path) {
@@ -926,7 +1023,8 @@ fn fact_key(kind: &str, path: &Path) -> Option<String> {
     };
     // M9.182: nor what was of a file whose colours or channels the media readers read otherwise now.
     let read = crate::read_otherwise::remembered_as(&file, path);
-    Some(format!("{which}{read}{kind}\t{}", file.text()?))
+    let key = format!("{which}{read}{kind}\t{}", file.text()?);
+    Some((key, file))
 }
 
 fn key_of_the_file(kind: &str, path: &Path) -> Option<String> {
@@ -935,12 +1033,12 @@ fn key_of_the_file(kind: &str, path: &Path) -> Option<String> {
 
 /// The fact `kind` remembered of the file `path` as it is now.
 pub(crate) fn fact(kind: &str, path: &Path) -> Option<String> {
-    known(&fact_key(kind, path)?)
+    known_of(&fact_key(kind, path)?, path)
 }
 
 /// [`fact`] about the file as a whole (M6.1151: which of its programmes is taken), not about the programme that is.
 pub(crate) fn fact_of_the_file(kind: &str, path: &Path) -> Option<String> {
-    known(&key_of_the_file(kind, path)?)
+    known_of(&key_of_the_file(kind, path)?, path)
 }
 
 fn known(key: &str) -> Option<String> {
@@ -948,29 +1046,176 @@ fn known(key: &str) -> Option<String> {
     facts.values.get(key).cloned()
 }
 
-/// Remembers the fact `kind` of the file `path` (a value without tabs or line breaks).
+/// [`known`] of the file `path`: not one found while the file could not be read, once it can (M6.1634), nor (M6.1640) one
+/// found of a file reading of which failed, once its time is up ([`Doubt::Failed`]); M6.1653: but to a thread that does not
+/// wait ([`given_late`]).
+fn known_of(key: &str, path: &Path) -> Option<String> {
+    let (value, doubt) = {
+        let facts = FACTS.lock().ok()?;
+        (
+            facts.values.get(key).cloned()?,
+            facts.unsure.get(key).copied(),
+        )
+    };
+    let given = match doubt {
+        None => true,
+        Some(Doubt::Unread) => !readable_now(path),
+        // (M6.1653: what is looked at again is found out again, however long it was given.)
+        Some(Doubt::Failed { until: Some(_), .. }) if LOOKS_AGAIN.with(Cell::get) => false,
+        Some(Doubt::Failed { until, .. }) => {
+            until.is_none_or(|until| std::time::Instant::now() < until) || given_late(key, path)
+        }
+    };
+    given.then_some(value)
+}
+
+/// M6.1653: whether the fact `key` of the file `path`, found while its reading failed and whose time is up
+/// ([`Doubt::Failed`]), is given as it was: to a thread that does not wait ([`crate::waits_for_answers`]: the window's pass),
+/// which found it out again itself. The window read the file in its pass, as a picture's turn or a probe asks, each reading
+/// as long as a network drive that is going takes for it (seconds), every 10 seconds to an hour while it failed again. It is
+/// found out again on a thread of its own ([`look_again`]: what [`warm`] asks), or by a thread that waits that asks for it
+/// (the check, a build, the Monitor's pictures); meanwhile its time is put off twice as long, so that the window does not
+/// look again at each pass.
+fn given_late(key: &str, path: &Path) -> bool {
+    if crate::waits_for_answers() {
+        return false;
+    }
+    if let Ok(mut facts) = FACTS.lock()
+        && let Some(Doubt::Failed { until, wait, .. }) = facts.unsure.get_mut(key)
+    {
+        *wait = wait.saturating_mul(2).min(MOST_FAILED_WAIT);
+        *until = std::time::Instant::now().checked_add(*wait);
+    }
+    look_again(path);
+    true
+}
+
+thread_local! {
+    /// M6.1653: whether this thread asks again what was found of a file while its reading failed ([`look_again`]).
+    static LOOKS_AGAIN: Cell<bool> = const { Cell::new(false) };
+}
+
+/// M6.1653: the files [`look_again`] asks about, one at a time for each.
+static LOOKING_AGAIN: Mutex<Option<HashSet<FileKey>>> = Mutex::new(None);
+
+/// M6.1653: asks again what [`warm`] asks of the media file `path` ([`open_and_ask`]: its length, picture, sound and
+/// channels) on a thread of its own, one at a time for each file: what was found of it while its reading failed is found out
+/// again there, however long it was given ([`given_late`]). Nothing waits for it: the file is not [`warming`] meanwhile.
+fn look_again(path: &Path) {
+    let Some(key) = FileKey::of(path) else {
+        return;
+    };
+    {
+        let Ok(mut looking) = LOOKING_AGAIN.lock() else {
+            return;
+        };
+        if !looking.get_or_insert_with(HashSet::new).insert(key.clone()) {
+            return;
+        }
+    }
+    let path = path.to_path_buf();
+    let done = key.clone();
+    let spawned = std::thread::Builder::new()
+        .name("media-again".to_string())
+        .spawn(move || {
+            LOOKS_AGAIN.with(|again| again.set(true));
+            let _turn = disccraft_photo::Turn::to_open(&path);
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| open_and_ask(&path)));
+            looked_again(&done);
+        });
+    if spawned.is_err() {
+        looked_again(&key);
+    }
+}
+
+/// The file of `key` is not asked about again any more ([`look_again`]).
+fn looked_again(key: &FileKey) {
+    if let Ok(mut looking) = LOOKING_AGAIN.lock()
+        && let Some(looking) = looking.as_mut()
+    {
+        let _ = looking.remove(key);
+    }
+}
+
+/// M6.1653, for tests: whether the file `path` is asked about again ([`look_again`]).
+#[cfg(test)]
+pub(crate) fn looking_again_for_tests(path: &Path) -> bool {
+    FileKey::of(path).is_some_and(|key| {
+        LOOKING_AGAIN
+            .lock()
+            .ok()
+            .is_some_and(|looking| looking.as_ref().is_some_and(|set| set.contains(&key)))
+    })
+}
+
+/// Remembers the fact `kind` of the file `path` (a value without tabs or line breaks): while the program runs only when
+/// the file cannot be read now ([`may_be_remembered`]).
 pub(crate) fn remember(kind: &str, path: &Path, value: &str) {
-    if let Some(key) = fact_key(kind, path) {
-        keep(key, value);
+    if let Some((key, file)) = fact_key_of_the_file(kind, path) {
+        keep_of(key, value, &file);
     }
 }
 
 /// [`remember`] for [`fact_of_the_file`].
 pub(crate) fn remember_of_the_file(kind: &str, path: &Path, value: &str) {
-    if let Some(key) = key_of_the_file(kind, path) {
-        keep(key, value);
+    if let Some(file) = FileKey::of(path)
+        && let Some(text) = file.text()
+    {
+        keep_of(format!("{kind}\t{text}"), value, &file);
     }
+}
+
+/// [`keep`] of the file `file`: as [`Facts::unsure`] when it cannot be read now, or (M6.1640) reading it failed in this
+/// run.
+fn keep_of(key: String, value: &str, file: &FileKey) {
+    let kept = FACTS.lock().is_ok_and(|facts| {
+        facts.values.get(&key).is_some_and(|known| known == value)
+            && !facts.unsure.contains_key(&key)
+    });
+    if kept {
+        return;
+    }
+    let how = if !readable_now(&file.path) {
+        Kept::Unread
+    } else if let Some(failure) = crate::read_trouble::failures_of(&file.path, file.stamp()) {
+        Kept::Failed(failure)
+    } else {
+        Kept::Sure
+    };
+    keep(key, value, how);
+}
+
+/// M6.1634: whether what was found of the file `path` may be remembered with its facts between runs (and its blobs): it
+/// can be opened now, and [`warm`] did not find in this run that it cannot be opened as media. What was found of a file
+/// that another program held, or on a shared folder that was not there for a while, was what is found of a file without
+/// what was asked (no film, no sound of its own, a picture that does not decode, no thumbnail), and it stayed for as long
+/// as the file did, in the next runs too. Such a fact is kept while the program runs and found out again once the file can
+/// be read; a file that cannot be opened as media is asked about again in the next run.
+///
+/// M6.1640: nor one reading of which failed on the way in this run, as it is now ([`crate::read_trouble`]).
+#[must_use]
+pub fn may_be_remembered(path: &Path) -> bool {
+    readable_now(path) && !crate::read_trouble::has_failed(path)
+}
+
+/// M6.1634: whether the file `path` can be opened now, and [`warm`] did not find in this run that it cannot be opened as
+/// media.
+fn readable_now(path: &Path) -> bool {
+    if refused(path) {
+        return false;
+    }
+    std::fs::File::open(path).is_ok() || path.is_dir()
 }
 
 /// M9.182: [`fact_of_the_file`] of the file that is `file` now (it is not asked about again).
 pub(crate) fn fact_of(kind: &str, file: &FileKey) -> Option<String> {
-    known(&format!("{kind}\t{}", file.text()?))
+    known_of(&format!("{kind}\t{}", file.text()?), &file.path)
 }
 
 /// [`remember_of_the_file`] for [`fact_of`].
 pub(crate) fn remember_of(kind: &str, file: &FileKey, value: &str) {
     if let Some(text) = file.text() {
-        keep(format!("{kind}\t{text}"), value);
+        keep_of(format!("{kind}\t{text}"), value, file);
     }
 }
 
@@ -986,7 +1231,7 @@ pub fn remembered_answer(kind: &str, about: &str) -> Option<String> {
 /// Remembers `value` (without tabs or line breaks) as the answer of `kind` about `about` ([`remembered_answer`]).
 pub fn remember_answer(kind: &str, about: &str, value: &str) {
     if let Some(key) = answer_key(kind, about) {
-        keep(key, value);
+        keep(key, value, Kept::Sure);
     }
 }
 
@@ -997,7 +1242,8 @@ fn answer_key(kind: &str, about: &str) -> Option<String> {
     (kind_fits && !about.contains(['\t', '\n', '\r'])).then(|| format!("answer {kind}\t{about}"))
 }
 
-fn keep(key: String, value: &str) {
+/// Keeps `value` under `key`, and writes it to the facts' file when it is [`Kept::Sure`] ([`Facts::unsure`]).
+fn keep(key: String, value: &str, how: Kept) {
     if value.contains(['\t', '\n', '\r']) {
         return;
     }
@@ -1005,16 +1251,112 @@ fn keep(key: String, value: &str) {
         let Ok(mut facts) = FACTS.lock() else {
             return;
         };
-        let line = format!("{key}\t{value}\n");
-        if facts.values.insert(key, value.to_string()).as_deref() == Some(value) {
+        let was = facts.unsure.remove(&key);
+        // M6.1640: what was found of a file that failed is not put in place of what was found of it before without a
+        // failure.
+        if matches!(how, Kept::Failed(_)) && was.is_none() && facts.values.contains_key(&key) {
             return;
         }
-        if facts.file.is_none() || !may_write() {
+        let line = format!("{key}\t{value}\n");
+        let doubt = match how {
+            Kept::Sure => None,
+            Kept::Unread => Some(Doubt::Unread),
+            Kept::Failed(failure) => Some(failed_again(&key, was, failure)),
+        };
+        if let Some(doubt) = doubt {
+            let _ = facts.unsure.insert(key.clone(), doubt);
+        }
+        if facts.values.insert(key, value.to_string()).as_deref() == Some(value)
+            && !(how == Kept::Sure && was.is_some())
+        {
+            return;
+        }
+        if how != Kept::Sure || facts.file.is_none() || !may_write() {
             return;
         }
         facts.unwritten.push(line);
     }
     write_kept();
+}
+
+/// M6.1640: the doubt of a fact found of a file whose last failure is numbered `failure`, when it was `was` before: given
+/// while the program runs once it was found out again with no failure since, else found out again after a wait twice as
+/// long as the last ([`FAILED_WAIT`]).
+fn failed_again(key: &str, was: Option<Doubt>, failure: u64) -> Doubt {
+    let now = std::time::Instant::now();
+    match was {
+        Some(Doubt::Failed {
+            failure: before,
+            wait,
+            ..
+        }) if before == failure => Doubt::Failed {
+            failure,
+            until: None,
+            wait,
+        },
+        Some(Doubt::Failed { wait, .. }) => {
+            let wait = wait.saturating_mul(2).min(MOST_FAILED_WAIT);
+            Doubt::Failed {
+                failure,
+                until: now.checked_add(wait),
+                wait,
+            }
+        }
+        _ => {
+            let wait = failed_wait(key);
+            Doubt::Failed {
+                failure,
+                until: now.checked_add(wait),
+                wait,
+            }
+        }
+    }
+}
+
+/// M6.1640, for tests: the first wait of the facts found of a file that failed ([`FAILED_WAIT`]) whose keys have `mark` in
+/// them.
+#[cfg(test)]
+pub(crate) fn failed_waits_for_tests(mark: &str, wait: Duration) {
+    let mut waits = tests::FAILED_WAITS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    waits.retain(|(of, _)| of != mark);
+    waits.push((mark.to_string(), wait));
+}
+
+/// M6.1640, for tests: why the fact `kind` of the file `path` is not written to the facts' file: "unread" ([`Doubt::Unread`]),
+/// "failed" or "kept" ([`Doubt::Failed`], given for a while or while the program runs), with how long it is given for;
+/// `None` when it is, or is not known.
+#[cfg(test)]
+pub(crate) fn doubt_for_tests(kind: &str, path: &Path) -> Option<(&'static str, Duration)> {
+    let key = fact_key(kind, path)?;
+    let facts = FACTS.lock().ok()?;
+    match facts.unsure.get(&key)? {
+        Doubt::Unread => Some(("unread", Duration::ZERO)),
+        Doubt::Failed {
+            until: Some(_),
+            wait,
+            ..
+        } => Some(("failed", *wait)),
+        Doubt::Failed {
+            until: None, wait, ..
+        } => Some(("kept", *wait)),
+    }
+}
+
+/// [`FAILED_WAIT`] of the fact `key`, or what a test asked for.
+#[cfg_attr(not(test), allow(unused_variables))]
+fn failed_wait(key: &str) -> Duration {
+    #[cfg(test)]
+    if let Some((_, wait)) = tests::FAILED_WAITS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .find(|(mark, _)| key.contains(mark.as_str()))
+    {
+        return *wait;
+    }
+    FAILED_WAIT
 }
 
 /// Writes the lines of the facts kept ([`Facts::unwritten`]) to their file, unless another thread does ([`WRITING`]): that
@@ -1069,9 +1411,10 @@ pub fn cached_blob(kind: &str, path: &Path) -> Option<Vec<u8>> {
     std::fs::read(blob_path(kind, path)?).ok()
 }
 
-/// Remembers `bytes` of the file `path` under `kind` (letters and digits), when the probe cache is on.
+/// Remembers `bytes` of the file `path` under `kind` (letters and digits), when the probe cache is on and the file can be
+/// read now ([`may_be_remembered`]).
 pub fn store_blob(kind: &str, path: &Path, bytes: &[u8]) {
-    if !kind.chars().all(|c| c.is_ascii_alphanumeric()) {
+    if !kind.chars().all(|c| c.is_ascii_alphanumeric()) || !may_be_remembered(path) {
         return;
     }
     if let Some(file) = blob_path(kind, path).filter(|_| may_write()) {
@@ -1105,8 +1448,78 @@ pub fn media_open(path: &Path) -> bool {
 
 static WARMING: Mutex<Option<HashSet<FileKey>>> = Mutex::new(None);
 /// Files [`warm`] could not open as media: asked about again, they fail at once as before, and are not opened
-/// ahead over and over.
-static REFUSED: Mutex<Option<HashSet<FileKey>>> = Mutex::new(None);
+/// ahead over and over. M6.1660: with when each is opened again ([`Again`]), if it could not be read then.
+static REFUSED: Mutex<Option<HashMap<FileKey, Option<Again>>>> = Mutex::new(None);
+
+/// M6.1660: when a file [`warm`] could not open as media, because it could not be read then (a reading of it failed, or it
+/// could not be opened as a file), is opened again ([`open_once_more`]), and how long it waited for that. It stayed one that
+/// cannot be opened for as long as DiscCraft ran, also once it could be read (a network drive back, a disk that woke up):
+/// only one that another program had held was opened again when it let go (M6.1062), and one that went with its drive was
+/// not even when it was found again.
+#[derive(Clone, Copy, Debug)]
+struct Again {
+    at: std::time::Instant,
+    wait: Duration,
+}
+
+thread_local! {
+    /// M6.1660: the file this thread opens again ([`open_once_more`]): it is not one refused here.
+    static OPENS_AGAIN: RefCell<Option<FileKey>> = const { RefCell::new(None) };
+}
+
+/// M6.1660: the files opened again ([`open_once_more`]), told by [`opened_again`]. M6.1667: to each who asks, those since it
+/// last asked: the first window of a program of several (as tests are) to ask took them all, and another stayed without
+/// what was found of its file (its timeline without its length).
+static OPENED_AGAIN: Mutex<OpenedAgain> = Mutex::new(OpenedAgain {
+    last: 0,
+    files: Vec::new(),
+});
+
+/// M6.1667: the files opened again ([`OPENED_AGAIN`]), each with the number of the last time it was.
+struct OpenedAgain {
+    /// The number of the last time a file was opened again.
+    last: u64,
+    /// The files, the one opened again longest ago first (at most [`MOST_OPENED_AGAIN`]).
+    files: Vec<(u64, PathBuf)>,
+}
+
+/// M6.1667: the most files [`OPENED_AGAIN`] keeps (one is kept once, by its last time; the oldest go first).
+const MOST_OPENED_AGAIN: usize = 4096;
+
+impl OpenedAgain {
+    /// Notes that the file `path` was opened again.
+    fn note(&mut self, path: PathBuf) {
+        self.last = self.last.saturating_add(1);
+        self.files.retain(|(_, file)| *file != path);
+        if self.files.len() >= MOST_OPENED_AGAIN {
+            let _ = self.files.remove(0);
+        }
+        self.files.push((self.last, path));
+    }
+}
+
+/// M6.1667: how far one who asks [`opened_again`] (a window) has been told of the files opened again: each has its own.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct OpenedAgainTold(u64);
+
+/// M6.1667: the files being opened again ([`open_once_more`]; M6.1666: their whole paths, one for each opening): the window
+/// is drawn again shortly meanwhile, if it wants one of them ([`open_again_when_due`]).
+static OPENING_AGAIN: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+/// M6.1666: notes that the file `path` is being opened again (`on`), or is no longer ([`OPENING_AGAIN`]).
+fn opening_again(path: &Path, on: bool) {
+    let Ok(mut opening) = OPENING_AGAIN.lock() else {
+        return;
+    };
+    if on {
+        opening.push(path.to_path_buf());
+    } else if let Some(at) = opening.iter().position(|other| other == path) {
+        let _ = opening.swap_remove(at);
+    }
+}
+
+/// M6.1667: how soon the window looks again while a file is being opened again ([`OPENING_AGAIN`]).
+const LOOK_WHILE_OPENED_AGAIN: Duration = Duration::from_millis(250);
 
 fn refused(path: &Path) -> bool {
     let Some(key) = FileKey::of(path) else {
@@ -1116,23 +1529,216 @@ fn refused(path: &Path) -> bool {
     refused_file(&key)
 }
 
-/// Whether [`warm`] found that the file `key` cannot be opened as media.
+/// Whether [`warm`] found that the file `key` cannot be opened as media. M6.1660: one that could not be read then is opened
+/// again once its time is up ([`Again`]), on a thread of its own; it is refused meanwhile.
 pub(crate) fn refused_file(key: &FileKey) -> bool {
-    REFUSED
+    if OPENS_AGAIN.with_borrow(|again| again.as_ref() == Some(key)) {
+        return false;
+    }
+    let due = {
+        let Ok(mut refused) = REFUSED.lock() else {
+            return false;
+        };
+        let Some(again) = refused.as_mut().and_then(|refused| refused.get_mut(key)) else {
+            return false;
+        };
+        again.as_mut().is_some_and(put_off_again)
+    };
+    if due {
+        open_once_more(key.clone());
+    }
+    true
+}
+
+/// M6.1660: whether the time of `again` is up; then the next is twice as long after now (up to [`MOST_FAILED_WAIT`]).
+fn put_off_again(again: &mut Again) -> bool {
+    let now = std::time::Instant::now();
+    if now < again.at {
+        return false;
+    }
+    again.wait = again.wait.saturating_mul(2).min(MOST_FAILED_WAIT);
+    again.at = now.checked_add(again.wait).unwrap_or(now);
+    true
+}
+
+/// M6.1660: notes that the file `key` could not be opened as media by [`warm`] (whose opening began after the reading
+/// failure numbered `before`, [`crate::read_trouble`]): if it could not be read then, it is opened again in a while
+/// ([`FAILED_WAIT`] the first time, twice as long as the last after that); else not in this run.
+fn refuse(key: &FileKey, before: Option<u64>) {
+    let unread = crate::read_trouble::last_failure_of(&key.path) != before
+        || std::fs::File::open(&key.path).is_err();
+    let Ok(mut refused) = REFUSED.lock() else {
+        return;
+    };
+    let refused = refused.get_or_insert_with(HashMap::new);
+    let was = refused.get(key).copied().flatten();
+    let again = unread.then(|| {
+        let now = std::time::Instant::now();
+        let wait = was.map_or_else(|| again_wait(&key.path), |was| was.wait);
+        Again {
+            at: now.checked_add(wait).unwrap_or(now),
+            wait,
+        }
+    });
+    let _ = refused.insert(key.clone(), again);
+}
+
+/// M6.1660: opens the media file `key` again, on a thread of its own, unless it is being opened: if it opens as media, it
+/// is no longer refused, and is among those [`opened_again`] tells; else it is refused again ([`refuse`]). Meanwhile it is
+/// [`warming`], and refused to others.
+fn open_once_more(key: FileKey) {
+    {
+        let Ok(mut warming) = WARMING.lock() else {
+            return;
+        };
+        if !warming.get_or_insert_with(HashSet::new).insert(key.clone()) {
+            return;
+        }
+    }
+    let done = key.clone();
+    opening_again(&key.path, true);
+    let spawned = std::thread::Builder::new()
+        .name("media-open-again".to_string())
+        .spawn(move || {
+            let path = key.path.clone();
+            OPENS_AGAIN.with_borrow_mut(|again| *again = Some(key.clone()));
+            // (What was found of it while it could not be read is found out again.)
+            LOOKS_AGAIN.with(|again| again.set(true));
+            let _turn = disccraft_photo::Turn::to_open(&path);
+            slower_opens::wait(&path);
+            let now = FileKey::of(&path);
+            let before = crate::read_trouble::last_failure_of(&path);
+            let opened = now.as_ref() == Some(&key)
+                && std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| open_and_ask(&path)))
+                    .unwrap_or(false);
+            // (One that changed since is another file, opened as any other when it is asked for.)
+            let other = now.as_ref().is_some_and(|now| *now != key);
+            if opened || other {
+                if let Ok(mut refused) = REFUSED.lock()
+                    && let Some(refused) = refused.as_mut()
+                {
+                    let _ = refused.remove(&key);
+                }
+                if let Ok(mut opened) = OPENED_AGAIN.lock() {
+                    opened.note(path);
+                }
+            } else {
+                refuse(&key, before);
+            }
+            warmed(&key);
+            opening_again(&key.path, false);
+        });
+    if spawned.is_err() {
+        warmed(&done);
+        opening_again(&done.path, false);
+    }
+}
+
+/// M6.1660: opens again the media files [`warm`] could not open because they could not be read then, whose time is up
+/// ([`Again`]), each on a thread of its own; how long until the next one's time is up (`None` when there is none). For the
+/// window, which shows what it finds of them anew once they are opened ([`opened_again`]). Nothing of a file is read here.
+/// M6.1667: while one is being opened, a moment ([`LOOK_WHILE_OPENED_AGAIN`]): a window with nothing else to do was drawn
+/// again only when the next one's time was up (twice the wait, up to an hour), or at the user's next move.
+/// M6.1666: only those `wanted` (whose whole paths it is given: the window's, those of its project), and the moment only
+/// while one of those is being opened. The files of a project closed meanwhile were opened again for as long as DiscCraft
+/// ran (10, 30, 70 and 150 seconds after, then every hour: a network drive that went, a disk with a place it cannot read),
+/// and the window was drawn again every quarter of a second while one was (for good, on a drive that does not answer); one
+/// asked about again is opened again then ([`refused_file`]), or here once it is wanted again.
+#[must_use]
+pub fn open_again_when_due(wanted: &dyn Fn(&Path) -> bool) -> Option<Duration> {
+    let (due, next) = {
+        let Ok(mut refused) = REFUSED.lock() else {
+            return None;
+        };
+        let refused = refused.as_mut()?;
+        let mut due = Vec::new();
+        let mut waiting = Vec::new();
+        for (key, again) in refused.iter_mut() {
+            let Some(again) = again.as_mut().filter(|_| wanted(&key.path)) else {
+                continue;
+            };
+            if put_off_again(again) {
+                due.push(key.clone());
+            }
+            waiting.push(again.at);
+        }
+        let now = std::time::Instant::now();
+        let next = waiting
+            .into_iter()
+            .map(|at| at.saturating_duration_since(now))
+            .min();
+        (due, next)
+    };
+    for key in due {
+        open_once_more(key);
+    }
+    let opening = OPENING_AGAIN
         .lock()
-        .ok()
-        .and_then(|refused| refused.as_ref().map(|set| set.contains(key)))
-        .unwrap_or(false)
+        .is_ok_and(|opening| opening.iter().any(|path| wanted(path)));
+    if opening {
+        let look = LOOK_WHILE_OPENED_AGAIN;
+        return Some(next.map_or(look, |next| next.min(look)));
+    }
+    next
+}
+
+/// M6.1660: the media files (their whole paths) [`warm`] could not open because they could not be read then, and that
+/// opened when they were opened again in a while ([`open_again_when_due`]), since this was last asked: what was found of
+/// them (their pictures, their length) is found anew. M6.1667: since the one who asks, by `told`, was last told (each
+/// window its own).
+#[must_use]
+pub fn opened_again(told: &mut OpenedAgainTold) -> Vec<PathBuf> {
+    let Ok(opened) = OPENED_AGAIN.lock() else {
+        return Vec::new();
+    };
+    let since = told.0;
+    told.0 = opened.last;
+    let new = opened.files.iter().filter(|(at, _)| *at > since);
+    new.map(|(_, file)| file.clone()).collect()
+}
+
+/// M6.1660: [`FAILED_WAIT`] of a file refused ([`refuse`]) or asked about ahead ([`crate::ask_ahead`]) while it could not be
+/// read, or what a test asked for ([`again_waits_for_tests`]).
+pub(crate) fn again_wait(path: &Path) -> Duration {
+    let path = path.to_string_lossy();
+    let waits = tests_waits::REFUSED_WAITS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    waits
+        .iter()
+        .find(|(mark, _)| path.contains(mark.as_str()))
+        .map_or(FAILED_WAIT, |(_, wait)| *wait)
+}
+
+/// M6.1660, for tests: the first wait of the files whose paths have `mark` in them, refused ([`refuse`]) or asked about ahead
+/// ([`crate::ask_ahead`]) while they could not be read, in place of [`FAILED_WAIT`]; `None` ends it.
+#[doc(hidden)]
+pub fn again_waits_for_tests(mark: &str, wait: Option<Duration>) {
+    let mut waits = tests_waits::REFUSED_WAITS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    waits.retain(|(of, _)| of != mark);
+    if let Some(wait) = wait {
+        waits.push((mark.to_string(), wait));
+    }
+}
+
+/// M6.1660: what tests asked of [`again_wait`].
+mod tests_waits {
+    /// The marks of the paths, with their first waits.
+    pub(super) static REFUSED_WAITS: std::sync::Mutex<Vec<(String, std::time::Duration)>> =
+        std::sync::Mutex::new(Vec::new());
 }
 
 /// Forgets that the media file `path` could not be opened: another program held it, and it has let go (M6.1062; the file
-/// itself is the one it was).
+/// itself is the one it was). M6.1660: or it came back with its drive, or it was chosen again (Replace Asset). Nothing of
+/// the file is read (it was looked at by its size and time, on the window's thread too).
 pub fn open_again(path: &Path) {
-    if let Some(key) = FileKey::of(path)
-        && let Ok(mut refused) = REFUSED.lock()
+    let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    if let Ok(mut refused) = REFUSED.lock()
         && let Some(refused) = refused.as_mut()
     {
-        let _ = refused.remove(&key);
+        refused.retain(|key, _| key.path != path);
     }
 }
 
@@ -1178,6 +1784,46 @@ fn warm_file(path: &Path, to_show: bool) {
         });
     if spawned.is_err() {
         warmed(&key);
+    }
+}
+
+/// M6.1660: [`warm`] on this thread: opens the media file `path` and asks what it is, unless it is open or found not to open;
+/// while another thread opens it, waits for that.
+pub(crate) fn warm_here(path: &Path) {
+    loop {
+        if media_open(path) {
+            return;
+        }
+        let Some(key) = FileKey::of(path) else {
+            return;
+        };
+        let mine = WARMING.lock().ok().is_some_and(|mut warming| {
+            warming.get_or_insert_with(HashSet::new).insert(key.clone())
+        });
+        if mine {
+            let _turn = disccraft_photo::Turn::to_open(path);
+            slower_opens::wait(path);
+            open_guarded(&key, || open_and_ask(path));
+            return;
+        }
+        while_warmed(path);
+    }
+}
+
+/// M6.1660: waits while the media file `path` is opened by [`warm`] (on another thread).
+pub(crate) fn while_warmed(path: &Path) {
+    let Some(key) = FileKey::of(path) else {
+        return;
+    };
+    let opened = || {
+        WARMING
+            .lock()
+            .ok()
+            .and_then(|warming| warming.as_ref().map(|set| set.contains(&key)))
+            .unwrap_or(false)
+    };
+    while opened() {
+        std::thread::sleep(std::time::Duration::from_millis(10));
     }
 }
 
@@ -1239,9 +1885,10 @@ fn warmed(key: &FileKey) {
 /// Opens the file of `key` by `open`, which answers whether it is one to wait for. M6.997: a damaged file that a
 /// reader panics on is left alone like one that does not open; it was "being opened" for as long as DiscCraft ran.
 fn open_guarded(key: &FileKey, open: impl FnOnce() -> bool) {
+    let before = crate::read_trouble::last_failure_of(&key.path);
     let usable = std::panic::catch_unwind(std::panic::AssertUnwindSafe(open)).unwrap_or(false);
-    if !usable && let Ok(mut refused) = REFUSED.lock() {
-        let _ = refused.get_or_insert_with(HashSet::new).insert(key.clone());
+    if !usable {
+        refuse(key, before);
     }
     warmed(key);
 }
@@ -1270,6 +1917,8 @@ fn open_and_ask(path: &Path) -> bool {
         // (M6.1477: and what an edit that makes a timeline of it asks.)
         let _ = crate::audio_stream_count(path);
     }
+    // M6.1660: and what the window tells of it (`asset.probe`), which read its headers on the window's thread.
+    crate::ask_ahead::ask_while_opened(path);
     opened
         || ((video || audio)
             && crate::mkv_probe::quick(path).is_none()
@@ -1306,35 +1955,184 @@ static FINDING: Mutex<Option<HashSet<(FileKey, &'static str)>>> = Mutex::new(Non
 /// for the files being read waits for it too. `find` remembers what it found ([`remember`]); a panic in it is caught.
 /// False when there is nothing to find it of (no such file): then nothing is begun.
 pub(crate) fn find_fact(path: &Path, kind: &'static str, find: fn(&Path)) -> bool {
-    let Some(key) = FileKey::of(path) else {
+    let Some(fact) = Fact::asked(path, kind, find) else {
         return false;
     };
-    let found = (key, kind);
-    {
-        let Ok(mut finding) = FINDING.lock() else {
-            return false;
-        };
-        if !finding
-            .get_or_insert_with(HashSet::new)
-            .insert(found.clone())
-        {
-            return true;
-        }
-    }
-    let path = path.to_path_buf();
-    let done = found.clone();
+    let Some(fact) = fact else {
+        return true;
+    };
+    let found = fact.found.clone();
     let spawned = std::thread::Builder::new()
         .name("media-fact".to_string())
-        .spawn(move || {
-            slower_opens::wait(&path);
-            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| find(&path)));
-            fact_found(&done);
-        });
+        .spawn(move || fact.find());
     if spawned.is_err() {
         fact_found(&found);
         return false;
     }
     true
+}
+
+/// M6.1663: how many facts of the files of one place [`find_fact_at`] finds at a time.
+const PLACE_THREADS: usize = 16;
+
+/// M6.1663: [`find_fact`], on at most [`PLACE_THREADS`] threads at a time for the files of `place` (as [`place_of`] tells it),
+/// in the order they were asked; [`warming`] is true of the file from when it is asked. Each file had a thread of its own:
+/// as many as were imported at once, each reading its file, and a drive that does not answer held all of them. A place's
+/// threads do not wait for another place's files.
+pub(crate) fn find_fact_at(
+    path: &Path,
+    kind: &'static str,
+    find: fn(&Path),
+    place: String,
+) -> bool {
+    let Some(fact) = Fact::asked(path, kind, find) else {
+        return false;
+    };
+    let Some(fact) = fact else {
+        return true;
+    };
+    let mut places = PLACES.lock().unwrap_or_else(PoisonError::into_inner);
+    let at = places
+        .get_or_insert_with(HashMap::new)
+        .entry(place.clone())
+        .or_default();
+    at.waiting.push_back(fact);
+    if at.running >= PLACE_THREADS {
+        return true;
+    }
+    at.running += 1;
+    drop(places);
+    let from = place.clone();
+    let spawned = std::thread::Builder::new()
+        .name("media-fact-place".to_string())
+        .spawn(move || find_at(&from));
+    if spawned.is_err() {
+        // (None of its threads is left to find them: they are found no more.)
+        let mut places = PLACES.lock().unwrap_or_else(PoisonError::into_inner);
+        let left: Vec<Fact> = places
+            .as_mut()
+            .and_then(|places| places.get_mut(&place))
+            .map(|at| {
+                at.running = at.running.saturating_sub(1);
+                if at.running == 0 {
+                    at.waiting.drain(..).collect()
+                } else {
+                    Vec::new()
+                }
+            })
+            .unwrap_or_default();
+        drop(places);
+        for fact in &left {
+            fact_found(&fact.found);
+        }
+        return false;
+    }
+    true
+}
+
+/// M6.1663: the place of the file `path` for [`find_fact_at`]: its drive (`C:`) or network share (`\\server\share`), or
+/// elsewhere the device it is on; one place for a path that tells none.
+pub(crate) fn place_of(path: &Path) -> String {
+    use std::path::{Component, Prefix};
+    let Some(Component::Prefix(prefix)) = path.components().next() else {
+        return device_of(path);
+    };
+    match prefix.kind() {
+        Prefix::Disk(letter) | Prefix::VerbatimDisk(letter) => {
+            format!("{}:", char::from(letter.to_ascii_uppercase()))
+        }
+        Prefix::UNC(server, share) | Prefix::VerbatimUNC(server, share) => format!(
+            "\\\\{}\\{}",
+            server.to_string_lossy(),
+            share.to_string_lossy()
+        )
+        .to_lowercase(),
+        _ => prefix.as_os_str().to_string_lossy().to_lowercase(),
+    }
+}
+
+/// The device the file `path` is on, for [`place_of`].
+#[cfg(unix)]
+fn device_of(path: &Path) -> String {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(path).map_or_else(|_| String::new(), |file| format!("device {}", file.dev()))
+}
+
+/// The device the file `path` is on, for [`place_of`] (none told here).
+#[cfg(not(unix))]
+fn device_of(_path: &Path) -> String {
+    String::new()
+}
+
+/// M6.1663: the facts [`find_fact_at`] finds, by place.
+static PLACES: Mutex<Option<HashMap<String, Place>>> = Mutex::new(None);
+
+/// M6.1663: the facts of the files of a place ([`PLACES`]): those still to be found, and how many of its threads find them.
+#[derive(Default)]
+struct Place {
+    waiting: VecDeque<Fact>,
+    running: usize,
+}
+
+/// A thread of `place` ([`find_fact_at`]): finds its facts in their order until none is left.
+fn find_at(place: &str) {
+    loop {
+        let next = {
+            let mut places = PLACES.lock().unwrap_or_else(PoisonError::into_inner);
+            let Some(places) = places.as_mut() else {
+                return;
+            };
+            let Some(at) = places.get_mut(place) else {
+                return;
+            };
+            match at.waiting.pop_front() {
+                Some(fact) => fact,
+                None => {
+                    at.running = at.running.saturating_sub(1);
+                    if at.running == 0 {
+                        let _ = places.remove(place);
+                    }
+                    return;
+                }
+            }
+        };
+        next.find();
+    }
+}
+
+/// A fact to find ([`find_fact`], [`find_fact_at`]).
+struct Fact {
+    path: PathBuf,
+    found: (FileKey, &'static str),
+    find: fn(&Path),
+}
+
+impl Fact {
+    /// The fact `kind` of the file `path`, to find by `find`, noted as being found ([`FINDING`]): `Some(None)` when it is
+    /// being found already, `None` when there is nothing to find it of (no such file).
+    fn asked(path: &Path, kind: &'static str, find: fn(&Path)) -> Option<Option<Self>> {
+        let key = FileKey::of(path)?;
+        let found = (key, kind);
+        let mut finding = FINDING.lock().ok()?;
+        if !finding
+            .get_or_insert_with(HashSet::new)
+            .insert(found.clone())
+        {
+            return Some(None);
+        }
+        Some(Some(Self {
+            path: path.to_path_buf(),
+            found,
+            find,
+        }))
+    }
+
+    /// Finds it (a panic in it is caught), and notes that it is not being found any more.
+    fn find(self) {
+        slower_opens::wait(&self.path);
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (self.find)(&self.path)));
+        fact_found(&self.found);
+    }
 }
 
 /// M6.1503: whether the fact `kind` of `path` is being found ([`find_fact`]).
@@ -1375,6 +2173,46 @@ mod tests {
         slot, warming,
     };
     use std::collections::HashSet;
+
+    /// M6.1640: the first waits of [`super::FAILED_WAIT`] tests ask for, of the facts whose keys have the marks in them
+    /// ([`super::failed_waits_for_tests`]).
+    pub(super) static FAILED_WAITS: std::sync::Mutex<Vec<(String, std::time::Duration)>> =
+        std::sync::Mutex::new(Vec::new());
+
+    /// M6.1691: past their bytes, the indexes kept between runs go least lately used first: one written long ago and read
+    /// again now stays, and one written since and not read again goes. (The one read again went, as they went least
+    /// lately written first.) One read again within a day of when it was written is left as it is.
+    #[test]
+    fn an_index_read_again_stays_past_one_written_since() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let dir = disccraft_test_support::TempDir::new("index-trim")?;
+        let store = super::IndexFiles {
+            dir: dir.to_path_buf(),
+        };
+        let now = std::time::SystemTime::now();
+        let hour = std::time::Duration::from_secs(60 * 60);
+        let ages = [
+            ("read-again", hour * 72),
+            ("written-since", hour * 48),
+            ("newest", hour),
+        ];
+        for (key, age) in ages {
+            let file = dir.join(format!("{key}.idx"));
+            std::fs::write(&file, [7; 100])?;
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&file)?
+                .set_modified(now - age)?;
+        }
+        assert_eq!(store.load_index("read-again"), Some(vec![7; 100]));
+        assert_eq!(store.load_index("newest"), Some(vec![7; 100]));
+        store.trim_to(250);
+        let kept = ages.map(|(key, _)| dir.join(format!("{key}.idx")).is_file());
+        assert_eq!(kept, [true, false, true]);
+        let newest = std::fs::metadata(dir.join("newest.idx"))?.modified()?;
+        assert_eq!(newest, now - hour, "the newest, read again within a day");
+        Ok(())
+    }
 
     /// M6.1486: the files only asked what they are stay open, up to 64 and to the memory their tables may take; those whose
     /// pictures were read, up to 8. The least recently used go first, one wanted after the others, the last 8 and those being
@@ -1453,6 +2291,397 @@ mod tests {
         let key = FileKey::of(&good).unwrap();
         open_guarded(&key, || true);
         assert!(!warming(&good) && !refused_file(&key));
+    }
+
+    /// M6.1634: what is found of a file that cannot be read now (another program holds it) is not remembered between runs:
+    /// it was what is found of a file without what was asked, and it stayed for as long as the file did. It is kept while
+    /// the program runs (what asks for it does not find it out over and over), until the file can be read. So is what is
+    /// found of one that could not be opened as media in this run (held while [`warm`] opened it), until it is asked about
+    /// again ([`open_again`]).
+    #[cfg(windows)]
+    #[test]
+    fn what_is_found_of_a_file_that_cannot_be_read_is_not_remembered() {
+        use super::{
+            FACTS, fact, fact_key, fact_of, fact_of_the_file, remember, remember_of,
+            remember_of_the_file,
+        };
+        use std::os::windows::fs::OpenOptionsExt;
+        let unsure = |key: &str| FACTS.lock().unwrap().unsure.contains_key(key);
+        let dir = disccraft_test_support::TempDir::new("held-facts").unwrap();
+        let file = dir.path().join("held.mov");
+        std::fs::write(&file, b"held").unwrap();
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&file)
+            .unwrap();
+        assert!(std::fs::File::open(&file).is_err(), "not held");
+        remember("m1634 fact", &file, "0");
+        remember_of_the_file("m1634 whole", &file, "0");
+        let key = FileKey::of(&file).unwrap();
+        remember_of("m1634 of", &key, "0");
+        // Kept while it is held, not to be written.
+        let the_fact = fact_key("m1634 fact", &file).unwrap();
+        assert!(unsure(&the_fact));
+        assert_eq!(fact("m1634 fact", &file).as_deref(), Some("0"));
+        assert_eq!(fact_of_the_file("m1634 whole", &file).as_deref(), Some("0"));
+        assert_eq!(fact_of("m1634 of", &key).as_deref(), Some("0"));
+        // Held while it was opened as media: refused in this run, and what is found of it is not written.
+        open_guarded(&key, || false);
+        assert!(refused_file(&key));
+        drop(held);
+        assert_eq!(fact("m1634 fact", &file).as_deref(), Some("0"), "refused");
+        remember("m1634 other", &file, "0");
+        assert!(unsure(&fact_key("m1634 other", &file).unwrap()));
+        // Let go and asked about again: found out again, and remembered.
+        open_again(&file);
+        assert_eq!(fact("m1634 fact", &file), None);
+        assert_eq!(fact_of_the_file("m1634 whole", &file), None);
+        assert_eq!(fact_of("m1634 of", &key), None);
+        remember("m1634 fact", &file, "1");
+        remember_of_the_file("m1634 whole", &file, "1");
+        remember_of("m1634 of", &key, "1");
+        assert_eq!(fact("m1634 fact", &file).as_deref(), Some("1"));
+        assert_eq!(fact_of_the_file("m1634 whole", &file).as_deref(), Some("1"));
+        assert_eq!(fact_of("m1634 of", &key).as_deref(), Some("1"));
+        assert!(!unsure(&the_fact));
+        // The same value found once it can be read is written too.
+        remember("m1634 other", &file, "0");
+        assert!(!unsure(&fact_key("m1634 other", &file).unwrap()));
+    }
+
+    /// M6.1640: what is found of a file reading of which failed on the way in this run (the network went, the disk gave an
+    /// error) is not written to the facts' file, nor put in place of what was found of it before without a failure. It is
+    /// given for a while, then found out again; while readings fail meanwhile, after twice as long each time, else it is
+    /// given while the program runs. A file that changed is one reading of which did not fail.
+    #[test]
+    fn what_is_found_of_a_file_whose_reading_failed_is_not_written() {
+        use super::{doubt_for_tests, fact, failed_waits_for_tests, remember};
+        use std::io::Read;
+        use std::time::Duration;
+        let dir = disccraft_test_support::TempDir::new("m1640-cache").unwrap();
+        let file = dir.path().join("m1640-kept.mov");
+        std::fs::write(&file, [1u8; 64]).unwrap();
+        let fail = || {
+            crate::read_trouble::fail_reads_for_tests("m1640-kept", Some(0));
+            let mut reading = crate::read_trouble::open_file(&file).unwrap();
+            assert!(reading.read(&mut [0; 8]).is_err());
+            crate::read_trouble::fail_reads_for_tests("m1640-kept", None);
+        };
+        remember("m1640 sure", &file, "1");
+        assert!(crate::may_be_remembered(&file));
+        fail();
+        assert!(!crate::may_be_remembered(&file));
+        // Not in place of what was found before.
+        remember("m1640 sure", &file, "0");
+        assert_eq!(fact("m1640 sure", &file).as_deref(), Some("1"));
+        assert_eq!(doubt_for_tests("m1640 sure", &file), None);
+        // Given for a while, not written.
+        remember("m1640 failed", &file, "0");
+        assert_eq!(fact("m1640 failed", &file).as_deref(), Some("0"));
+        assert_eq!(
+            doubt_for_tests("m1640 failed", &file),
+            Some(("failed", super::FAILED_WAIT))
+        );
+        // Found out again once its time is up: after twice as long while readings fail, else kept.
+        failed_waits_for_tests("m1640 again", Duration::from_millis(1));
+        remember("m1640 again", &file, "0");
+        std::thread::sleep(Duration::from_millis(20));
+        assert_eq!(fact("m1640 again", &file), None);
+        fail();
+        remember("m1640 again", &file, "0");
+        assert_eq!(
+            doubt_for_tests("m1640 again", &file),
+            Some(("failed", Duration::from_millis(2)))
+        );
+        std::thread::sleep(Duration::from_millis(20));
+        assert_eq!(fact("m1640 again", &file), None);
+        remember("m1640 again", &file, "1");
+        assert_eq!(
+            doubt_for_tests("m1640 again", &file),
+            Some(("kept", Duration::from_millis(2)))
+        );
+        std::thread::sleep(Duration::from_millis(20));
+        assert_eq!(fact("m1640 again", &file).as_deref(), Some("1"));
+        // A failure on another thread (a reading ahead) counts as well.
+        let other = dir.path().join("m1640-ahead.mov");
+        std::fs::write(&other, [1u8; 64]).unwrap();
+        crate::read_trouble::fail_reads_for_tests("m1640-ahead", Some(16));
+        let reader = std::sync::Arc::new(crate::read_trouble::file_reader(&other).unwrap());
+        let ahead = std::sync::Arc::clone(&reader);
+        let read = std::thread::spawn(move || {
+            filmcraft_media::reader::ByteReader::read_at(&*ahead, 8, &mut [0; 16]).is_err()
+        });
+        assert!(read.join().unwrap());
+        crate::read_trouble::fail_reads_for_tests("m1640-ahead", None);
+        remember("m1640 failed", &other, "0");
+        assert_eq!(
+            doubt_for_tests("m1640 failed", &other).map(|(how, _)| how),
+            Some("failed")
+        );
+        // Once the file changes, what is found of it is written.
+        std::fs::write(&file, [2u8; 65]).unwrap();
+        assert!(crate::may_be_remembered(&file));
+        remember("m1640 failed", &file, "1");
+        assert_eq!(doubt_for_tests("m1640 failed", &file), None);
+    }
+
+    /// An MPEG-2 video stream of `pictures` grey pictures (NTSC), as a file holds it.
+    fn grey_stream(pictures: usize) -> Vec<u8> {
+        use disccraft_mpeg2venc::encoder::{Encoder, EncoderConfig, Format};
+        let mut encoder = Encoder::new(EncoderConfig {
+            standard: disccraft_mpeg2venc::Standard::Ntsc,
+            gop_size: 6,
+            bitrate: 4_000_000,
+            max_bitrate: 8_000_000,
+            wide: false,
+            format: Format::Sd,
+            pulldown: false,
+        })
+        .unwrap();
+        let frame = disccraft_mpeg2venc::Frame420 {
+            width: 720,
+            height: 480,
+            y: vec![100; 720 * 480],
+            cb: vec![128; 360 * 240],
+            cr: vec![128; 360 * 240],
+        };
+        let mut stream: Vec<u8> = (0..pictures)
+            .flat_map(|_| encoder.encode_frame(&frame).unwrap())
+            .collect();
+        stream.extend(encoder.finish());
+        stream
+    }
+
+    /// M6.1653: what was found of a file while its reading failed, once its time is up, is given as it was to a thread that
+    /// does not wait (the window's pass), which does not read the file for it: it read it again itself, each reading as long
+    /// as a network drive that is going takes for it. It is found out again on a thread of its own, and kept while the
+    /// program runs once its reading does not fail.
+    #[test]
+    fn what_was_found_while_reading_failed_is_found_again_off_the_windows_thread() {
+        use super::{doubt_for_tests, failed_waits_for_tests, looking_again_for_tests};
+        use crate::read_trouble::{
+            fail_reads_for_tests, troubled_reads_for_tests, troubled_reads_here_for_tests,
+        };
+        use std::io::Read;
+        use std::time::{Duration, Instant};
+        let dir = disccraft_test_support::TempDir::new("m1653-again").unwrap();
+        let file = dir.path().join("m1653-again.m2v");
+        std::fs::write(&file, grey_stream(6)).unwrap();
+        // Reading it failed on the way (the network went for a while): what is found of it now is given for a while.
+        fail_reads_for_tests("m1653-again", Some(0));
+        let mut reading = crate::read_trouble::open_file(&file).unwrap();
+        assert!(reading.read(&mut [0; 8]).is_err());
+        drop(reading);
+        fail_reads_for_tests("m1653-again", None);
+        failed_waits_for_tests("m1653-again", Duration::from_millis(1));
+        let probe = crate::probe_video(&file).unwrap();
+        let how = || doubt_for_tests("video", &file).map(|(how, _)| how);
+        assert_eq!(how(), Some("failed"));
+        std::thread::sleep(Duration::from_millis(20));
+        // Its time is up: the window's pass is given it as it was, without reading the file (its readings counted).
+        troubled_reads_for_tests("m1653-again", Duration::ZERO, Some(u64::MAX));
+        let read = troubled_reads_here_for_tests();
+        let given = {
+            let _pass = crate::NoWait::begin(true);
+            crate::probe_video(&file).map(|probe| probe.seconds)
+        };
+        let read = troubled_reads_here_for_tests() - read;
+        troubled_reads_for_tests("m1653-again", Duration::ZERO, None);
+        assert_eq!((given.ok(), read), (Some(probe.seconds), 0));
+        // Found out again on a thread of its own.
+        let began = Instant::now();
+        while looking_again_for_tests(&file) || how() != Some("kept") {
+            assert!(
+                began.elapsed() < disccraft_test_support::LONGEST_WAIT,
+                "{:?}",
+                how()
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        close_media(&file);
+    }
+
+    /// M6.1660: a file that could not be opened as media because its reading failed (a network drive that went while it was
+    /// opened) is opened again in a while, once it can be read, and told as opened again: it stayed one that cannot be opened
+    /// for as long as DiscCraft ran. One that is no media is refused again, and not opened again after that; one chosen
+    /// again ([`open_again`]) is opened when it is asked for.
+    #[test]
+    fn a_file_whose_reading_failed_is_opened_again_once_it_reads() {
+        use crate::read_trouble::fail_reads_for_tests;
+        use std::time::{Duration, Instant};
+        let mark = "opened-again-once-read";
+        let dir = disccraft_test_support::TempDir::new(mark).unwrap();
+        let (file, none) = (
+            dir.path().join(format!("{mark}.m2v")),
+            dir.path().join(format!("{mark}-none.mpg")),
+        );
+        std::fs::write(&file, grey_stream(6)).unwrap();
+        std::fs::write(&none, vec![0x5a_u8; 64 * 1024]).unwrap();
+        let until = |done: &dyn Fn() -> bool| {
+            let began = Instant::now();
+            while !done() {
+                assert!(began.elapsed() < disccraft_test_support::LONGEST_WAIT);
+                let _ = super::open_again_when_due(&|path| path.to_string_lossy().contains(mark));
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        super::again_waits_for_tests(mark, Some(Duration::from_millis(50)));
+        fail_reads_for_tests(mark, Some(0));
+        super::warm(&file);
+        super::warm(&none);
+        until(&|| !warming(&file) && !warming(&none));
+        let (key, none_key) = (FileKey::of(&file).unwrap(), FileKey::of(&none).unwrap());
+        let refused_now = (refused_file(&key), refused_file(&none_key));
+        fail_reads_for_tests(mark, None);
+        let again = |key: &FileKey| {
+            super::REFUSED
+                .lock()
+                .unwrap()
+                .as_ref()
+                .and_then(|refused| refused.get(key).copied())
+        };
+        until(&|| !refused_file(&key) && !warming(&file));
+        let mine = |told: &mut super::OpenedAgainTold| {
+            let opened = super::opened_again(told).into_iter();
+            opened
+                .filter(|path| path.to_string_lossy().contains(mark))
+                .collect::<Vec<_>>()
+        };
+        let opened = mine(&mut super::OpenedAgainTold::default());
+        // The one that is no media, read whole: refused for good.
+        until(&|| again(&none_key).is_some_and(|again| again.is_none()) && !warming(&none));
+        let probe = crate::probe_video(&file).map(|probe| probe.width);
+        super::again_waits_for_tests(mark, None);
+        assert_eq!(refused_now, (true, true), "while they could not be read");
+        assert_eq!(opened, vec![std::path::absolute(&file).unwrap()]);
+        assert_eq!(probe.ok(), Some(720));
+        assert!(refused_file(&none_key));
+        let mut told = super::OpenedAgainTold::default();
+        assert_eq!(mine(&mut told), opened, "told to another who asks");
+        assert!(mine(&mut told).is_empty(), "told once");
+        // Chosen again: asked about anew.
+        open_again(&none);
+        assert!(!refused_file(&none_key));
+        close_media(&file);
+    }
+
+    /// M6.1666: only the files the window wants (those of its project) are opened again in a while, and only while one of those
+    /// is being opened again is it to look again in a moment (M6.1667): one of a project closed since, being opened again on a
+    /// drive that does not answer, had it drawn again every quarter of a second for as long as that went on.
+    #[test]
+    fn only_the_files_wanted_are_opened_again_and_looked_at_soon() {
+        use crate::read_trouble::fail_reads_for_tests;
+        use std::time::{Duration, Instant};
+        let mark = "opened-again-if-wanted";
+        let dir = disccraft_test_support::TempDir::new(mark).unwrap();
+        let file = dir.path().join(format!("{mark}.m2v"));
+        std::fs::write(&file, grey_stream(6)).unwrap();
+        let ours = |path: &std::path::Path| path.to_string_lossy().contains(mark);
+        let being_opened = || {
+            let opening = super::OPENING_AGAIN.lock().unwrap();
+            opening.iter().any(|path| ours(path))
+        };
+        let until = |done: &dyn Fn() -> bool, wanted: &dyn Fn(&std::path::Path) -> bool| {
+            let began = Instant::now();
+            while !done() {
+                assert!(began.elapsed() < disccraft_test_support::LONGEST_WAIT);
+                let _ = super::open_again_when_due(wanted);
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        // (Long enough to tell the next time from the moment.)
+        super::again_waits_for_tests(mark, Some(Duration::from_secs(1)));
+        fail_reads_for_tests(mark, Some(0));
+        super::warm(&file);
+        until(&|| !warming(&file), &|_| false);
+        fail_reads_for_tests(mark, None);
+        // Its opening again does not end (a drive that does not answer).
+        crate::slow_opens_for_tests(mark, Duration::from_secs(60));
+        let began = Instant::now();
+        while began.elapsed() < Duration::from_millis(1500) {
+            let _ = super::open_again_when_due(&|_| false);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let not_wanted = (being_opened(), super::open_again_when_due(&|_| false));
+        until(&being_opened, &ours);
+        let wanted = super::open_again_when_due(&ours);
+        let other = super::open_again_when_due(&|_| false);
+        crate::slow_opens_for_tests(mark, Duration::ZERO);
+        until(&|| !warming(&file), &|_| false);
+        super::again_waits_for_tests(mark, None);
+        close_media(&file);
+        assert_eq!(not_wanted, (false, None), "not wanted");
+        let soon = Duration::from_millis(250);
+        assert!(wanted.is_some_and(|wanted| wanted <= soon), "{wanted:?}");
+        assert_eq!(other, None, "another's");
+    }
+
+    /// M6.1667: each who asks what was opened again (each window of a program of several, as tests are) is told of it once:
+    /// the first to ask took it all. A file is kept once, by the last time it was opened again, and at most
+    /// [`super::MOST_OPENED_AGAIN`] of them.
+    #[test]
+    fn each_who_asks_is_told_of_the_files_opened_again() {
+        let file = std::path::PathBuf::from("told-to-each-who-asks.m2v");
+        let mine = |told: &mut super::OpenedAgainTold| {
+            let opened = super::opened_again(told).into_iter();
+            opened.filter(|path| *path == file).count()
+        };
+        let (mut first, mut second) = Default::default();
+        let _ = (
+            super::opened_again(&mut first),
+            super::opened_again(&mut second),
+        );
+        super::OPENED_AGAIN.lock().unwrap().note(file.clone());
+        let told = (mine(&mut first), mine(&mut second), mine(&mut first));
+        assert_eq!(told, (1, 1, 0), "the first, the second, the first again");
+        let mut kept = super::OpenedAgain {
+            last: 0,
+            files: Vec::new(),
+        };
+        for at in 0..super::MOST_OPENED_AGAIN + 10 {
+            kept.note(std::path::PathBuf::from(format!("{at}.m2v")));
+            kept.note(file.clone());
+        }
+        let last = kept.files.last().map(|(at, path)| (*at, path.clone()));
+        let length = kept.files.len();
+        let first_kept = kept.files.first().map(|(_, path)| path.clone());
+        assert_eq!(
+            (length, last),
+            (super::MOST_OPENED_AGAIN, Some((kept.last, file)))
+        );
+        assert_eq!(first_kept, Some(std::path::PathBuf::from("11.m2v")));
+    }
+
+    /// M6.1653: a file found not to open as media is not read again by a thread that does not wait (the window's pass) to be
+    /// probed: the edits of a timeline of it read its head on the window's thread (8 times for a chapter and a trim). A
+    /// thread that waits asks as before (M6.1660: and finds what it asks of the file's head kept since it was opened, so it
+    /// reads nothing of it either).
+    #[test]
+    fn a_file_that_does_not_open_is_not_read_again_on_the_windows_thread() {
+        use crate::read_trouble::{troubled_reads_for_tests, troubled_reads_here_for_tests};
+        use std::time::Duration;
+        let dir = disccraft_test_support::TempDir::new("m1653-refused").unwrap();
+        let file = dir.path().join("m1653-refused.mpg");
+        std::fs::write(&file, vec![0x5a_u8; 64 * 1024]).unwrap();
+        super::warm(&file);
+        let began = std::time::Instant::now();
+        while warming(&file) {
+            assert!(began.elapsed() < disccraft_test_support::LONGEST_WAIT);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(refused_file(&FileKey::of(&file).unwrap()));
+        troubled_reads_for_tests("m1653-refused", Duration::ZERO, Some(u64::MAX));
+        let probed = |waits: bool| {
+            let read = troubled_reads_here_for_tests();
+            let _pass = crate::NoWait::begin(!waits);
+            let probe = crate::probe_video(&file);
+            (probe.is_ok(), troubled_reads_here_for_tests() - read)
+        };
+        let (window, waiting) = (probed(false), probed(true));
+        troubled_reads_for_tests("m1653-refused", Duration::ZERO, None);
+        assert_eq!(window, (false, 0), "the window's");
+        assert!(!waiting.0, "{waiting:?}");
     }
 
     /// M6.1431: a file a Blu-ray's playlist told the length of (a damaged clip) that does not open is not waited for: its
@@ -1651,5 +2880,86 @@ mod tests {
         assert!(!super::is_a_file(&file));
         drop(look);
         assert!(super::is_a_file(&file));
+    }
+
+    /// M6.1663: the facts of a place's files (a drive's) are found a few at a time, in their order, and a place whose files
+    /// are not answered does not hold another's. Each file had a thread of its own: as many reading at once as there were
+    /// files imported.
+    #[test]
+    fn the_facts_of_a_places_files_are_found_a_few_at_a_time() {
+        use super::{PLACE_THREADS, PLACES, find_fact_at, finding};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::{Duration, Instant};
+        static HOLD: AtomicBool = AtomicBool::new(true);
+        /// Found once the test lets it (of the held files): a drive that does not answer.
+        fn found(path: &std::path::Path) {
+            let held = path
+                .file_name()
+                .is_some_and(|name| name.to_string_lossy().starts_with("held"));
+            let began = Instant::now();
+            while held
+                && HOLD.load(Ordering::Relaxed)
+                && began.elapsed() < disccraft_test_support::LONGEST_WAIT
+            {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        let mark = "places-a-few-at-a-time";
+        let dir = disccraft_test_support::TempDir::new(mark).unwrap();
+        let files = |name: &str, count: usize| -> Vec<std::path::PathBuf> {
+            (0..count)
+                .map(|n| {
+                    let file = dir.path().join(format!("{name}-{n}.m2v"));
+                    std::fs::write(&file, b"m1663").unwrap();
+                    file
+                })
+                .collect()
+        };
+        let (held, other) = (files("held", 3 * PLACE_THREADS), files("other", 3));
+        let kind = "m1663 place";
+        let place = |name: &str| format!("{mark} {name}");
+        for file in &held {
+            assert!(find_fact_at(file, kind, found, place("held")));
+        }
+        for file in &other {
+            assert!(find_fact_at(file, kind, found, place("other")));
+        }
+        let counts = |name: &str| {
+            let places = PLACES.lock().unwrap();
+            let at = places.as_ref().and_then(|places| places.get(&place(name)));
+            at.map_or((0, 0), |at| (at.running, at.waiting.len()))
+        };
+        let until = |done: &dyn Fn() -> bool, wait: Duration| {
+            let began = Instant::now();
+            while !done() && began.elapsed() < wait {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            done()
+        };
+        let others = until(
+            &|| !other.iter().any(|file| finding(file, kind)),
+            disccraft_test_support::LONGEST_WAIT,
+        );
+        let expected = (PLACE_THREADS, held.len() - PLACE_THREADS);
+        let _ = until(&|| counts("held") == expected, Duration::from_secs(10));
+        let held_counts = counts("held");
+        let still = held.iter().filter(|file| finding(file, kind)).count();
+        HOLD.store(false, Ordering::Relaxed);
+        let ended = until(
+            &|| !held.iter().any(|file| finding(file, kind)) && counts("held") == (0, 0),
+            disccraft_test_support::LONGEST_WAIT,
+        );
+        assert!(others, "the other place's, while the held ones wait");
+        assert_eq!(
+            still,
+            held.len(),
+            "being found (warming), also those waiting"
+        );
+        assert_eq!(
+            held_counts, expected,
+            "threads, and the files waiting for them"
+        );
+        assert!(ended, "all found, and its threads ended");
+        assert_eq!(counts("other"), (0, 0));
     }
 }

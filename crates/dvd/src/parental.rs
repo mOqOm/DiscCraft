@@ -8,7 +8,7 @@ use std::path::Path;
 
 use disccraft_ifo::ParentalTable;
 use disccraft_project::{
-    AudioClip, AudioTrack, Chapter, DiscKind, ParentalVariant, Project, Timeline,
+    AudioClip, AudioTrack, Chapter, ClipTrim, DiscKind, ParentalVariant, Project, Timeline,
 };
 
 use crate::DvdError;
@@ -35,22 +35,67 @@ pub(crate) fn has_parental_blocks(project: &Project) -> bool {
 }
 
 /// `timeline` with its parental chapters' alternatives as clips behind its own (M6.868), for what the disc has room for:
-/// [`extended_timeline`] without a look into the files. `None` when it has none.
+/// [`extended_timeline`] without a look into the files (but for their lengths and whether they have sound). M6.1647: with
+/// their sound too ([`with_alternative_sounds`]): the estimate of a DVD's 10-second title with a 6-second alternative was
+/// 1.4 % less than the disc. `None` when it has none.
 pub(crate) fn with_alternatives(project: &Project, timeline: &Timeline) -> Option<Timeline> {
-    if project.settings.kind != DiscKind::Dvd || timeline.parental_variants().is_empty() {
-        return None;
-    }
-    let mut extended = timeline.clone();
+    let mut extended = with_alternative_sounds(project, timeline)?;
     let alternatives = timeline.parental_chapters.iter();
     extended
         .more_video
         .extend(alternatives.map(|parental| parental.alternative));
+    Some(extended)
+}
+
+/// M6.1647: `timeline` without its parental chapters, with the sound of its title as a DVD's build makes it when its
+/// chapters have parental alternatives ([`extended_timeline`]): each alternative's own sound after the title's on its first
+/// audio track (its video's own sound when it has none), from the end of the title's video and the black after it
+/// ([`crate::black_after_video`]) and the alternatives before it, as long as their videos. (M6.1639 counted the room of the
+/// cache for it so; the estimate counted no sound of the alternatives.) `None` for a timeline without them, and a
+/// Blu-ray's (its versions are titles of their own); without the alternatives' sound when a video's length cannot be
+/// read.
+pub(crate) fn with_alternative_sounds(project: &Project, timeline: &Timeline) -> Option<Timeline> {
+    if project.settings.kind != DiscKind::Dvd || timeline.parental_variants().is_empty() {
+        return None;
+    }
+    let sounds = |asset| {
+        let found = project.assets.get(&asset);
+        found.is_some_and(|found| {
+            disccraft_transcode::probe_video(&found.media_file()).is_ok_and(|video| video.has_audio)
+        })
+    };
+    let mut extended = timeline.clone();
     extended.parental_chapters.clear();
-    let sounds =
-        |path: &Path| disccraft_transcode::probe_video(path).is_ok_and(|video| video.has_audio);
-    let video = project.assets.get(&timeline.video);
-    if extended.audio.is_empty() && video.is_some_and(|video| sounds(&video.media_file())) {
+    if extended.audio.is_empty() && sounds(timeline.video) {
         extended.audio.push(AudioTrack::of(timeline.video));
+    }
+    let frames = |video| crate::prepare::clip_length(project, video, ClipTrim::default());
+    let video =
+        crate::prepare::video_end_frame(project, timeline).and_then(|end| u32::try_from(end).ok());
+    let Some(video) = video else {
+        return Some(extended);
+    };
+    let mut start = crate::black_after_video(project, timeline).map_or(video, |(_, end)| end);
+    let mut clips = Vec::new();
+    for parental in &timeline.parental_chapters {
+        let Some(length) =
+            frames(parental.alternative).and_then(|length| u32::try_from(length).ok())
+        else {
+            return Some(extended);
+        };
+        if sounds(parental.alternative) {
+            clips.push(AudioClip {
+                asset: parental.alternative,
+                start,
+                trim_start: 0,
+                trim_end: None,
+                end_gap: 0,
+            });
+        }
+        start = start.saturating_add(length);
+    }
+    if let Some(track) = extended.audio.first_mut() {
+        track.more.extend(clips);
     }
     Some(extended)
 }

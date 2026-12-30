@@ -803,7 +803,8 @@ impl CutPoints {
 /// has not been changed for a month goes (M6.630).
 #[must_use]
 pub fn cut_index_dir() -> std::path::PathBuf {
-    let dir = disccraft_project::temporary_folder().join("disccraft-cut-index");
+    let dir =
+        disccraft_project::temporary_folder().join(disccraft_transcode::temp_cache::CUT_INDEX);
     disccraft_transcode::temp_cache::tidy(&dir);
     dir
 }

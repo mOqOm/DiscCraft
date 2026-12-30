@@ -25,7 +25,6 @@
 //! - In H.264 the same: slices of another picture after its own ([`h264_sps::is_of_one_picture`]).
 
 use std::collections::HashMap;
-use std::fs;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
@@ -71,7 +70,7 @@ fn video(file: &File) -> Option<usize> {
 /// recording ends with a whole picture.
 pub(crate) fn cuts(
     path: &Path,
-    source: &fs::File,
+    source: &crate::read_trouble::ReadFile,
     file: &File,
     joints: &[usize],
 ) -> Option<(usize, Vec<Cut>)> {
@@ -159,7 +158,7 @@ pub(crate) fn cuts(
 /// then where the recordings after the first start without them.
 pub(crate) fn take_out(
     path: &Path,
-    source: &fs::File,
+    source: &crate::read_trouble::ReadFile,
     file: &mut File,
     joints: &mut [usize],
 ) -> bool {
@@ -196,7 +195,7 @@ pub fn ends_in_a_picture(path: &Path) -> bool {
         return known == "1";
     }
     let cut = crate::ts_index::is_cut(path)
-        && crate::ts_index::open(path).is_some_and(|(_, file)| stops_readers(&file));
+        && crate::ts_index::opened(path).is_some_and(|(_, file)| stops_readers(&file));
     crate::media_cache::remember(FACT, path, if cut { "1" } else { "0" });
     cut
 }
@@ -205,7 +204,7 @@ pub fn ends_in_a_picture(path: &Path) -> bool {
 /// decoder passes over damage.)
 pub(crate) fn is_cut_for_readers(path: &Path, file: &File) -> bool {
     stops_readers(file)
-        && fs::File::open(path).is_ok_and(|source| {
+        && crate::read_trouble::open_file(path).is_ok_and(|source| {
             let joints = video(file)
                 .and_then(|stream| file.streams.get(stream))
                 .map_or_else(Vec::new, |stream| crate::ts_clock::joints_of(&stream.units));
@@ -529,7 +528,7 @@ fn is_a_first_field(count: usize, read: &dyn Fn(usize) -> Option<Vec<u8>>) -> bo
 fn packet_ends(path: &Path, file: &File, stream: usize, joints: usize) -> Vec<End> {
     let id = file.streams.get(stream).map(|stream| stream.id);
     if let Some(StreamId::Ps { stream_id, .. }) = id {
-        let is_cut = fs::File::open(path)
+        let is_cut = crate::read_trouble::open_file(path)
             .is_ok_and(|mut input| crate::pack_ends::stops_in_video(&mut input, stream_id));
         let mut ends = vec![End::Whole; joints];
         ends.push(if is_cut { End::Cut } else { End::Whole });
@@ -538,7 +537,7 @@ fn packet_ends(path: &Path, file: &File, stream: usize, joints: usize) -> Vec<En
     let (Format::Ts { packet_size, .. }, Some(StreamId::Pid(pid))) = (file.format, id) else {
         return Vec::new();
     };
-    let Ok(mut input) = fs::File::open(path) else {
+    let Ok(mut input) = crate::read_trouble::open_file(path) else {
         return Vec::new();
     };
     if joints == 0 {

@@ -19,11 +19,13 @@ mod instructions;
 const STEP_LIMIT: u32 = 10_000;
 
 /// UOP10: the Title (menu call: title) key.
-const UOP_TITLE_MENU: u32 = 1 << 10;
+const UOP_TITLE_MENU: u32 = 10;
 /// UOP11: the Menu (menu call: root) key.
-const UOP_ROOT_MENU: u32 = 1 << 11;
+const UOP_ROOT_MENU: u32 = 11;
+/// UOP16: going back to the title from a menu.
+const UOP_RESUME: u32 = 16;
 /// UOP17: selecting or activating a button.
-const UOP_BUTTON_SELECT: u32 = 1 << 17;
+const UOP_BUTTON_SELECT: u32 = 17;
 
 /// Current VM location.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -172,6 +174,9 @@ pub struct Registers {
     /// The title and chapter the MENU (or TITLE) key was pressed in: the player's resume information, which RSM
     /// and the MENU key in a menu go back to (M6.533: a preview lost it between key presses, so neither worked).
     pub resume: Option<(u8, u16)>,
+    /// M6.1659: the menu (its PGCN and button) the Title key was pressed in on a Blu-ray, which RSM goes back to when there
+    /// is no title in [`Registers::resume`]. A DVD player keeps none: only the preview of a Blu-ray project sets it.
+    pub resume_menu: Option<(u16, u8)>,
 }
 
 impl Default for Registers {
@@ -187,6 +192,7 @@ impl Default for Registers {
             gprm: [0; 16],
             sprm,
             resume: None,
+            resume_menu: None,
         }
     }
 }
@@ -205,6 +211,8 @@ pub struct Vm<'a> {
     /// The title and chapter the MENU or TITLE key was pressed in, for the MENU key to go back to from a menu
     /// (the player's resume).
     resume: Option<(u8, u16)>,
+    /// [`Registers::resume_menu`].
+    resume_menu: Option<(u16, u8)>,
     /// Whether the viewer lets the disc raise the parental level when it asks (`SetTmpPML`).
     parental_accept: bool,
     /// The chapter a title entered by `JumpVTS_PTT` starts at, once its pre commands have run.
@@ -251,6 +259,7 @@ impl<'a> Vm<'a> {
             context: Context::FirstPlay,
             ip: 0,
             resume: registers.resume,
+            resume_menu: registers.resume_menu,
             parental_accept: true,
             start_chapter: None,
             menu_start: None,
@@ -315,15 +324,21 @@ impl<'a> Vm<'a> {
         vm.gprm = registers.gprm;
         vm.sprm = registers.sprm;
         vm.resume = registers.resume;
+        vm.resume_menu = registers.resume_menu;
         Ok(vm)
     }
 
     /// The general and system registers.
     pub fn registers(&self) -> Registers {
+        let mut sprm = self.sprm;
+        if let (Some(slot), Some(value)) = (sprm.get_mut(8), self.shown_button_value()) {
+            *slot = value;
+        }
         Registers {
             gprm: self.gprm,
-            sprm: self.sprm,
+            sprm,
             resume: self.resume,
+            resume_menu: self.resume_menu,
         }
     }
 
@@ -494,12 +509,25 @@ impl<'a> Vm<'a> {
     /// Arrow keys move the menu selection by the adjacency table. Enter runs the
     /// selected button command.
     pub fn press(&mut self, key: Key) -> Result<&Location, VmError> {
+        // A menu that prohibits selecting buttons ignores the arrows and Enter.
+        if MenuRef::shown(self.location).is_some() && self.prohibits(UOP_BUTTON_SELECT) {
+            return Ok(&self.location);
+        }
+        self.press_over_title(key)
+    }
+
+    /// [`Vm::press`] in a Blu-ray's pop-up menu (M6.1659): what is prohibited over a title is the title's to say, not the
+    /// menu's (the disc has no place for the pop-up menu's own).
+    ///
+    /// # Errors
+    ///
+    /// As [`Vm::press`].
+    pub fn press_over_title(&mut self, key: Key) -> Result<&Location, VmError> {
         let Some((menu, button)) = MenuRef::shown(self.location) else {
             return Err(invalid("not in a menu"));
         };
-        // A menu that prohibits selecting buttons ignores the arrows and Enter, and so does one without buttons (M6.1375).
-        let model = self.menu_model(menu)?;
-        if model.prohibited_ops & UOP_BUTTON_SELECT != 0 || model.buttons.is_empty() {
+        // Nothing happens in a menu without buttons (M6.1375).
+        if self.menu_model(menu)?.buttons.is_empty() {
             return Ok(&self.location);
         }
 
@@ -528,9 +556,21 @@ impl<'a> Vm<'a> {
             && button == target
             && self.button_model(menu, button)?.auto_action
         {
-            return self.press(Key::Enter);
+            return self.press_over_title(Key::Enter);
         }
         Ok(&self.location)
+    }
+
+    /// Whether the title playing or the menu on screen prohibits the user operation UOP`operation` (M6.1657).
+    pub fn prohibits(&self, operation: u32) -> bool {
+        let prohibited = match (self.location, MenuRef::shown(self.location)) {
+            (Location::Title { title, .. }, _) => {
+                self.title_model(title).map(|title| title.prohibited_ops)
+            }
+            (_, Some((menu, _))) => self.menu_model(menu).map(|menu| menu.prohibited_ops),
+            _ => return false,
+        };
+        prohibited.is_ok_and(|ops| ops & 1_u32.checked_shl(operation).unwrap_or(0) != 0)
     }
 
     /// Press the remote's MENU key. During a title this runs the title set's root menu: DiscCraft's jumps to the
@@ -539,18 +579,22 @@ impl<'a> Vm<'a> {
     pub fn menu_key(&mut self) -> Result<&Location, VmError> {
         let Location::Title { title, chapter } = self.location else {
             // In a menu the key goes back to the title it was pressed in (Encore CS6's preview and players:
-            // resume). Nothing to go back to: nothing happens.
+            // resume). Nothing to go back to: nothing happens; nor where the menu prohibits it (M6.1659).
+            if self.prohibits(UOP_RESUME) {
+                return Ok(&self.location);
+            }
             let resume = self.resume.take();
             if MenuRef::shown(self.location).is_some()
                 && let Some((title, chapter)) = resume
             {
+                self.remember_button();
                 self.highlight = None;
                 self.location = Location::Title { title, chapter };
             }
             return Ok(&self.location);
         };
         let model = self.title_model(title)?;
-        if model.prohibited_ops & UOP_ROOT_MENU != 0 {
+        if self.prohibits(UOP_ROOT_MENU) {
             return Ok(&self.location);
         }
         let sets = &self.model.title_sets;
@@ -583,6 +627,59 @@ impl<'a> Vm<'a> {
         Ok(&self.location)
     }
 
+    /// M6.1680: the remote's MENU key as a player plays the disc (the preview of a built DVD), where it is not
+    /// [`Self::menu_key`] (Encore CS6's project preview, which DiscCraft's follows): in a menu it calls the root menu of a
+    /// title set, as VLC (libdvdnav) does with DiscCraft's discs and Encore's (docs/encore-behavior.md 9.154, 9.155,
+    /// 9.156): in a title set's menu (VTSM), that set's; in a menu of the disc (VMGM), that of the set of the title played
+    /// last (SPRM4), which on DiscCraft's discs runs that title's remote menu ([`TitleModel::menu_remote`]). Before any
+    /// title has played (the first play's menu) that is title 1, as with VLC (9.156; the VM's own SPRM4 starts at 0 and
+    /// stays so). Without a root menu there, or where the menu prohibits it, nothing happens and the menu plays on. The
+    /// player's resume information stays. In a title, and when stopped, as [`Self::menu_key`].
+    pub fn menu_key_on_the_disc(&mut self) -> Result<&Location, VmError> {
+        let (vts, title) = match self.location {
+            Location::Title { .. } | Location::Stopped => return self.menu_key(),
+            Location::VtsMenu { vts, .. } => (vts, None),
+            Location::Menu { .. } => {
+                let last = self
+                    .sprm
+                    .get(4)
+                    .and_then(|title| u8::try_from(*title).ok())
+                    .map(|title| title.max(1))
+                    .filter(|title| self.title_model(*title).is_ok());
+                let Some(title) = last else {
+                    return Ok(&self.location);
+                };
+                (self.vts_of_title(title).unwrap_or(0), Some(title))
+            }
+        };
+        if self.prohibits(UOP_ROOT_MENU) {
+            return Ok(&self.location);
+        }
+        let sets_have_menus = !self.model.title_sets.iter().all(|set| set.menus.is_empty());
+        if sets_have_menus {
+            let Some(pgcn) = self.title_set(vts).ok().and_then(TitleSetModel::root) else {
+                return Ok(&self.location);
+            };
+            self.steps = 0;
+            self.enter_menu(MenuRef { vts, pgcn })?;
+        } else {
+            let Some(title) = title.filter(|title| {
+                self.title_model(*title)
+                    .is_ok_and(|model| !model.menu_remote.is_empty())
+            }) else {
+                return Ok(&self.location);
+            };
+            self.steps = 0;
+            // The button of the menu it leaves stays the player's (SPRM8), as when a menu links on.
+            self.remember_button();
+            self.highlight = None;
+            self.context = Context::RootMenu { title };
+            self.ip = 0;
+        }
+        self.run()?;
+        Ok(&self.location)
+    }
+
     /// Press the remote's TITLE key: go to the title menu, from a title or a menu. When the disc has no title
     /// menu, or playback has stopped, nothing happens.
     pub fn title_key(&mut self) -> Result<&Location, VmError> {
@@ -591,12 +688,7 @@ impl<'a> Vm<'a> {
             return Ok(&self.location);
         };
         // The title or menu on screen can prohibit the Title key.
-        let prohibited = match (self.location, MenuRef::shown(self.location)) {
-            (Location::Title { title, .. }, _) => self.title_model(title)?.prohibited_ops,
-            (_, Some((menu, _))) => self.menu_model(menu)?.prohibited_ops,
-            _ => 0,
-        };
-        if prohibited & UOP_TITLE_MENU != 0 {
+        if self.prohibits(UOP_TITLE_MENU) {
             return Ok(&self.location);
         }
         if let Location::Title { title, chapter } = self.location {
@@ -979,6 +1071,7 @@ impl<'a> Vm<'a> {
     /// Run `menu`'s PGC from its pre commands, keeping the highlighted button (a link within the domain: SPRM8 stays).
     fn link_menu(&mut self, menu: MenuRef) -> Result<(), VmError> {
         self.menu_model(menu)?;
+        self.remember_button();
         self.context = Context::Menu {
             menu,
             phase: Phase::Pre,
@@ -989,6 +1082,7 @@ impl<'a> Vm<'a> {
 
     fn enter_title(&mut self, title: u8) -> Result<(), VmError> {
         self.title_model(title)?;
+        self.remember_button();
         self.context = Context::Title {
             title,
             phase: Phase::Pre,
@@ -1074,8 +1168,25 @@ impl<'a> Vm<'a> {
         Ok(())
     }
 
+    /// The button the menu on screen shows, as SPRM8 holds it (button number × 1024); `None` where no menu with buttons
+    /// is on screen.
+    fn shown_button_value(&self) -> Option<u16> {
+        MenuRef::shown(self.location)
+            .map(|(_, button)| button & 0x3F)
+            .filter(|button| *button != 0)
+            .map(|button| u16::from(button) << 10)
+    }
+
+    /// M6.1670: SPRM8 keeps the button the menu on screen shows when the VM leaves it (for a title, or another PGC), as
+    /// a player's does: a disc reads it after the title (DiscCraft's Return to Last Menu on a DVD, as Encore CS6's).
+    fn remember_button(&mut self) {
+        if let (Some(value), Some(slot)) = (self.shown_button_value(), self.sprm.get_mut(8)) {
+            *slot = value;
+        }
+    }
+
     /// The value of register `r` as an instruction names one: GPRM 0 to 15, SPRM 0 to 23 as `0x80 + n` (SPRM8, the
-    /// highlighted button, from the menu on screen).
+    /// highlighted button, from the menu on screen, else the one the last menu showed).
     fn register(&self, r: u8) -> Result<u16, VmError> {
         match r {
             0..=15 => self.gprm_value(r),
@@ -1084,8 +1195,14 @@ impl<'a> Vm<'a> {
                     .highlight
                     .or_else(|| MenuRef::shown(self.location).map(|(_, button)| button))
                     .filter(|button| *button != 0)
-                    .unwrap_or(1);
-                Ok(u16::from(button & 0x3F) << 10)
+                    .map(|button| u16::from(button & 0x3F) << 10);
+                // M6.1670: else the button the last menu showed, which the player keeps (SPRM8) while a title plays.
+                let kept = self
+                    .sprm
+                    .get(8)
+                    .copied()
+                    .filter(|value| (*value >> 10) & 0x3F != 0);
+                Ok(button.or(kept).unwrap_or(1 << 10))
             }
             0x80..=0x97 => self
                 .sprm
@@ -1256,6 +1373,7 @@ mod tests {
         ];
 
         let titles = vec![TitleModel {
+            chapter_cells: Vec::new(),
             prohibited_ops: 0,
             pre: vec![
                 [0x61, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00],
@@ -1493,6 +1611,109 @@ mod tests {
         Ok(())
     }
 
+    /// M6.1670: SPRM8 keeps the button the last menu showed while a title plays, also between key presses, as a
+    /// player's does: a menu the title's MENU key goes to reads it (DiscCraft's Return to Last Menu on a DVD, as Encore
+    /// CS6's). Before, it read button 1 there.
+    #[test]
+    fn sprm8_keeps_the_button_of_the_last_menu() -> Result<(), VmError> {
+        let mut model = test_model();
+        if let Some(menu) = model.vmgm.first_mut() {
+            for button in &mut menu.buttons {
+                // JumpTT 1.
+                button.command = [0x30, 0x02, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00];
+            }
+        }
+        if let Some(menu) = model.vmgm.get_mut(1) {
+            // GPRM5 = SPRM8; LinkPGCN 1.
+            menu.pre = vec![
+                [0x61, 0x00, 0x00, 0x05, 0x00, 0x88, 0x00, 0x00],
+                [0x20, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01],
+            ];
+        }
+        if let Some(title) = model.titles.first_mut() {
+            title.pre = Vec::new();
+            // MENU: JumpSS VMGM pgcn 2.
+            title.menu_remote = vec![[0x30, 0x06, 0x00, 0x02, 0x00, 0xC0, 0x00, 0x00]];
+        }
+        for button in [2_u8, 3] {
+            let mut vm = Vm::restore(&model, Location::Menu { pgcn: 1, button })?;
+            let playing = *vm.press(Key::Enter)?;
+            assert!(
+                matches!(playing, Location::Title { title: 1, .. }),
+                "{playing:?}"
+            );
+            let registers = vm.registers();
+            assert_eq!(registers.sprm[8], u16::from(button) << 10);
+            let mut next = Vm::restore_with_registers(&model, playing, registers)?;
+            assert!(matches!(*next.menu_key()?, Location::Menu { pgcn: 1, .. }));
+            assert_eq!(next.registers().gprm[5], u16::from(button) << 10);
+        }
+        Ok(())
+    }
+
+    /// M6.1668: RSM after a title's `CallSS` goes where its resume cell says, as VLC plays a disc
+    /// (docs/encore-behavior.md 9.153): to the start of that cell's chapter (Encore CS6 writes cell 1: the title
+    /// again), and with 0 from a cell's command (a chapter's end action) to that cell's chapter, from the post commands
+    /// nowhere. It takes the place of where the MENU key was pressed. Before, the cell was not looked at: a chapter's
+    /// end action left the MENU key's place, and the title's end none.
+    #[test]
+    fn rsm_goes_back_to_the_resume_cell_of_the_call() -> Result<(), VmError> {
+        use crate::model::CellCommand;
+        let call = |cell: u8| [0x30, 0x08, 0x00, 0x01, cell, 0xC0, 0x00, 0x00];
+        let at = |chapter| Location::Title { title: 1, chapter };
+        let mut found = Vec::new();
+        for (cell, chapter_end) in [
+            (1, true),
+            (0, true),
+            (3, true),
+            (4, true),
+            (1, false),
+            (0, false),
+        ] {
+            let mut model = test_model();
+            if let Some(menu) = model.vmgm.first_mut() {
+                for button in &mut menu.buttons {
+                    button.command = [0x20, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10];
+                }
+            }
+            if let Some(title) = model.titles.first_mut() {
+                // Chapter 1 is cell 1, chapter 2 cells 2 and 3 (the end action on cell 3), chapter 3 cell 4.
+                title.chapter_cells = vec![1, 2, 4];
+                title.post = vec![call(cell)];
+                title.cell_commands = vec![CellCommand {
+                    chapter: 2,
+                    command: call(cell),
+                }];
+            }
+            let mut vm = Vm::restore(&model, at(if chapter_end { 2 } else { 3 }))?;
+            // The MENU key was pressed in chapter 3 before.
+            vm.resume = Some((1, 3));
+            if chapter_end {
+                vm.end_chapter()?;
+            } else {
+                vm.finish_title()?;
+            }
+            let shown = matches!(vm.location(), Location::Menu { pgcn: 1, .. });
+            let back = match *vm.press(Key::Enter)? {
+                Location::Title { title: 1, chapter } => Some(chapter),
+                _ => None,
+            };
+            found.push((shown, back));
+        }
+        assert_eq!(
+            found,
+            [
+                (true, Some(1)),
+                (true, Some(2)),
+                (true, Some(2)),
+                (true, Some(3)),
+                (true, Some(1)),
+                (true, None),
+            ]
+        );
+        Ok(())
+    }
+
     #[test]
     fn menu_key_runs_the_root_menu() -> Result<(), VmError> {
         let model = test_model();
@@ -1530,6 +1751,105 @@ mod tests {
         };
         let mut vm = Vm::restore(&silent, playing)?;
         assert_eq!(*vm.menu_key()?, playing);
+        Ok(())
+    }
+
+    /// M6.1680: the MENU key as a player plays the disc, in the first play's menu before any title has played (SPRM4 is
+    /// 0, and stays so): title 1's root menu, as with VLC (docs/encore-behavior.md 9.156). Its remote menu enters menu 1
+    /// again, whose pre command sets GPRM2 once more. On a disc without titles nothing happens.
+    #[test]
+    fn the_menu_key_on_the_disc_before_any_title_is_title_1s() -> Result<(), VmError> {
+        let model = test_model();
+        let vm = Vm::start(&model)?;
+        let shown = *vm.location();
+        assert!(matches!(shown, Location::Menu { pgcn: 1, .. }));
+        let mut fresh = vm.registers();
+        fresh.gprm[2] = 0;
+        let mut first = Vm::restore_with_registers(&model, shown, fresh)?;
+        let looked = |vm: &Vm<'_>| (vm.registers().sprm[4], vm.registers().gprm[2]);
+        assert_eq!(looked(&first), (0, 0));
+        assert!(matches!(
+            *first.menu_key_on_the_disc()?,
+            Location::Menu { pgcn: 1, .. }
+        ));
+        assert_eq!(looked(&first), (0, 1));
+        let mut untitled = model.clone();
+        untitled.titles.clear();
+        let mut first = Vm::restore_with_registers(&untitled, shown, fresh)?;
+        assert_eq!(*first.menu_key_on_the_disc()?, shown);
+        assert_eq!(looked(&first), (0, 0));
+        Ok(())
+    }
+
+    /// M6.1680: the MENU key as a player plays the disc: in a menu of the disc, the root menu of the title played last
+    /// (DiscCraft's: its remote menu, which starts the menu again), where Encore's preview resumes the title; the resume
+    /// point stays. Nothing happens without a remote menu, or where the menu prohibits it. In a title set's menu, that
+    /// set's root menu; nothing in a set without one.
+    #[test]
+    fn the_menu_key_on_the_disc_calls_a_root_menu_in_a_menu_too() -> Result<(), VmError> {
+        let model = test_model();
+        let mut vm = Vm::start(&model)?;
+        let shown = *vm.location();
+        assert!(matches!(shown, Location::Menu { pgcn: 1, .. }));
+        let playing = *vm.press(Key::Enter)?;
+        assert_eq!(
+            playing,
+            Location::Title {
+                title: 1,
+                chapter: 1
+            }
+        );
+        assert!(matches!(*vm.menu_key()?, Location::Menu { pgcn: 1, .. }));
+        let registers = vm.registers();
+        assert!(matches!(
+            *vm.menu_key_on_the_disc()?,
+            Location::Menu { pgcn: 1, .. }
+        ));
+        assert_eq!(vm.registers().resume, Some((1, 1)));
+        // Encore's: back to the title.
+        let mut preview = Vm::restore_with_registers(&model, shown, registers)?;
+        assert_eq!(*preview.menu_key()?, playing);
+        assert_eq!(*vm.menu_key()?, playing);
+
+        // A title without a remote menu, and a menu that prohibits the root menu: the menu stays.
+        let mut silent = model.clone();
+        if let Some(title) = silent.titles.first_mut() {
+            title.menu_remote.clear();
+        }
+        let mut vm = Vm::restore_with_registers(&silent, shown, registers)?;
+        assert_eq!(*vm.menu_key_on_the_disc()?, shown);
+        let mut kept = model.clone();
+        if let Some(menu) = kept.vmgm.first_mut() {
+            menu.prohibited_ops = 1 << super::UOP_ROOT_MENU;
+        }
+        let mut vm = Vm::restore_with_registers(&kept, shown, registers)?;
+        assert_eq!(*vm.menu_key_on_the_disc()?, shown);
+
+        // A title set's menu: its set's root menu (GPRM15 is 0, so the root menu shows itself), where Encore's preview
+        // has nothing to resume.
+        let sets = title_set_disc();
+        let buttons = Location::VtsMenu {
+            vts: 1,
+            pgcn: 3,
+            button: 1,
+        };
+        let mut vm = Vm::restore(&sets, buttons)?;
+        assert!(matches!(
+            *vm.menu_key_on_the_disc()?,
+            Location::VtsMenu {
+                vts: 1,
+                pgcn: 1,
+                ..
+            }
+        ));
+        let mut preview = Vm::restore(&sets, buttons)?;
+        assert_eq!(*preview.menu_key()?, buttons);
+        let mut rootless = sets.clone();
+        if let Some(set) = rootless.title_sets.first_mut() {
+            set.entries.clear();
+        }
+        let mut vm = Vm::restore(&rootless, buttons)?;
+        assert_eq!(*vm.menu_key_on_the_disc()?, buttons);
         Ok(())
     }
 
@@ -1579,6 +1899,32 @@ mod tests {
         let mut vm = Vm::restore(&model, shown)?;
         assert_eq!(*vm.press(Key::Down)?, shown);
         assert_eq!(*vm.press(Key::Enter)?, shown);
+        // M6.1659: shown over a title (a Blu-ray's pop-up menu), its own prohibition does not count.
+        assert_eq!(
+            *vm.press_over_title(Key::Down)?,
+            Location::Menu { pgcn: 1, button: 2 }
+        );
+        Ok(())
+    }
+
+    /// M6.1659: UOP16 in a menu keeps the Menu key from going back to the title it was pressed in. Before, it went back.
+    #[test]
+    fn a_menu_that_prohibits_resume_stays() -> Result<(), VmError> {
+        let playing = Location::Title {
+            title: 1,
+            chapter: 2,
+        };
+        for prohibited in [false, true] {
+            let mut model = test_model();
+            if let Some(menu) = model.vmgm.first_mut() {
+                menu.prohibited_ops = u32::from(prohibited) << 16;
+            }
+            let mut vm = Vm::restore(&model, playing)?;
+            let menu = *vm.menu_key()?;
+            assert!(matches!(menu, Location::Menu { .. }));
+            let expected = if prohibited { menu } else { playing };
+            assert_eq!(*vm.menu_key()?, expected);
+        }
         Ok(())
     }
 
@@ -1616,6 +1962,7 @@ mod tests {
                 },
             ],
             titles: vec![TitleModel {
+                chapter_cells: Vec::new(),
                 prohibited_ops: 0,
                 pre: vec![],
                 post,
@@ -1655,6 +2002,7 @@ mod tests {
             first_play,
             vmgm: vec![],
             titles: vec![TitleModel {
+                chapter_cells: Vec::new(),
                 prohibited_ops: 0,
                 pre: [guard.as_slice(), &[[0x00; 8]]].concat(),
                 post: vec![],
@@ -1844,6 +2192,7 @@ mod tests {
                 cell_commands: Vec::new(),
             }],
             titles: vec![TitleModel {
+                chapter_cells: Vec::new(),
                 prohibited_ops: 0,
                 pre: Vec::new(),
                 post: vec![[0x30, 0x08, 0x00, 0x01, 0x00, 0xC0, 0x00, 0x00]],
@@ -1981,6 +2330,7 @@ mod tests {
 
     fn title(chapters: u16, post: Vec<Cmd>) -> TitleModel {
         TitleModel {
+            chapter_cells: Vec::new(),
             pre: Vec::new(),
             post,
             chapters,

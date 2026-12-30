@@ -12,7 +12,6 @@
 //!
 //! Tracks that belong together are alike in their rate, length, start and language.
 
-use std::fs::File;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -143,7 +142,7 @@ pub fn has_named_mono_groups(path: &Path) -> bool {
 
 /// [`known`], from the file. `None` when it cannot be read.
 fn look(path: &Path) -> Option<Known> {
-    let source = File::open(path).ok()?;
+    let source = crate::read_trouble::open_file(path).ok()?;
     let file = isobmff::open(&source).ok()?;
     if !file.is_quicktime {
         return Some(Known::default());

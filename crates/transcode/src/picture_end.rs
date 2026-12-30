@@ -7,7 +7,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use filmcraft_media::SharedReader;
-use filmcraft_media::reader::{FileReader, read_range};
+use filmcraft_media::reader::read_range;
 use filmcraft_time::{FrameRate, Tick};
 
 /// Where the picture of the AVI or Ogg file `path` ends, shown at `rate` (as the media reader shows them, one a frame
@@ -30,7 +30,7 @@ pub(crate) fn of(path: &Path, rate: FrameRate) -> Option<Tick> {
 /// Whether the file `path` starts as an AVI or an Ogg file does.
 pub(crate) fn is_avi_or_ogg(path: &Path) -> bool {
     let mut head = [0_u8; 12];
-    let read = std::fs::File::open(path)
+    let read = crate::read_trouble::open_file(path)
         .ok()
         .and_then(|mut file| crate::mkv_probe::read_at(&mut file, 0, &mut head));
     read == Some(head.len())
@@ -39,7 +39,7 @@ pub(crate) fn is_avi_or_ogg(path: &Path) -> bool {
 
 /// How many pictures the AVI or Ogg file `path` has.
 fn counted(path: &Path) -> Option<u64> {
-    let reader: SharedReader = Arc::new(FileReader::open(path).ok()?);
+    let reader: SharedReader = Arc::new(crate::read_trouble::file_reader(path).ok()?);
     if read_range(&*reader, 0, 4).ok()? == b"OggS" {
         return crate::own_source::theora_pictures(&reader);
     }
@@ -133,5 +133,43 @@ mod tests {
             Some(10)
         );
         assert_eq!(pictures(b"RIFF\xff\xff\xff\xffAVI ".to_vec()), None);
+    }
+
+    /// M6.1640: the pictures counted while reading the file failed on the way (the network went, the disk gave an error)
+    /// were none, remembered as they would be of a file that does not say how many it has: for as long as the file stayed,
+    /// in the next runs too, its picture was as long as its sound. They are not written to the media cache's file, and are
+    /// counted again; a damaged file's are remembered as before.
+    #[test]
+    fn the_pictures_counted_while_reading_failed_are_counted_again() {
+        const FACT: &str = "pictures";
+        let rate = FrameRate { num: 30, den: 1 };
+        let dir = disccraft_test_support::TempDir::new("m1640-avi").unwrap();
+        let path = dir.join("m1640-pictures.avi");
+        let three = index(&[b"00dc", b"01wb", b"00pc", b"00dc", b"01wb", b"00db"]);
+        std::fs::write(&path, avi(2, &[], &three, 0)).unwrap();
+        crate::media_cache::failed_waits_for_tests("m1640-pictures", std::time::Duration::ZERO);
+        // (Its first bytes are read: it is an AVI.)
+        crate::read_trouble::fail_reads_for_tests("m1640-pictures", Some(12));
+        assert_eq!(of(&path, rate), None);
+        let doubt = || crate::media_cache::doubt_for_tests(FACT, &path).map(|(how, _)| how);
+        assert_eq!(doubt(), Some("failed"), "remembered");
+        crate::read_trouble::fail_reads_for_tests("m1640-pictures", None);
+        assert_eq!(of(&path, rate), Some(rate.tick_of(3)));
+        assert_eq!(doubt(), Some("kept"));
+        assert!(!crate::may_be_remembered(&path));
+        // Once the file changes, they are.
+        let four = index(&[b"00dc", b"00dc", b"00dc", b"00dc"]);
+        std::fs::write(&path, avi(2, &[], &four, 0)).unwrap();
+        assert_eq!(of(&path, rate), Some(rate.tick_of(4)));
+        assert_eq!(doubt(), None);
+        // A damaged file: its count is remembered.
+        let damaged = dir.join("m1640-damaged.avi");
+        std::fs::write(&damaged, b"RIFF\xff\xff\xff\xffAVI ").unwrap();
+        assert_eq!(of(&damaged, rate), None);
+        assert_eq!(
+            crate::media_cache::fact(FACT, &damaged).as_deref(),
+            Some("0")
+        );
+        assert_eq!(crate::media_cache::doubt_for_tests(FACT, &damaged), None);
     }
 }

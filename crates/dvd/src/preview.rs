@@ -42,7 +42,8 @@ pub fn preview_project(
     let disc = rest
         .as_ref()
         .unwrap_or(project)
-        .with_faults_as_built()
+        // (M6.1656: a slideshow of sound alone plays all its sound files, as the build's title does.)
+        .with_faults_as_built_sounded(&|asset| crate::sound_file_frames(project, asset))
         .with_transitions_expanded()?;
     Ok((disc, left))
 }
@@ -174,6 +175,7 @@ fn model(project: &Project, on_disc: bool) -> Result<DiscModel, DvdError> {
         put(
             title_nav.title,
             TitleModel {
+                chapter_cells: Vec::new(),
                 pre: title_nav.pre.clone(),
                 post: title_nav.post.clone(),
                 chapters,
@@ -200,6 +202,7 @@ fn model(project: &Project, on_disc: bool) -> Result<DiscModel, DvdError> {
             put(
                 extra.title,
                 TitleModel {
+                    chapter_cells: Vec::new(),
                     pre: extra.pre.clone(),
                     post: extra.post.clone(),
                     chapters: u16::try_from(extra.programs.len())
@@ -229,6 +232,7 @@ fn model(project: &Project, on_disc: bool) -> Result<DiscModel, DvdError> {
         put(
             entry.title,
             TitleModel {
+                chapter_cells: Vec::new(),
                 pre: entry.pre.clone(),
                 post: entry.post.clone(),
                 // M6.1048: the slides that are more are in the last chapter.
@@ -405,7 +409,7 @@ fn menu_commands(
         1
     };
     let mut pre = nav_menu.pre.clone();
-    let post = match (menu.effective_loops(), nav_menu.post.is_empty()) {
+    let post = match (menu.effective_plays(), nav_menu.post.is_empty()) {
         (disccraft_project::MenuLoops::Once, true) => Vec::new(),
         (disccraft_project::MenuLoops::Once, false) => nav_menu.post.clone(),
         (disccraft_project::MenuLoops::Times(times), false) => {
@@ -695,7 +699,7 @@ mod tests {
                         seconds: 5,
                         layers: None,
                     };
-                    found.loops = Some(MenuLoops::Times(2));
+                    found.loops = Some(MenuLoops::Times(1));
                 }
             }
             for id in [a, b] {

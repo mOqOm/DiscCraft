@@ -21,6 +21,8 @@ const KEPT: usize = 10_000;
 #[derive(Debug)]
 pub struct Answers<A, V> {
     kept: LazyLock<Mutex<HashMap<(FileKey, A), V>>>,
+    /// M6.1660: what was found while a reading of a file failed ([`Self::of_read`]), given to the window's thread.
+    doubtful: LazyLock<Mutex<HashMap<(FileKey, A), V>>>,
 }
 
 impl<A: Eq + Hash, V: Clone> Answers<A, V> {
@@ -29,6 +31,7 @@ impl<A: Eq + Hash, V: Clone> Answers<A, V> {
     pub const fn new() -> Self {
         Self {
             kept: LazyLock::new(Mutex::default),
+            doubtful: LazyLock::new(Mutex::default),
         }
     }
 
@@ -36,6 +39,53 @@ impl<A: Eq + Hash, V: Clone> Answers<A, V> {
     /// (the file cannot be read: another program may hold it for now) is asked again each time.
     pub fn of(&self, path: &Path, about: A, ask: impl FnOnce() -> Option<V>) -> Option<V> {
         self.of_file(FileKey::of(path), about, ask)
+    }
+
+    /// M6.1660: [`Self::of`] of what is read of the file `path`. What was found while a reading of a file failed (in this run:
+    /// [`crate::read_trouble`]; M6.1681: one of the file's own, or one this thread made for it,
+    /// [`crate::read_trouble::Failures`]) may be short of what was asked (a network drive that went on the way): it is not
+    /// kept, and a
+    /// thread that waits asks again; a thread that does not wait (the window's pass, [`crate::waits_for_answers`]) is given
+    /// it, which read the file again, seconds for each reading on a network drive that was going. Nor is what was found
+    /// without waiting for something being read kept ([`crate::not_waited`], [`crate::asked_unread`]: a transport stream's
+    /// index, on the window's thread). The questions the window asks of a file's headers are kept so
+    /// ([`crate::ask_ahead`]): they read the file again each time, a tenth of a second or more for each on a network drive.
+    pub(crate) fn of_read(
+        &self,
+        path: &Path,
+        about: A,
+        ask: impl FnOnce() -> Option<V>,
+    ) -> Option<V> {
+        let Some(key) = FileKey::of(path).map(|file| (file, about)) else {
+            return ask();
+        };
+        if let Some(known) = known(&self.kept, &key) {
+            return Some(known);
+        }
+        if !crate::waits_for_answers()
+            && let Some(doubtful) = known(&self.doubtful, &key)
+        {
+            return Some(doubtful);
+        }
+        let asked = || {
+            (
+                crate::read_trouble::failures_for(path),
+                crate::not_waited(),
+                crate::asked_unread(),
+            )
+        };
+        let before = asked();
+        let answer = ask()?;
+        let now = asked();
+        if now == before {
+            if let Ok(mut doubtful) = self.doubtful.lock() {
+                let _ = doubtful.remove(&key);
+            }
+            keep(&self.kept, key, answer.clone());
+        } else if (now.1, now.2) == (before.1, before.2) {
+            keep(&self.doubtful, key, answer.clone());
+        }
+        Some(answer)
     }
 
     /// [`Self::of`] of the file that is `file` now.
@@ -48,23 +98,28 @@ impl<A: Eq + Hash, V: Clone> Answers<A, V> {
         let Some(key) = file.map(|file| (file, about)) else {
             return ask();
         };
-        if let Some(known) = self
-            .kept
-            .lock()
-            .ok()
-            .and_then(|kept| kept.get(&key).cloned())
-        {
+        if let Some(known) = known(&self.kept, &key) {
             return Some(known);
         }
         // (Not asked under the lock: a question may take a while, and may lead to another file's.)
         let answer = ask()?;
-        if let Ok(mut kept) = self.kept.lock() {
-            if kept.len() >= KEPT {
-                kept.clear();
-            }
-            let _ = kept.insert(key, answer.clone());
-        }
+        keep(&self.kept, key, answer.clone());
         Some(answer)
+    }
+}
+
+/// The answer kept in `kept` for `key`.
+fn known<K: Eq + Hash, V: Clone>(kept: &Mutex<HashMap<K, V>>, key: &K) -> Option<V> {
+    kept.lock().ok().and_then(|kept| kept.get(key).cloned())
+}
+
+/// Keeps `answer` in `kept` for `key` (all are forgotten past [`KEPT`]).
+fn keep<K: Eq + Hash, V>(kept: &Mutex<HashMap<K, V>>, key: K, answer: V) {
+    if let Ok(mut kept) = kept.lock() {
+        if kept.len() >= KEPT {
+            kept.clear();
+        }
+        let _ = kept.insert(key, answer);
     }
 }
 

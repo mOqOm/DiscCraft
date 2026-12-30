@@ -140,7 +140,14 @@ pub fn check_project(project: &Project) -> Vec<Problem> {
         }
         // M6.698: buttons the arrow keys never reach.
         routing::check(disc, &mut problems);
-        capacity::check(&built, &mut problems);
+        // M6.1633: the size and the rates as the build counts them: with the button transitions and a Blu-ray's videos
+        // that play in place of parental chapters as hidden titles, as the estimate has them ([`usage`]). They were left
+        // out: of a 10-second DVD title behind a button with a 6-second transition, the check let a disc of 2.6 MB go whose
+        // build stopped at once as too long for it, and told a rate of 2.3 Mbit/s where the estimate said 1.4.
+        let counted = built
+            .with_transitions_expanded()
+            .and_then(disccraft_dvd::with_parental_titles);
+        capacity::check(counted.as_ref().unwrap_or(&*built), &mut problems);
         streams::check(disc, &mut problems);
         // The estimate failed at what is said above.
         let of_the_same = |code: &str| {
@@ -231,7 +238,8 @@ fn say_left_off(left: &[disccraft_dvd::LeftOff], problems: &mut Vec<Problem>) {
 
 /// Returns the estimated disc usage for a project (M6.1143: without what the build leaves off).
 pub fn usage(project: &Project) -> Result<Estimate, String> {
-    let expanded = disccraft_dvd::of_the_disc(project)
+    // M6.1633: and a Blu-ray's videos that play in place of parental chapters, as the build counts them.
+    let expanded = disccraft_dvd::counted_on_the_disc(project)
         .map(|(expanded, _)| expanded)
         .map_err(|err| err.to_string())?;
     disccraft_dvd::estimate(&expanded).map_err(|err| err.to_string())

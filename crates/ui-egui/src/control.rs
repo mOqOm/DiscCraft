@@ -35,6 +35,7 @@ use craft_automation::control::{ControlChannel, ControlRequest, Reply};
 use craft_automation::server::Listening;
 use craft_ui::runtime::windows::WindowHost;
 use serde_json::{Value, json};
+use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -57,6 +58,9 @@ pub struct Control {
     shots: Vec<PendingShot>,
     /// Requests seen while the window was hidden, for its next pass ([`Self::waits`]).
     seen: Vec<ControlRequest>,
+    /// M6.1663: the requests that wait for the edits put off, or for what is asked ahead of the files a command names, and
+    /// those that came after them, in the order they came ([`crate::app::DiscCraftApp::control_waits`]).
+    held: VecDeque<ControlRequest>,
 }
 
 impl Control {
@@ -71,7 +75,10 @@ impl Control {
         while let Some(request) = self.channel.next_request() {
             self.seen.push(request);
         }
-        !self.seen.is_empty() || !self.shots.is_empty() || self.channel.waiting() > 0
+        !self.seen.is_empty()
+            || !self.held.is_empty()
+            || !self.shots.is_empty()
+            || self.channel.waiting() > 0
     }
 }
 
@@ -127,13 +134,22 @@ impl crate::app::DiscCraftApp {
         Ok(address)
     }
 
-    /// Every pass, before the panels: runs the requests that came in.
+    /// Every pass, before the panels: runs the requests that came in, in their order. M6.1663: from one that waits for the
+    /// edits put off, or for what is asked ahead of the files it names ([`Self::control_waits`]), they wait for a later pass,
+    /// and the window goes on meanwhile; their replies come once they are run.
     pub(crate) fn serve_control(&mut self, ui: &mut egui::Ui) {
         let Some(mut control) = self.control.take() else {
             return;
         };
         let _ = control.waits();
-        for request in std::mem::take(&mut control.seen) {
+        let mut came = std::mem::take(&mut control.held);
+        came.extend(std::mem::take(&mut control.seen));
+        while let Some(request) = came.pop_front() {
+            if self.control_waits(&request) {
+                control.held.push_back(request);
+                control.held.append(&mut came);
+                break;
+            }
             match self.control_answer(ui, &request) {
                 Answer::Now(reply) => control.channel.settle(request, reply, None, 0.0),
                 Answer::Picture(picture) => control.shots.push(PendingShot {
@@ -159,9 +175,64 @@ impl crate::app::DiscCraftApp {
             .into_iter()
             .filter_map(|shot| shot.settle(&mut control.channel))
             .collect();
-        if control.channel.waiting() > 0 || !control.shots.is_empty() {
-            // The picture, or the queued input, comes with a later pass.
+        if control.channel.waiting() > 0 || !control.shots.is_empty() || !control.held.is_empty() {
+            // The picture, or the queued input, comes with a later pass (M6.1663: and a request that waits is run then).
             ctx.request_repaint_after(Duration::from_millis(50));
+        }
+    }
+
+    /// M6.1663: whether `request` waits before it is run, off the window's thread: a command or `inspect` while edits are put
+    /// off until their files are read ([`Self::put_off`]: it comes after them, as it did), and a command while what it asks
+    /// of the video and sound files it names (`path`, `paths`) is asked ahead ([`disccraft_build::ask_ahead`], begun here; in
+    /// the headless test window, which waits for its files, it is asked as the command is run). The window's thread made
+    /// those put off waiting for their files, and the command read its files there: the window stood still, and could not
+    /// be closed while a drive did not answer.
+    pub(crate) fn control_waits(&self, request: &ControlRequest) -> bool {
+        let command = matches!(request.method.as_str(), "command" | "engine.execute");
+        if !command && request.method != "inspect" {
+            return false;
+        }
+        if !self.put_off.is_empty() {
+            return true;
+        }
+        if !command || self.wait_reads {
+            return false;
+        }
+        let params = &request.params;
+        let id = params
+            .get("command")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let what = if id.starts_with("timeline.") {
+            disccraft_build::Ahead::Timeline
+        } else {
+            disccraft_build::Ahead::Import
+        };
+        let named = named_files(params.get("params"));
+        named
+            .iter()
+            .for_each(|path| disccraft_build::ask_ahead(path, what));
+        named
+            .iter()
+            .any(|path| disccraft_build::asking_ahead(path, what))
+    }
+
+    /// M6.1675: answers the requests that wait ([`Self::control_waits`]), and those come since, with an error, and runs none
+    /// of them: Exit in the dialog that waits for the edits put off leaves out what is not made yet. They were run after it,
+    /// on the project DiscCraft closed without asking about them.
+    pub(crate) fn leave_out_held_requests(&mut self) {
+        let Some(control) = self.control.as_mut() else {
+            return;
+        };
+        let _ = control.waits();
+        let mut left = std::mem::take(&mut control.held);
+        left.extend(std::mem::take(&mut control.seen));
+        for request in left {
+            let why =
+                "not made: DiscCraft was closed with Exit, which leaves out what is not made yet";
+            control
+                .channel
+                .settle(request, Reply::from_result(Err(why.to_owned())), None, 0.0);
         }
     }
 
@@ -244,7 +315,7 @@ impl crate::app::DiscCraftApp {
             return Err(format!("{id}: {why}"));
         }
         // M6.1413: what the window put off is made first, as the tools wait for what is read (a save, a build or another
-        // project went on without it).
+        // project went on without it). (M6.1663: the channel's request waits for it first, off this thread: `control_waits`.)
         if !self.put_off.is_empty() {
             self.make_put_off(true);
         }
@@ -432,6 +503,28 @@ impl crate::app::DiscCraftApp {
 
 /// The control channel on 127.0.0.1:`port` (0: a free port) with `token`, waking the window through `ctx`'s host;
 /// once the last connection has gone, the server releases what its injected input still holds down.
+/// M6.1663: the video and sound files the parameters of a command name (`path`, `paths`).
+fn named_files(params: Option<&Value>) -> Vec<std::path::PathBuf> {
+    let Some(params) = params else {
+        return Vec::new();
+    };
+    let one = params.get("path").and_then(Value::as_str).into_iter();
+    let many = params
+        .get("paths")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten();
+    one.chain(many.filter_map(Value::as_str))
+        .map(std::path::PathBuf::from)
+        .filter(|path| {
+            matches!(
+                disccraft_project::AssetKind::guess_from_path(path),
+                disccraft_project::AssetKind::Video | disccraft_project::AssetKind::Audio
+            )
+        })
+        .collect()
+}
+
 fn start(ctx: &egui::Context, port: u16, token: Option<&str>) -> Result<Control, String> {
     let Some(token) = token.filter(|token| craft_automation::security::is_hex256(token)) else {
         return Err(format!(
@@ -453,6 +546,7 @@ fn start(ctx: &egui::Context, port: u16, token: Option<&str>) -> Result<Control,
         listening,
         shots: Vec::new(),
         seen: Vec::new(),
+        held: VecDeque::new(),
     })
 }
 
@@ -545,6 +639,157 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         client.join().unwrap()
+    }
+
+    /// M6.1663: commands on the channel while an import waits for a drive that does not answer, and one that imports a file
+    /// of that drive, wait off the window's thread: the window goes on (and could be closed), and their replies come once
+    /// the import is made, the file asked and they after it, in the order they came. The window's thread waited for them:
+    /// a pass as long as the drive did not answer.
+    #[test]
+    fn commands_wait_for_what_is_read_while_the_window_goes_on() {
+        let mark = "channel-off-the-window";
+        let dir = disccraft_test_support::TempDir::new(mark).unwrap();
+        let paths = ["a", "b"].map(|name| dir.join(format!("{mark}-{name}.m2v")));
+        for path in &paths {
+            crate::evening_tests::video(path, 5);
+        }
+        let mut window = crate::ui_test::Window::new();
+        window.app.new_project();
+        window.app.wait_reads = false;
+        let _ = window.settle();
+        window.app.control = Some(start(&window.ctx, 0, Some(TOKEN)).unwrap());
+        let address = window.app.control.as_ref().unwrap().address();
+        let never = Duration::from_secs(60 * 60);
+        disccraft_transcode::troubled_reads_for_tests(mark, never, Some(u64::MAX));
+        {
+            let _pass = disccraft_build::NoWait::begin(true);
+            window
+                .app
+                .import_dropped(std::slice::from_ref(&paths[0]), Vec::new());
+        }
+        let put_off = window.app.put_off.len();
+        let second = paths[1].clone();
+        let client = std::thread::spawn(move || {
+            let mut client = ControlClient::connect(address, TOKEN).unwrap();
+            let named = client.call(
+                "command",
+                json!({ "command": "disc.setName", "params": { "name": "Tool" } }),
+            );
+            let imported = client.call(
+                "command",
+                json!({ "command": "asset.import", "params": { "path": second } }),
+            );
+            (named, imported, client.call("status", json!({})))
+        });
+        // (The drive answers in a while, told on a thread of its own: a pass waited for it on the window's thread.)
+        let answers = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(3));
+            disccraft_transcode::troubled_reads_for_tests(mark, Duration::ZERO, None);
+        });
+        let (began, mut longest, mut passes) = (Instant::now(), Duration::ZERO, 0);
+        while !client.is_finished() {
+            assert!(began.elapsed() < disccraft_test_support::LONGEST_WAIT);
+            let pass = Instant::now();
+            let _ = window.pass(Vec::new());
+            longest = longest.max(pass.elapsed());
+            passes += 1;
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        answers.join().unwrap();
+        let (named, imported, status) = client.join().unwrap();
+        let names = |window: &crate::ui_test::Window| {
+            let project = &window.app.session.project;
+            let assets = project.assets.values().map(|asset| asset.name.clone());
+            (project.settings.name.clone(), assets.collect::<Vec<_>>())
+        };
+        let made = names(&window);
+        let mut undone = Vec::new();
+        for _ in 0..3 {
+            let _ = window.run("edit.undo", json!({}));
+            undone.push(names(&window));
+        }
+        let asset = |name: &str| format!("{mark}-{name}");
+        assert_eq!(put_off, 1);
+        assert!(named.is_ok() && imported.is_ok(), "{named:?} {imported:?}");
+        assert_eq!(status.unwrap()["unsaved"], true);
+        assert!(longest < Duration::from_secs(1), "{longest:?}");
+        assert!(passes > 20, "{passes}");
+        assert_eq!(made, ("Tool".to_owned(), vec![asset("a"), asset("b")]));
+        // Made in order: the import put off, the name, the import of the channel.
+        assert_eq!(undone[0], ("Tool".to_owned(), vec![asset("a")]));
+        assert_ne!(undone[1].0, "Tool");
+        assert_eq!(undone[1].1, vec![asset("a")]);
+        assert!(undone[2].1.is_empty());
+    }
+
+    /// M6.1675: Exit in the dialog that waits for an import (of a drive that does not answer) leaves out a command the
+    /// channel sent meanwhile, which waited behind it: its reply says so, and nothing of it is made. It was made after the
+    /// Exit, on the project DiscCraft was closing without asking about it (a project with no changes before it).
+    #[test]
+    fn exit_leaves_out_a_command_that_waits() {
+        let mark = "channel-left-at-exit";
+        let dir = disccraft_test_support::TempDir::new(mark).unwrap();
+        let path = dir.join(format!("{mark}.m2v"));
+        crate::evening_tests::video(&path, 5);
+        let mut window = crate::ui_test::Window::new();
+        window.app.language = crate::i18n::Language::En;
+        window.app.new_project();
+        window.app.wait_reads = false;
+        let _ = window.settle();
+        window.app.control = Some(start(&window.ctx, 0, Some(TOKEN)).unwrap());
+        let address = window.app.control.as_ref().unwrap().address();
+        let never = Duration::from_secs(60 * 60);
+        disccraft_transcode::troubled_reads_for_tests(mark, never, Some(u64::MAX));
+        {
+            let _pass = disccraft_build::NoWait::begin(true);
+            window
+                .app
+                .import_dropped(std::slice::from_ref(&path), Vec::new());
+        }
+        let client = std::thread::spawn(move || {
+            let mut client = ControlClient::connect(address, TOKEN).unwrap();
+            client.call(
+                "command",
+                json!({ "command": "disc.setName", "params": { "name": "Tool" } }),
+            )
+        });
+        let began = Instant::now();
+        while window
+            .app
+            .control
+            .as_ref()
+            .is_some_and(|control| control.held.is_empty())
+        {
+            assert!(began.elapsed() < disccraft_test_support::LONGEST_WAIT);
+            let _ = window.pass(Vec::new());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let decided = window.app.close_decision();
+        let _ = window.settle();
+        let _ = window.click(crate::i18n::tl!("Exit"));
+        while !client.is_finished() {
+            assert!(began.elapsed() < disccraft_test_support::LONGEST_WAIT);
+            let _ = window.pass(Vec::new());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let reply = client.join().unwrap();
+        let name = window.app.session.project.settings.name.clone();
+        let closing = window.app.allow_close;
+        disccraft_transcode::troubled_reads_for_tests(mark, Duration::ZERO, None);
+        let began = Instant::now();
+        while disccraft_transcode::warming(&path) {
+            assert!(began.elapsed() < disccraft_test_support::LONGEST_WAIT);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(decided, craft_ui::shell::embed::CloseDecision::Hold);
+        assert!(
+            reply
+                .as_ref()
+                .is_err_and(|error| error.contains("not made")),
+            "{reply:?}"
+        );
+        assert_ne!(name, "Tool");
+        assert!(closing, "closed, there being no changes");
     }
 
     /// A command on the channel runs on the window's project, undoably, and `status` says the project changed.

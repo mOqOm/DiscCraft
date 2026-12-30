@@ -485,8 +485,13 @@ impl DiscCraftApp {
             Ok(found) => gop_time(&found),
             Err(error) if error == disccraft_engine::STILL_READING => {
                 let ctx = ctx.clone();
-                self.put_off(disccraft_build::unread(), move |app| {
-                    match app.step_gop(&asked) {
+                let kind = crate::put_off::PutOffKind::Other;
+                let renumbers = crate::put_off_numbers::Renumbers::nothing();
+                self.put_off_as(
+                    kind,
+                    disccraft_build::unread(),
+                    renumbers,
+                    move |app| match app.step_gop(&asked) {
                         Err(error) if error == disccraft_engine::STILL_READING => {
                             Err(disccraft_build::unread())
                         }
@@ -496,8 +501,8 @@ impl DiscCraftApp {
                             }
                             Ok(())
                         }
-                    }
-                });
+                    },
+                );
                 Some(now)
             }
             Err(_) => None,
@@ -659,7 +664,13 @@ fn scrub_bar(
         Stroke::new(crate::theme::HAIRLINE, style::PLAYHEAD_LINE),
     );
 
-    if !(response.clicked() || response.dragged()) {
+    // M6.1677: a drag moves it as the pointer moves: held still, a playback goes on from there, as in Encore
+    // (docs/encore-behavior.md 9.155; it was put back under the pointer every pass, and the playback waited). M6.1685: and
+    // where the drag begins, which a press held still begins too: a slow click (held longer than a click) moved it nowhere.
+    if !(response.clicked()
+        || response.drag_started()
+        || response.dragged() && response.drag_delta().x.abs() > 0.0)
+    {
         return None;
     }
     let pointer = response.interact_pointer_pos()?;

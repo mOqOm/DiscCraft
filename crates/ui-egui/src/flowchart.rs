@@ -2784,6 +2784,8 @@ fn pick(app: &mut DiscCraftApp, selection: Selection, open: bool) {
     app.select_showing(selection, false);
     if open && selection != Selection::None {
         app.open_viewer(selection);
+        // M6.1652: its viewer in use after, as Encore's (docs/encore-behavior.md 9.150).
+        app.use_viewer_of(selection);
     }
 }
 

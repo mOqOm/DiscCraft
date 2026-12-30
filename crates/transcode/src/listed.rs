@@ -71,7 +71,7 @@ pub(crate) fn alone(name: &str, path: &Path) -> Option<Arc<dyn MediaSource>> {
     if own.is_empty() || !crate::holds_sound_alone(path) {
         return None;
     }
-    let (_, file) = crate::ts_index::open(path)?;
+    let (_, file) = crate::ts_index::opened(path)?;
     let length = |id: StreamId| {
         let stream = file.streams.iter().find(|stream| stream.id == id)?;
         let times: Vec<Option<i64>> = stream.units.iter().map(|unit| unit.pts).collect();

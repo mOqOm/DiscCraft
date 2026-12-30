@@ -187,7 +187,31 @@ impl DiscCraftApp {
 
     /// The `files` dropped or chosen imported, the last one selected. Those that could not be, and what else was dropped
     /// (`left_out`), are told (M6.1062: the count alone looked as if all had come).
-    pub(crate) fn import_dropped(&mut self, files: &[PathBuf], mut left_out: Vec<PathBuf>) {
+    ///
+    /// M6.1660: once what their import asks of them is asked ahead, on threads of their own ([`Self::still_asked`]; the status
+    /// bar says the first is being read), as one Edit ▸ Undo, after the edits put off before it. Imported at once, they
+    /// were read on the window's thread: 35 to 78 readings of each file's headers.
+    pub(crate) fn import_dropped(&mut self, files: &[PathBuf], left_out: Vec<PathBuf>) {
+        let kinds = files.iter().map(|path| {
+            (
+                disccraft_project::AssetKind::guess_from_path(path),
+                path.clone(),
+            )
+        });
+        let asking = self.still_asked(kinds, disccraft_build::Ahead::Import);
+        if asking.is_empty() && self.put_off.is_empty() {
+            self.import_dropped_now(files, left_out);
+            return;
+        }
+        let (files, mut left_out) = (files.to_vec(), Some(left_out));
+        let renumbers = crate::put_off_numbers::Renumbers::nothing();
+        self.put_off_reading(asking, renumbers, move |app| {
+            app.import_dropped_now(&files, left_out.take().unwrap_or_default());
+        });
+    }
+
+    /// [`Self::import_dropped`] now.
+    fn import_dropped_now(&mut self, files: &[PathBuf], mut left_out: Vec<PathBuf>) {
         let mut imported = 0usize;
         let mut last = None;
         let mut words = Vec::new();

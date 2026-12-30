@@ -1,7 +1,8 @@
-//! M6.1344: a Blu-ray title whose sound goes on past its video lasts to the end of the sound, in whole frames, black after
-//! the video (Encore CS6's DVD, docs/encore-behavior.md 9.84): an HD title gets the black in its own format, an SD one a
-//! DVD's. M6.1348: and to 12 frames after a chapter left past the sound (9.92). M6.1354: and to the end of subtitles that
-//! are a disc's own pictures (a `.sup`, a VobSub).
+//! M6.1344: a Blu-ray title whose sound goes on past its video lasts to the end of the sound, in frames as Encore
+//! counts them (M6.1661: the last one once three quarters of it are in; whole frames before), black after the video
+//! (Encore CS6's DVD, docs/encore-behavior.md 9.84, 9.152): an HD title gets the black in its own format, an SD one a
+//! DVD's. M6.1348: and to 12 frames after a chapter left past the sound (9.92). M6.1354: and to the end of subtitles
+//! that are a disc's own pictures (a `.sup`, a VobSub).
 
 #![allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)]
 
@@ -55,8 +56,9 @@ pub(crate) fn grey_video(path: &Path, frames: u32) {
     std::fs::write(path, stream).unwrap();
 }
 
-/// 30 frames of video and 3 s of sound with a chapter at frame 60, after the video: an HD and an SD Blu-ray's title is 89
-/// frames long (3 s in whole frames of 29.97), two chapters.
+/// 30 frames of video and 3 s of sound with a chapter at frame 60, after the video: an HD and an SD Blu-ray's title is
+/// 90 frames long (3 s, 89.91 frames of 29.97, as Encore counts them: M6.1661; 89, its whole frames, before), two
+/// chapters.
 #[test]
 fn sound_past_the_video_plays_over_black_on_a_blu_ray() {
     for hd in [true, false] {
@@ -90,7 +92,7 @@ fn sound_past_the_video_plays_over_black_on_a_blu_ray() {
         let found = project.timeline(timeline).unwrap();
         assert_eq!(
             disccraft_dvd::black_after_video(&project, found),
-            Some((30, 89)),
+            Some((30, 90)),
             "hd {hd}"
         );
         assert_eq!(disccraft_dvd::build_stops(&project), [], "hd {hd}");
@@ -105,7 +107,7 @@ fn sound_past_the_video_plays_over_black_on_a_blu_ray() {
         let seconds = f64::from(item.out_time - item.in_time) / 45_000.0;
         let frame = 1001.0 / 30_000.0;
         assert!(
-            (seconds - 89.0 * frame).abs() <= frame,
+            (seconds - 90.0 * frame).abs() <= frame,
             "hd {hd}: {seconds} s"
         );
         assert_eq!(list.marks.len(), 2, "hd {hd}: {:?}", list.marks);
@@ -616,11 +618,11 @@ fn the_black_a_timeline_of_sound_alone_keeps_is_in_a_blu_ray_title_once() {
 
 /// M6.1614: the black of a timeline of sound alone on an HD Blu-ray is made as a gap's black is
 /// ([`long_black_on_an_hd_blu_ray_is_what_a_player_takes`]), in H.264 and in MPEG-2, with a group of pictures at its
-/// chapter, and with Keep Source Video on it is built too. It was the DVD's black video converted picture by picture (the
-/// build's progress named it as a clip, "HD: ….black": five minutes of sound took half a minute, a quarter of an hour of the
-/// processor's time and 2.4 GB), and Keep Source Video stopped the build at a "clip 1" the timeline does not have ("plays at
-/// 29.970 frames a second, not at its title's 23.976", "cannot go on the disc as it is"). 3 s of sound and a chapter at
-/// frame 45: a title of 89 frames of 29.97, two marks.
+/// chapter, and with Keep Source Video on it is built too. It was the DVD's black video converted picture by picture
+/// (the build's progress named it as a clip, "HD: ….black": five minutes of sound took half a minute, a quarter of an
+/// hour of the processor's time and 2.4 GB), and Keep Source Video stopped the build at a "clip 1" the timeline does
+/// not have ("plays at 29.970 frames a second, not at its title's 23.976", "cannot go on the disc as it is"). 3 s of
+/// sound and a chapter at frame 45: a title of 90 frames of 29.97 (M6.1661: 89 before), two marks.
 #[test]
 fn the_black_of_a_timeline_of_sound_alone_is_made_as_a_gaps_on_an_hd_blu_ray() {
     use disccraft_project::{BdCodec, BdVideo};
@@ -677,7 +679,7 @@ fn the_black_of_a_timeline_of_sound_alone_is_made_as_a_gaps_on_an_hd_blu_ray() {
             .map(|item| item.out_time - item.in_time)
             .sum();
         let frames = f64::from(length) / 45_000.0 * 30_000.0 / 1_001.0;
-        assert!((frames - 89.0).abs() <= 1.0, "{case}: {frames} frames");
+        assert!((frames - 90.0).abs() <= 1.0, "{case}: {frames} frames");
         assert_eq!(list.marks.len(), 2, "{case}: {:?}", list.marks);
         let report = disccraft_vm::verify_streams(&out);
         let problems: Vec<String> = report
@@ -751,7 +753,7 @@ fn black_with_a_chapter_in_it_is_made_once_on_an_hd_blu_ray() {
                         .unwrap()
                         .audio
                         .push(AudioTrack::of(sound));
-                    (id, 89.0, 40)
+                    (id, 90.0, 40)
                 } else {
                     let video = dir.join("film.m2v");
                     grey_video(&video, 30);
@@ -832,12 +834,12 @@ fn black_with_a_chapter_in_it_is_made_once_on_an_hd_blu_ray() {
     }
 }
 
-/// M6.1619: the black an audio clip keeps after its sound (`AudioClip::end_gap`: a shorter sound put in the place of the
-/// one the title was as long as, docs/encore-behavior.md 9.146) is in an HD and an SD Blu-ray's title as the black after
-/// the video is: 30 frames of video and a second of sound that keeps 60 frames of black make a title of 89 frames, and
-/// the same clip on a timeline of sound alone one as long. The streams are as a player takes them, and ffmpeg reads the
-/// pictures and the sound without an error. (The field is new: a build that does not read it makes titles of 30 frames
-/// and of the second of sound.)
+/// M6.1619: the black an audio clip keeps after its sound (`AudioClip::end_gap`: a shorter sound put in the place of
+/// the one the title was as long as, docs/encore-behavior.md 9.146) is in an HD and an SD Blu-ray's title as the black
+/// after the video is: 30 frames of video and a second of sound that keeps 60 frames of black make a title of 90 frames
+/// (the second's 29.97 frames 30 as Encore counts them, M6.1661), and the same clip on a timeline of sound alone one as
+/// long. The streams are as a player takes them, and ffmpeg reads the pictures and the sound without an error. (The
+/// field is new: a build that does not read it makes titles of 30 frames and of the second of sound.)
 #[test]
 fn the_black_an_audio_clip_keeps_is_in_a_blu_ray_title() {
     for hd in [true, false] {
@@ -870,7 +872,7 @@ fn the_black_an_audio_clip_keeps_is_in_a_blu_ray_title() {
         let found = project.timeline(timeline).unwrap();
         assert_eq!(
             disccraft_dvd::black_after_video(&project, found),
-            Some((30, 89)),
+            Some((30, 90)),
             "hd {hd}"
         );
         assert_eq!(disccraft_dvd::build_stops(&project), [], "hd {hd}");
@@ -888,7 +890,7 @@ fn the_black_an_audio_clip_keeps_is_in_a_blu_ray_title() {
                 .map(|item| item.out_time - item.in_time)
                 .sum();
             let frames = f64::from(length) / 45_000.0 * 30_000.0 / 1_001.0;
-            assert!((frames - 89.0).abs() <= 1.0, "hd {hd}: {frames} frames");
+            assert!((frames - 90.0).abs() <= 1.0, "hd {hd}: {frames} frames");
         }
         // (An SD one's MPEG-2 goes on as it is before the black: another sequence header there is the warning of every SD
         // Blu-ray where a clip that goes on as it is meets converted video, since alpha.30, M6.1614.)

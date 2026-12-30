@@ -29,13 +29,16 @@ use crate::stream_fields::FieldsFrom;
 use crate::{TICKS_PER_SECOND, TranscodeError, io_error};
 use std::borrow::Cow;
 
+mod again_room;
 mod black;
 mod player_buffer;
 pub(crate) mod sections;
 mod stretches;
 
 pub use crate::decoded_room::set_encodes_at_a_time;
-pub use black::encode_h264_black;
+use again_room::room_again;
+pub use again_room::set_free_room;
+pub use black::{black_picture_sizes, encode_h264_black};
 
 /// HD encoding settings.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1305,9 +1308,20 @@ impl HdEncoder {
         (pass, like): (HdPass, Option<Like<'_>>),
         fields: Option<bool>,
     ) -> Result<Self, TranscodeError> {
+        Self::with_pass_as(options, (pass, like), fields, Preset::Balanced)
+    }
+
+    /// [`HdEncoder::with_pass`], an H.264 encoder's with the encoder's `preset` (M6.1665: [`finer_pass`]).
+    fn with_pass_as(
+        options: &HdOptions,
+        (pass, like): (HdPass, Option<Like<'_>>),
+        fields: Option<bool>,
+        preset: Preset,
+    ) -> Result<Self, TranscodeError> {
         match options.codec {
             HdCodec::H264 => {
                 let mut config = h264_config(options, fields);
+                config.preset = preset;
                 config.pass = match pass {
                     HdPass::Single | HdPass::Second(HdStats::Mpeg2(_)) => Pass::Single,
                     HdPass::First => Pass::First,
@@ -1933,6 +1947,92 @@ pub fn transcode_h264_part(
     scan_file: Option<&Path>,
     progress: &mut dyn FnMut(f32),
 ) -> Result<u64, TranscodeError> {
+    transcode_h264_part_told(
+        input,
+        out,
+        options,
+        part,
+        scan_file,
+        &mut |fraction, step| {
+            if step != HdStep::KeptOver {
+                progress(fraction);
+            }
+        },
+    )
+}
+
+/// M6.1671: what an HD encode is doing, told with how far it is ([`transcode_h264_part_told`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HdStep {
+    /// Encoding the video: its pass, or a two-pass's two.
+    Encoding,
+    /// Encoding it again to keep to its bit rate, as it came out over it: lower on a hardware encoder (M6.1425), with the
+    /// processor encoder's finer decisions (M6.1665).
+    Again,
+    /// M6.1679: it came out over its bit rate and is not encoded again to keep to it, as the drive has no room for the
+    /// stream once more (M6.1671): it stays as it came out, larger than its target. Told once, where that pass would
+    /// have begun (how far it is, as before it), and the encode goes on to its end.
+    KeptOver,
+}
+
+/// M6.1679: whether the drive of `es_out` has room now to encode again the stream of `frames` pictures with `options`
+/// that came out over its target ([`HdStep::KeptOver`]): the room a pass made again asks for
+/// ([`room_to_make_again_bytes`], and what the other passes made again at this moment hold). M6.1689: `first`, the bytes
+/// it came out as where it was first found over its target, as [`room_to_make_again_bytes`] has it.
+#[must_use]
+pub fn room_to_make_again(
+    es_out: &Path,
+    first: Option<u64>,
+    frames: u64,
+    options: &HdOptions,
+) -> bool {
+    again_room::room_of(
+        es_out,
+        room_to_make_again_bytes(es_out, first, frames, options),
+    )
+    .is_some()
+}
+
+/// M6.1679: the bytes the drive of `es_out` needs free to encode again the stream of `frames` pictures with `options`
+/// there, that came out over its target: as large as it is, and at least a tenth over the target (M6.1682), as a pass made
+/// again holds them ([`room_to_make_again`]).
+///
+/// M6.1689: of one that was made again and came out over still, smaller, before the pass after that found no room
+/// (`first`: the bytes it came out as where it was first found over its target, before any pass made it again; `None`
+/// for as it is): encoded again from its start, it comes out as large as it was first, where the room of a pass made
+/// again is asked for: that room for it as large as that, and what it is larger than the one there now. The room of the
+/// one there now was said and asked for, less than that: a drive given it took the stream away, encoded it as large as
+/// it was first, had no room to make it again there, and kept it so, larger than the one taken away, and said more.
+#[must_use]
+pub fn room_to_make_again_bytes(
+    es_out: &Path,
+    first: Option<u64>,
+    frames: u64,
+    options: &HdOptions,
+) -> u64 {
+    let now = bytes_of(es_out);
+    let first = first.unwrap_or(now);
+    again_room::room_for(first, target_bytes(frames, options))
+        .saturating_add(first.saturating_sub(now))
+}
+
+/// The bytes of the file `path` (0 for none).
+fn bytes_of(path: &Path) -> u64 {
+    fs::metadata(path).map_or(0, |meta| meta.len())
+}
+
+/// [`transcode_h264_part`], telling with how far it is what it is doing ([`HdStep`]). M6.1671: an encode made again to keep
+/// to its bit rate goes on from where its first pass ended (nine tenths of the work, as a hardware encoder's), each pass
+/// in a share of the rest; it was not told, and stood at the whole of the work for as long again or more. M6.1679: one that
+/// the drive has no room to make again is told as [`HdStep::KeptOver`].
+pub fn transcode_h264_part_told(
+    input: &Path,
+    out: (&Path, &Path),
+    options: &HdOptions,
+    part: &HdPart,
+    scan_file: Option<&Path>,
+    progress: &mut dyn FnMut(f32, HdStep),
+) -> Result<u64, TranscodeError> {
     // M6.1250: MPEG-2's second pass of a part between pictures that are there already (M6.1260: its pictures').
     let like = match (&part.like_pictures, part.like) {
         (Some(pictures), _) => Some(Like::Pictures(pictures)),
@@ -2016,7 +2116,7 @@ fn transcode_part(
     (options, like): (&HdOptions, Option<Like<'_>>),
     (range_start, frames, hardware): (Tick, u64, bool),
     scan_file: Option<&Path>,
-    progress: &mut dyn FnMut(f32),
+    progress: &mut dyn FnMut(f32, HdStep),
 ) -> Result<u64, TranscodeError> {
     let fields = fields_from(source, options);
     let kept = stream_top_first(fields, options);
@@ -2039,7 +2139,7 @@ fn transcode_part(
     let first_span = if hardware_two_pass {
         0.5
     } else if again {
-        0.9
+        FIRST_SHARE
     } else {
         1.0
     };
@@ -2052,7 +2152,7 @@ fn transcode_part(
             options,
             None,
             (es_out, index_out),
-            &mut |fraction| progress(fraction * first_span),
+            &mut |fraction| progress(fraction * first_span, HdStep::Encoding),
         ) {
             Ok(Some(written)) => {
                 if again {
@@ -2061,10 +2161,12 @@ fn transcode_part(
                         options,
                         (written, hardware_two_pass),
                         (es_out, index_out),
-                        &mut |fraction| progress(first_span + fraction * (1.0 - first_span)),
+                        &mut |fraction, step| {
+                            progress(first_span + fraction * (1.0 - first_span), step);
+                        },
                     )?;
                 }
-                progress(1.0);
+                progress(1.0, HdStep::Encoding);
                 return Ok(frames);
             }
             Ok(None) => {}
@@ -2083,7 +2185,7 @@ fn transcode_part(
             (options, fields),
             &mut encoder,
             (es_out, index_out),
-            &mut |fraction| progress(fraction * first_span),
+            &mut |fraction| progress(fraction * first_span, HdStep::Encoding),
         );
         match made {
             Ok(written) => {
@@ -2093,10 +2195,12 @@ fn transcode_part(
                         (options, fields),
                         (written, hardware_two_pass),
                         (es_out, index_out),
-                        &mut |fraction| progress(first_span + fraction * (1.0 - first_span)),
+                        &mut |fraction, step| {
+                            progress(first_span + fraction * (1.0 - first_span), step);
+                        },
                     )?;
                 }
-                progress(1.0);
+                progress(1.0, HdStep::Encoding);
                 return Ok(frames);
             }
             Err(error) if crate::stop_requested() => return Err(error),
@@ -2104,6 +2208,47 @@ fn transcode_part(
         }
     }
 
+    // M6.1665: and made again finer when it came out over its target (a part between pictures that are there already
+    // is not). M6.1671: its first pass shown as nine tenths of the work then, as a hardware encoder's.
+    let finer = hardware && options.codec == HdCodec::H264 && frames > 1;
+    let cpu_span = if finer { FIRST_SHARE } else { 1.0 };
+    cpu_pass(
+        source,
+        (es_out, index_out),
+        (options, like, fields),
+        (range_start, frames, Preset::Balanced),
+        scan_file,
+        &mut |fraction| progress(fraction * cpu_span, HdStep::Encoding),
+    )?;
+    if finer {
+        finer_pass(
+            source,
+            (es_out, index_out),
+            (options, fields),
+            (range_start, frames),
+            &mut |fraction, step| progress(cpu_span + fraction * (1.0 - cpu_span), step),
+        )?;
+    }
+    progress(1.0, HdStep::Encoding);
+    Ok(frames)
+}
+
+/// M6.1671: the share of the work an HD encode that may be made again for coming out over its target shows its first pass
+/// as (M6.1425: a hardware encoder's one pass), the rest for the passes made again, when there are any.
+const FIRST_SHARE: f32 = 0.9;
+
+/// The processor's encode of the `frames` pictures of `source` from `range_start` on to `es_out` and `index_out`
+/// ([`transcode_part`]): its H.264 with the encoder's `preset`, M6.1665: Balanced, or Quality to make a stream that came
+/// out over its target again ([`finer_pass`]).
+fn cpu_pass(
+    source: &Source,
+    (es_out, index_out): (&Path, &Path),
+    (options, like, fields): (&HdOptions, Option<Like<'_>>, Option<FieldsFrom>),
+    (range_start, frames, preset): (Tick, u64, Preset),
+    scan_file: Option<&Path>,
+    progress: &mut dyn FnMut(f32),
+) -> Result<(), TranscodeError> {
+    let kept = stream_top_first(fields, options);
     // M6.1050: the processor's H.264 in stretches, several at a time, unless it is as short as one, or (M6.1054) the computer
     // too small for two at a time.
     let stretches = stretches::of(frames, options);
@@ -2113,6 +2258,7 @@ fn transcode_part(
             start: range_start,
             options,
             fields,
+            preset,
         };
         let file = File::create(es_out).map_err(|error| io_error(es_out, error))?;
         let mut writer = BufWriter::new(file);
@@ -2128,8 +2274,7 @@ fn transcode_part(
             &mut units,
         )?;
         write_h264_index(index_out, &units)?;
-        progress(1.0);
-        return Ok(frames);
+        return Ok(());
     }
 
     // VBR 2 pass (M6.328): the video is gone through once to measure it, writing nothing, then encoded by what
@@ -2138,7 +2283,7 @@ fn transcode_part(
         options.mode == crate::RateMode::Vbr2Pass && frames > 1 && options.codec != HdCodec::Hevc;
     let pass = if two_pass {
         // (M6.1260: with the reference pictures of the encode it is to look like.)
-        let mut first = HdEncoder::with_pass(options, (HdPass::First, like), kept)?;
+        let mut first = HdEncoder::with_pass_as(options, (HdPass::First, like), kept, preset)?;
         let mut nowhere = std::io::sink();
         let mut discarded = PacketWriter::new(&mut nowhere, es_out);
         encode_range(
@@ -2197,7 +2342,7 @@ fn transcode_part(
 
     let file = File::create(es_out).map_err(|error| io_error(es_out, error))?;
     let mut writer = BufWriter::new(file);
-    let mut encoder = HdEncoder::with_pass(options, (pass, like), kept)?;
+    let mut encoder = HdEncoder::with_pass_as(options, (pass, like), kept, preset)?;
     encoder.set_frame_count(frames);
     if let Some(scan) = scan {
         encoder.set_scan(scan)?;
@@ -2220,8 +2365,135 @@ fn transcode_part(
         &mut units,
     )?;
     write_h264_index(index_out, &units)?;
-    progress(1.0);
-    Ok(frames)
+    Ok(())
+}
+
+/// M6.1665: the processor's H.264 of the `frames` pictures of `source` from `range_start` on, made to `out` (a stream and
+/// its index) with the encoder's Balanced decisions, made again when it came out more than [`OVER_KEPT`] over its target,
+/// between its first and last seconds too ([`over_in_the_middle`]), each kept when it is smaller: with the encoder's
+/// Quality decisions at the target, then lower while it is still over ([`later_passes`]); when Quality made it no
+/// smaller, lower with the same decisions, as a hardware encoder's is ([`over_pass_mean`]). Balanced
+/// has a floor that a lower rate does not go under: 720p 59.94 of full-frame noise that changes every picture (ffmpeg's
+/// `noise=alls=40:allf=t` over `testsrc2`) came out at 5.24 to 5.28 Mbit/s for targets of 1 to 5, and 5.12 at a
+/// quantiser of 51; Quality made it 3.51 at a target of 3.5, and 1.15 at 51. The pictures of a photo panned with heavier
+/// grain (`alls` 40 to 64) came out 1.2 to 3.6 times over at 3.5 Mbit/s; up to 32 they were within a hundredth at 3 to
+/// 5 Mbit/s, and a video of such pictures among calmer ones (two minutes with 20 seconds of noise) keeps to its target as
+/// a whole. Quality's parameter sets are Balanced's, so the groups that are encoded again later (to keep to the buffer,
+/// around chapters) join it.
+fn finer_pass(
+    source: &Source,
+    out: (&Path, &Path),
+    (options, fields): (&HdOptions, Option<FieldsFrom>),
+    (range_start, frames): (Tick, u64),
+    progress: &mut dyn FnMut(f32, HdStep),
+) -> Result<(), TranscodeError> {
+    if options.codec != HdCodec::H264 || frames < 2 {
+        return Ok(());
+    }
+    let written = fs::metadata(out.0).map_or(0, |meta| meta.len());
+    let target = target_bytes(frames, options);
+    if written == 0 || target == 0 || written as f64 <= target as f64 * OVER_KEPT {
+        return Ok(());
+    }
+    // Only where the encoder did not keep to the rate between its first and last seconds.
+    if !read_h264_index(out.1).is_ok_and(|units| over_in_the_middle(&units, options)) {
+        return Ok(());
+    }
+    let pass_as = |preset: Preset| {
+        move |mean: u32, again: (&Path, &Path), progress: &mut dyn FnMut(f32)| {
+            let mut options = options.clone();
+            options.target_kbps = (mean / 1000).max(1);
+            cpu_pass(
+                source,
+                again,
+                (&options, None, fields),
+                (range_start, frames, preset),
+                None,
+                progress,
+            )?;
+            Ok(fs::metadata(again.0).ok().map(|meta| meta.len()))
+        }
+    };
+    let (mean, max) = (
+        options.target_kbps.saturating_mul(1000),
+        options.max_kbps.saturating_mul(1000),
+    );
+    // The encoder's finer decisions at the target, then lower while it is still over (a short one came out up to 2.5 %
+    // over at the target). (Made lower first with the same decisions, as a hardware encoder's is, each of the measured
+    // ones whose middle was over came out over still, Balanced at its floor: a pass more for nothing.)
+    // M6.1671: each pass in a third of the work, unless the drive has no room for the stream once more: it is kept as it
+    // came out (M6.1679: and that is told).
+    let Some(room) = room_again(out.0, written, target) else {
+        progress(0.0, HdStep::KeptOver);
+        return Ok(());
+    };
+    let smaller = |made: u64| made < written;
+    let made = pass_again(
+        &mut pass_as(Preset::Quality),
+        (mean, &smaller),
+        out,
+        &mut |fraction| progress(fraction / 3.0, HdStep::Again),
+    )?;
+    drop(room);
+    // (A pass of these is told as made again, and one the drive has no room for as kept over.)
+    let mut later = |fraction: f32, step: HdStep| {
+        let step = if step == HdStep::KeptOver {
+            step
+        } else {
+            HdStep::Again
+        };
+        progress((1.0 + fraction * 2.0) / 3.0, step);
+    };
+    if let Some(made) = made {
+        return later_passes(
+            &mut pass_as(Preset::Quality),
+            (mean, max, false, 0),
+            (target, made),
+            out,
+            &mut later,
+        );
+    }
+    // Made no smaller so: lower with the same decisions, as a hardware encoder's.
+    later_passes(
+        &mut pass_as(Preset::Balanced),
+        (mean, max, false, 0),
+        (target, written),
+        out,
+        &mut later,
+    )
+}
+
+/// M6.1665: whether the groups of pictures of `units` (each from a keyframe on) but for those that start in its first
+/// second or end in its last came out more than [`OVER_KEPT`] over their share of the target of `options`. Where the
+/// encoder does not keep to its rate there, it does not anywhere (its floor); where only the first or the last pictures
+/// took more, it keeps to it but for them, a little over as a whole, and is made as before: a short clip's first
+/// pictures, a fade in (40 pictures of 1080p 23.976 at 35 Mbit/s, 6 % over), the first pictures of a photo under fine
+/// grain (1080p at 3 Mbit/s, 1 % over), the last ones of a clip encoded as a picture more than its source has (M6.1650:
+/// 720p at 9 Mbit/s, 4 % over). None left between: not.
+fn over_in_the_middle(units: &[AccessUnit], options: &HdOptions) -> bool {
+    // A second of pictures, rounded up.
+    let second =
+        usize::try_from(u64::from(options.fps_num).div_ceil(u64::from(options.fps_den.max(1))))
+            .unwrap_or(usize::MAX);
+    let keys = || {
+        units
+            .iter()
+            .enumerate()
+            .filter(|(_, unit)| unit.keyframe)
+            .map(|(at, _)| at)
+    };
+    let from = keys().find(|&at| at >= second);
+    let to = keys().rfind(|&at| at.saturating_add(second) <= units.len());
+    let Some(middle) = from
+        .zip(to)
+        .and_then(|(from, to)| units.get(from..to))
+        .filter(|middle| !middle.is_empty())
+    else {
+        return false;
+    };
+    let bytes: u64 = middle.iter().map(|unit| u64::from(unit.len)).sum();
+    let target = target_bytes(u64::try_from(middle.len()).unwrap_or(u64::MAX), options);
+    target > 0 && bytes as f64 > target as f64 * OVER_KEPT
 }
 
 /// M6.1027: whether a Blu-ray player's buffer holds the H.264 access units `units`, encoded with `options`, at their maximum
@@ -2267,9 +2539,13 @@ fn firsts_in(es: &Path, units: &[AccessUnit], options: &HdOptions) -> Vec<u32> {
 }
 
 /// The bytes of `unit` in the file `es`, which `file` is once one was asked for.
-fn unit_in(es: &Path, file: &mut Option<File>, unit: &AccessUnit) -> Option<Vec<u8>> {
+fn unit_in(
+    es: &Path,
+    file: &mut Option<crate::read_trouble::ReadFile>,
+    unit: &AccessUnit,
+) -> Option<Vec<u8>> {
     if file.is_none() {
-        *file = File::open(es).ok();
+        *file = crate::read_trouble::open_file(es).ok();
     }
     read_unit(file.as_mut()?, unit.offset, unit.len).ok()
 }
@@ -2494,24 +2770,35 @@ type PassAt<'a> =
 
 /// M12.47 / M6.1425: `pass` once more at the average `mean`, written beside `es_out` and `index_out` and put in their
 /// place when `keep` takes its size: that size. A pass that fails (but for a stop) or is not kept leaves the stream as
-/// it was.
+/// it was (M6.1679: held meanwhile, so that another build does not take it away: [`StillUsed`]).
 fn pass_again(
     pass: &mut PassAt<'_>,
     (mean, keep): (u32, &dyn Fn(u64) -> bool),
     (es_out, index_out): (&Path, &Path),
     progress: &mut dyn FnMut(f32),
 ) -> Result<Option<u64>, TranscodeError> {
-    let with = |path: &Path| {
-        let mut name = path.as_os_str().to_owned();
-        name.push(".second");
-        std::path::PathBuf::from(name)
-    };
-    let (es_again, index_again) = (with(es_out), with(index_out));
+    // M6.1671: as part files, which a later build takes away when a program that ended (closed, crashed, ended in the Task
+    // Manager) left them (`disccraft_dvd::cache::remove_stale_parts`): `.second` beside them stayed in the cache for as
+    // long as the project used its video, the size of the video each.
+    let (es_again, index_again) = (
+        disccraft_project::part_of(es_out),
+        disccraft_project::part_of(index_out),
+    );
     let forget = || {
         let _ = fs::remove_file(&es_again);
         let _ = fs::remove_file(&index_again);
     };
-    let written = match pass(mean, (&es_again, &index_again), progress) {
+    // M6.1689: told where it begins, while the pass before is the one there (as large as it came out: what is kept over its
+    // target for want of room notes so, `disccraft_bd`'s, for the room to make it again).
+    progress(0.0);
+    // M6.1679: the pass before stays the cache's while this one is made.
+    let mut still = StillUsed::of(&[es_out, index_out]);
+    let made = pass(mean, (&es_again, &index_again), &mut |fraction| {
+        still.on();
+        progress(fraction);
+    });
+    drop(still);
+    let written = match made {
         Ok(Some(written)) if keep(written) => written,
         Err(error) if crate::stop_requested() => {
             forget();
@@ -2532,6 +2819,55 @@ fn pass_again(
     Ok(Some(written))
 }
 
+/// M6.1679: how often at most [`StillUsed`] makes the files it holds changed now.
+const STILL_USED_EVERY: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// M6.1679: the stream and index of the pass before (the cache's part files), held open while [`pass_again`] makes another
+/// pass to take their place, and made changed now as it goes on (each [`STILL_USED_EVERY`] of its progress) and when let
+/// go. Another build that starts meanwhile takes away what programs which ended left half made in the cache
+/// (`disccraft_dvd::cache::remove_stale_parts`: on Windows a part file nobody has open that has not changed for a minute,
+/// elsewhere one a day old), and took these, closed and unchanged for the minutes a pass of the processor takes: a pass
+/// that was not kept left no stream to put in place, and the build failed. (Let go before the pass is put in their place:
+/// on Windows a file held open is not replaced.)
+struct StillUsed {
+    files: Vec<File>,
+    touched: std::time::Instant,
+}
+
+impl StillUsed {
+    /// The files of `paths` that are there.
+    fn of(paths: &[&Path]) -> Self {
+        let files = (paths.iter())
+            .filter_map(|path| fs::OpenOptions::new().write(true).open(path).ok())
+            .collect();
+        Self {
+            files,
+            touched: std::time::Instant::now(),
+        }
+    }
+
+    /// Made changed now, if it is time to.
+    fn on(&mut self) {
+        if self.touched.elapsed() >= STILL_USED_EVERY {
+            self.touch();
+        }
+    }
+
+    fn touch(&mut self) {
+        let now = std::time::SystemTime::now();
+        for file in &self.files {
+            let _ = file.set_modified(now);
+        }
+        self.touched = std::time::Instant::now();
+    }
+}
+
+impl Drop for StillUsed {
+    fn drop(&mut self) {
+        self.touch();
+    }
+}
+
 /// M6.1425: how many times at most a hardware encoder's H.264 is encoded again for coming out over its target.
 const OVER_PASSES: usize = 2;
 
@@ -2539,41 +2875,52 @@ const OVER_PASSES: usize = 2;
 /// average `mean` under the peak `max` (bit/s) for a target of `target` bytes: a two-pass's second (`two_pass`) when
 /// the first came out off the target ([`second_pass_mean`]; it takes the first's place); then, as long as the stream is
 /// over the target by more than a hundredth, once more lower ([`over_pass_mean`]; each kept when it is smaller). Up to
-/// [`OVER_PASSES`] passes for being over, a two-pass's second among them when it was one. The first of them reports its
-/// progress (`progress`), the others none. M6.1471: an average lower than `floor` (bit/s; 0 for none) is held at it the
-/// first time ([`held_at`]).
+/// [`OVER_PASSES`] passes for being over, a two-pass's second among them when it was one. M6.1471: an average lower
+/// than `floor` (bit/s; 0 for none) is held at it the first time ([`held_at`]). M6.1671: each tells its progress
+/// (`progress`, with what it does): a two-pass's second in [`SECOND_SHARE`] of it, the passes for being over in equal
+/// shares of the rest (the first of them told the whole and the others nothing, which stood at the end of the work for
+/// as long as they took); and a pass for being over is not made when the drive has no room for one more stream of the
+/// target ([`room_again`]; M6.1679: told as [`HdStep::KeptOver`]).
 fn later_passes(
     pass: &mut PassAt<'_>,
     (mean, max, two_pass, floor): (u32, u32, bool, u32),
     (target, written): (u64, u64),
     out: (&Path, &Path),
-    progress: &mut dyn FnMut(f32),
+    progress: &mut dyn FnMut(f32, HdStep),
 ) -> Result<(), TranscodeError> {
     let (mut mean, mut written) = (mean, written);
-    let mut reported = false;
     let mut over_passes = OVER_PASSES;
+    let over_from = if two_pass { SECOND_SHARE } else { 0.0 };
     if two_pass && let Some(second) = second_pass_mean(mean, max, target, written) {
         let second = held_at(second, mean, floor);
-        reported = true;
         if over_pass_mean(mean, target, written).is_some() {
             over_passes -= 1;
         }
-        if let Some(made) = pass_again(pass, (second, &|_| true), out, progress)? {
+        let made = pass_again(pass, (second, &|_| true), out, &mut |fraction| {
+            progress(fraction * SECOND_SHARE, HdStep::Encoding);
+        })?;
+        if let Some(made) = made {
             (mean, written) = (second, made);
         }
     }
-    for _ in 0..over_passes {
+    // (`as`: two passes at most.)
+    let share = (1.0 - over_from) / over_passes.max(1) as f32;
+    for at in 0..over_passes {
         let Some(lower) = over_pass_mean(mean, target, written) else {
+            break;
+        };
+        let Some(room) = room_again(out.0, written, target) else {
+            // M6.1679: told, as the stream stays over its target.
+            progress(over_from + share * at as f32, HdStep::KeptOver);
             break;
         };
         let lower = held_at(lower, mean, floor);
         let smaller = |made: u64| made < written;
-        let made = if reported {
-            pass_again(pass, (lower, &smaller), out, &mut |_| {})?
-        } else {
-            reported = true;
-            pass_again(pass, (lower, &smaller), out, progress)?
-        };
+        let from = over_from + share * at as f32;
+        let made = pass_again(pass, (lower, &smaller), out, &mut |fraction| {
+            progress(from + fraction * share, HdStep::Again);
+        })?;
+        drop(room);
         let Some(made) = made else {
             break;
         };
@@ -2581,6 +2928,10 @@ fn later_passes(
     }
     Ok(())
 }
+
+/// M6.1671: the share of [`later_passes`]' progress a two-pass's second pass is told in (it was all of it); the passes made
+/// again for being over, which most two-pass encodes have none of, share the rest.
+const SECOND_SHARE: f32 = 0.9;
 
 /// M6.1471: `lower` (bit/s), a later pass's average under the last pass's `mean`, held at `floor` when it would go
 /// under it from over it: a short H.264 on NVIDIA's encoder ([`nvidia_short`]) made again lower is asked for no less
@@ -2603,7 +2954,7 @@ fn later_hardware_passes(
     (options, fields): (&HdOptions, Option<FieldsFrom>),
     (written, two_pass): (u64, bool),
     out: (&Path, &Path),
-    progress: &mut dyn FnMut(f32),
+    progress: &mut dyn FnMut(f32, HdStep),
 ) -> Result<(), TranscodeError> {
     let kept = stream_top_first(fields, options);
     let first = hardware_config(options, HardwareCodec::H264, kept);
@@ -3084,7 +3435,7 @@ fn later_gpu_passes(
     options: &HdOptions,
     (written, two_pass): (u64, bool),
     out: (&Path, &Path),
-    progress: &mut dyn FnMut(f32),
+    progress: &mut dyn FnMut(f32, HdStep),
 ) -> Result<(), TranscodeError> {
     let first = gpu_config(options, None, None);
     let mut pass = |mean: u32, out: (&Path, &Path), progress: &mut dyn FnMut(f32)| {
@@ -3874,7 +4225,8 @@ impl H264Frames {
     ///
     /// # Errors
     ///
-    /// When the picture has the wrong size or cannot be encoded.
+    /// When the picture has the wrong size or cannot be encoded, and [`TranscodeError::Stopped`] when the transcodes
+    /// are asked to stop ([`H264Frames::push_again`]).
     pub fn push_rgb(&mut self, rgb: &[u8]) -> Result<(), TranscodeError> {
         self.hold_rgb(rgb)?;
         self.push_again()
@@ -3968,8 +4320,10 @@ impl H264Frames {
     ///
     /// # Errors
     ///
-    /// When there has been none or it cannot be encoded.
+    /// When there has been none or it cannot be encoded, and [`TranscodeError::Stopped`] when the transcodes are asked
+    /// to stop (M6.1631: an HD menu whose still picture plays under a sound was coded to its end).
     pub fn push_again(&mut self) -> Result<(), TranscodeError> {
+        crate::check_stop()?;
         if self.ended {
             return Err(TranscodeError::Encode("the stream has ended".to_string()));
         }
@@ -4250,8 +4604,12 @@ pub fn read_h264_index(path: &Path) -> Result<Vec<AccessUnit>, TranscodeError> {
 ///
 /// When the file cannot be read, or ends before the unit does; M6.1573: and when the unit is longer than a picture coded
 /// for a disc can be ([`crate::sample_sizes::MOST_CODED`]).
-pub fn read_unit(file: &mut File, offset: u64, len: u32) -> std::io::Result<Vec<u8>> {
-    use std::io::{Read, Seek, SeekFrom};
+pub fn read_unit<F: std::io::Read + std::io::Seek>(
+    file: &mut F,
+    offset: u64,
+    len: u32,
+) -> std::io::Result<Vec<u8>> {
+    use std::io::{Read, SeekFrom};
     /// Longer than nearly every picture on a disc.
     const USUAL: u32 = 1 << 20;
     if len > crate::sample_sizes::MOST_CODED {
@@ -6082,7 +6440,8 @@ mod tests {
     use super::{BT601, BT709, GpuScale, gpu_fields, gpu_scale, half_frame};
     use super::{HardwareCodec, HardwareMaker, LONG_FROM, NVIDIA_FROM, first_mean_on};
     use super::{
-        TranscodeError, config_at_mean, held_at, later_passes, nvidia_short, over_pass_mean,
+        HdStep, TranscodeError, config_at_mean, held_at, later_passes, nvidia_short,
+        over_in_the_middle, over_pass_mean,
     };
     use crate::plane_colour::plane_picture;
     use std::path::Path;
@@ -6265,6 +6624,135 @@ mod tests {
         }
     }
 
+    /// M6.1665: a stream is over in the middle when its groups of pictures but for those in its first and last second took
+    /// more than a hundredth over their share of the target (pictures too busy for the rate), not when only its first or
+    /// last pictures did (a short clip's first pictures, the last ones of a clip encoded as a picture more than its source
+    /// has), and not when no group is left between.
+    #[test]
+    fn a_stream_is_over_in_the_middle_only_between_its_first_and_last_groups() {
+        // 720p 59.94 at 3.5 Mbit/s: 7,299.7 bytes a picture.
+        let options = HdOptions {
+            width: 1280,
+            height: 720,
+            fps_num: 60_000,
+            fps_den: 1001,
+            target_kbps: 3_500,
+            max_kbps: 40_000,
+            codec: super::HdCodec::H264,
+            quality: crate::BEST_QUALITY,
+            rendering: crate::Rendering::default(),
+            mode: crate::RateMode::Vbr,
+            interlaced: false,
+            wide: false,
+            preset: super::HdPreset::default(),
+        };
+        // Groups of 60 pictures, the given bytes each.
+        let stream = |groups: &[u32]| -> Vec<AccessUnit> {
+            groups
+                .iter()
+                .flat_map(|&bytes| (0..60).map(move |at| (at == 0, bytes)))
+                .scan(0_u64, |offset, (keyframe, len)| {
+                    let unit = AccessUnit {
+                        offset: *offset,
+                        len,
+                        pts: 0,
+                        dts: 0,
+                        keyframe,
+                    };
+                    *offset += u64::from(len);
+                    Some(unit)
+                })
+                .collect()
+        };
+        // 1 % over the share is 7,372.7 bytes a picture.
+        assert!(over_in_the_middle(
+            &stream(&[7_300, 7_400, 7_300]),
+            &options
+        ));
+        assert!(!over_in_the_middle(
+            &stream(&[7_300, 7_370, 7_300]),
+            &options
+        ));
+        assert!(!over_in_the_middle(
+            &stream(&[30_000, 7_200, 7_200, 20_000]),
+            &options
+        ));
+        assert!(over_in_the_middle(
+            &stream(&[30_000, 7_200, 7_600, 20_000]),
+            &options
+        ));
+        assert!(!over_in_the_middle(&stream(&[30_000, 30_000]), &options));
+        assert!(!over_in_the_middle(&stream(&[30_000]), &options));
+        assert!(!over_in_the_middle(&[], &options));
+    }
+
+    /// M6.1671: the passes made again after a hardware encoder's first each tell how far they are, in a share of the work
+    /// after it and as making the stream again (a two-pass's second as encoding it): it goes on, never back, and is whole
+    /// only at the end. The first of them told all of it and the second nothing. M6.1689: each tells where it begins too
+    /// (before the stream there is replaced).
+    #[test]
+    fn the_passes_made_again_each_tell_their_share() {
+        let dir = disccraft_test_support::TempDir::new("hd-pass-shares").unwrap();
+        let (es, index) = (dir.join("out.h264"), dir.join("out.idx"));
+        let out = (es.as_path(), index.as_path());
+        let run = |steps: &[(u32, u64)], two_pass: bool, written: u64| {
+            fs::write(&es, written.to_le_bytes()).unwrap();
+            fs::write(&index, b"first").unwrap();
+            let mut fake = Steps {
+                steps: steps.to_vec(),
+                asked: Vec::new(),
+            };
+            let mut pass = |mean: u32, out: (&Path, &Path), progress: &mut dyn FnMut(f32)| {
+                progress(0.5);
+                progress(1.0);
+                Ok::<_, TranscodeError>(fake.pass(mean, out))
+            };
+            let mut told = Vec::new();
+            later_passes(
+                &mut pass,
+                (6_000_000, 24_000_000, two_pass, 0),
+                (1000, written),
+                out,
+                &mut |fraction, step| told.push((fraction, step)),
+            )
+            .unwrap();
+            told
+        };
+        let near = |told: &[(f32, HdStep)], wanted: &[(f32, HdStep)]| {
+            told.len() == wanted.len()
+                && told
+                    .iter()
+                    .zip(wanted)
+                    .all(|((a, s), (b, t))| (a - b).abs() < 1e-6 && s == t)
+        };
+        // Over twice: two passes made again, a half each. (M6.1689: each told where it begins too.)
+        let told = run(&[(5600, 1100), (5200, 1050), (4800, 1030)], false, 1100);
+        let wanted = [
+            (0.0, HdStep::Again),
+            (0.25, HdStep::Again),
+            (0.5, HdStep::Again),
+            (0.5, HdStep::Again),
+            (0.75, HdStep::Again),
+            (1.0, HdStep::Again),
+        ];
+        assert!(near(&told, &wanted), "{told:?}");
+        // Within after one: that half alone, the rest is the end's.
+        let told = run(&[(5600, 1100), (0, 990)], false, 1100);
+        assert!(near(&told, &wanted[..3]), "{told:?}");
+        // A two-pass, 10 % under: its second in nine tenths, then one pass for being over in the first half of the tenth
+        // left (of two).
+        let told = run(&[(6400, 1050), (0, 995)], true, 900);
+        let wanted = [
+            (0.0, HdStep::Encoding),
+            (0.45, HdStep::Encoding),
+            (0.9, HdStep::Encoding),
+            (0.9, HdStep::Again),
+            (0.925, HdStep::Again),
+            (0.95, HdStep::Again),
+        ];
+        assert!(near(&told, &wanted), "{told:?}");
+    }
+
     /// M6.1425: a one-pass H.264 on the hardware that came out over its target by more than a hundredth is made again
     /// at an average corrected for it and a hundredth less, each pass taking the stream's place only when it is smaller,
     /// at most twice; one within a hundredth is kept. A two-pass one's second pass comes first and takes the first's
@@ -6289,10 +6777,16 @@ mod tests {
                 (mean, 24_000_000, two_pass, 0),
                 (1000, written),
                 out,
-                &mut |_| {},
+                &mut |_, _| {},
             )
             .unwrap();
-            assert!(!dir.join("out.h264.second").exists() && !dir.join("out.idx.second").exists());
+            // (Nothing beside them: the passes made again are written under part names.)
+            let mut names: Vec<String> = fs::read_dir(dir.path())
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            assert_eq!(names, ["out.h264", "out.idx"]);
             let kept = u64::from_le_bytes(fs::read(&es).unwrap().try_into().unwrap());
             (kept, fake.asked)
         };
@@ -6351,7 +6845,7 @@ mod tests {
                 (5_820_000, 24_000_000, two_pass, floor),
                 (1000, written),
                 out,
-                &mut |_| {},
+                &mut |_, _| {},
             )
             .unwrap();
             let kept = u64::from_le_bytes(fs::read(&es).unwrap().try_into().unwrap());
@@ -7864,6 +8358,36 @@ mod tests {
             units.last().map(|unit| unit.offset + u64::from(unit.len)),
             Some(data.len() as u64)
         );
+    }
+
+    /// M6.1631: the pictures given to an encoder of frames stop with [`crate::TranscodeError::Stopped`] once the conversions
+    /// are asked to stop, in H.264 and in MPEG-2, as the conversions of a file do at each picture: a menu whose picture
+    /// stands still under its sound went on to its end (the estimate's 4.5 seconds of each of a Blu-ray's menus, and the
+    /// build's whole menu), so a build stopped then waited for all of them. Here this thread's are stopped
+    /// ([`crate::unless`]: the other tests' are not).
+    #[test]
+    fn the_pictures_of_an_encoder_of_frames_stop_when_asked() {
+        let stopped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let rgb = vec![40_u8; 1920 * 1080 * 3];
+        for options in [options_of(1920, 1080), mpeg2_options(25, 1)] {
+            let mut frames = super::H264Frames::new(&options).unwrap();
+            crate::unless(&stopped, || frames.push_rgb(&rgb)).unwrap();
+            stopped.store(true, std::sync::atomic::Ordering::Relaxed);
+            let asked = crate::unless(&stopped, || frames.push_rgb(&rgb));
+            assert!(
+                matches!(asked, Err(crate::TranscodeError::Stopped)),
+                "{asked:?}"
+            );
+            let again = crate::unless(&stopped, || frames.push_again());
+            assert!(
+                matches!(again, Err(crate::TranscodeError::Stopped)),
+                "{again:?}"
+            );
+            stopped.store(false, std::sync::atomic::Ordering::Relaxed);
+            frames.push_rgb(&rgb).unwrap();
+            let (_, units) = frames.finish().unwrap();
+            assert_eq!(units.len(), 2, "{:?}", options.codec);
+        }
     }
 
     /// M6.875: an H.264 GOP on each slide's first frame, whatever lies between them, with every frame's time in its

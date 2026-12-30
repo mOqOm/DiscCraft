@@ -87,7 +87,7 @@ enum Named {
 pub(crate) struct Recording {
     /// M6.1522: where it is.
     path: PathBuf,
-    source: Blocks<std::fs::File>,
+    source: Blocks<crate::read_trouble::ReadFile>,
     file: Arc<File>,
     /// How its transport packets are laid out, and the PID of those with its programme's clock.
     layout: (usize, usize),
@@ -298,7 +298,7 @@ impl Recording {
         if named.is_empty() {
             return None;
         }
-        let (source, file) = crate::ts_index::open(path)?;
+        let (source, file) = crate::ts_index::opened(path)?;
         let source = Blocks::new(source);
         let mut tracks: Vec<(Track, usize)> = Vec::new();
         for (pid, named) in named {

@@ -23,14 +23,13 @@
 //! and MXF, and the others in what holds them (`tests/all/field_type.rs`). Not read: DNxHD's own frame header (a MOV of it
 //! may have no `fiel`, and an MXF no `FieldDominance`), and HEVC whose fields are coded as pictures of their own.
 
-use std::fs::File;
 use std::path::Path;
 use std::sync::Arc;
 
 use craft_media::isobmff::{self, CodecConfig};
 use craft_media::matroska::{self, Codec, Demuxer, OpenOptions};
 use craft_media::{ByteSource, mxf};
-use filmcraft_media::reader::{FileReader, SharedReader};
+use filmcraft_media::reader::SharedReader;
 
 use crate::field_type::{self, FieldType, Found};
 
@@ -107,7 +106,7 @@ impl Coding {
 #[allow(clippy::option_option)]
 pub(crate) fn scan(path: &Path) -> Option<Option<Found>> {
     let mut head = [0u8; 8];
-    std::io::Read::read_exact(&mut File::open(path).ok()?, &mut head).ok()?;
+    std::io::Read::read_exact(&mut crate::read_trouble::open_file(path).ok()?, &mut head).ok()?;
     let track = if head.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]) {
         of_matroska(path)
     } else if head.starts_with(&[0x06, 0x0E, 0x2B, 0x34]) {
@@ -308,7 +307,7 @@ fn start_of(source: &impl ByteSource, offset: u64, size: u64, most: u64) -> Vec<
 
 /// The first video track of the MP4 or QuickTime file `path`.
 fn of_mp4(path: &Path) -> Option<Track> {
-    let source = File::open(path).ok()?;
+    let source = crate::read_trouble::open_file(path).ok()?;
     let file = isobmff::open(&source).ok()?;
     let track = file
         .tracks
@@ -369,7 +368,7 @@ const MOST_PACKETS: usize = 4096;
 
 /// The first video track of the Matroska file `path`.
 fn of_matroska(path: &Path) -> Option<Track> {
-    let source = File::open(path).ok()?;
+    let source = crate::read_trouble::open_file(path).ok()?;
     let options = OpenOptions {
         index: false,
         verify_crc: false,
@@ -433,7 +432,7 @@ fn of_matroska(path: &Path) -> Option<Track> {
 /// line by line, 4 progressive frames cut into fields (2 is one field of each frame); `FieldDominance` 2 is the second
 /// field first. The first field is the one 1080i, 576i and 480i usually show first ([`usual_order`]).
 fn of_mxf(path: &Path) -> Option<Track> {
-    let source = File::open(path).ok()?;
+    let source = crate::read_trouble::open_file(path).ok()?;
     let file = mxf::open(&source).ok()?;
     let track = file
         .tracks
@@ -476,7 +475,7 @@ fn of_mxf(path: &Path) -> Option<Track> {
 /// The first video stream of the AVI `path` (a type 1 DV file has none: its `iavs` stream is both): what its video properties header (OpenDML, `vprp`) says of its fields, the
 /// first one shown described first, each with the line of the picture it starts at.
 fn of_avi(path: &Path) -> Option<Track> {
-    let reader: SharedReader = Arc::new(FileReader::open(path).ok()?);
+    let reader: SharedReader = Arc::new(crate::read_trouble::file_reader(path).ok()?);
     let avi = crate::avi::read_avi(&reader)?;
     let (number, stream) = avi
         .streams

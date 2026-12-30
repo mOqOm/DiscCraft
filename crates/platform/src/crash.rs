@@ -23,5 +23,5 @@ pub use build_id::symbols_id;
 pub use faults::{Fault, Recording, record_faults};
 pub use modules::{Place, places};
 #[cfg(windows)]
-pub use threads::{ThreadCalls, other_threads};
+pub use threads::{ThreadCalls, other_threads, thread_names_for_tests};
 pub use trial::Trial;

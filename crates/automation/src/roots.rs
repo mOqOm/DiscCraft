@@ -160,6 +160,7 @@ const NOT_PATHS: &[(&str, &str)] = &[
     ("asset.fitsBluray", "video"),
     ("asset.setBlurayTranscode", "video"),
     ("disc.setBlurayVideo", "video"),
+    ("disc.setKind", "video"),
     ("menu.setBackground", "video"),
     ("asset.setTranscode", "audio"),
     // A stream number (an end action's and an override's: M6.1256; another link's: M6.1262).
@@ -391,6 +392,7 @@ const NO_FILES: &[&str] = &[
     "subtitle.cues",
     "subtitle.fixGaps",
     "subtitle.importToTrack",
+    "subtitle.placeCues",
     "subtitle.removeCue",
     "subtitle.setCue",
     "timeline.addAudioClip",

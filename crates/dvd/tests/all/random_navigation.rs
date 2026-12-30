@@ -276,6 +276,110 @@ fn a_link_to_an_entry_plays_the_chapter_playlist_from_it() {
     assert_eq!(*vm.press(Key::Enter).unwrap(), plays(1));
 }
 
+/// M6.1648: a timeline that is a project playlist's item ends as an item at a chapter with an end action, as Encore's
+/// DVD (docs/encore-behavior.md 9.149): the playlist goes on with its next item, without the chapter's end action and
+/// override, whether the chapter ends there or the title plays on to its end; the timeline played by itself still goes
+/// where the chapter's end action goes. On the disc the build writes and in the project's preview.
+#[test]
+fn a_playlists_timeline_ends_at_a_chapter_with_an_end_action() {
+    let dir = TempDir::new("playlist-chapter-ends").unwrap();
+    let clip = dir.path().join("clip.m2v");
+    std::fs::write(&clip, b"not read").unwrap();
+    let mut project = Project::default();
+    project.settings.kind = DiscKind::Dvd;
+    let video = project.add_asset(&clip).unwrap();
+    let [a, b, c] = [0; 3].map(|_| project.add_timeline(video, None).unwrap());
+    for seconds in [10, 20] {
+        let at = Tick(254_016_000_000 * seconds);
+        let _ = project.add_chapter(a, at, None).unwrap();
+    }
+    // A menu without buttons.
+    let menu = project.add_menu(None).unwrap();
+    {
+        let second = &mut project.timeline_mut(a).unwrap().chapters[1];
+        second.end_action = Link::Timeline { id: c, chapter: 0 };
+        second.override_link = Some(Link::Menu {
+            id: menu,
+            button: None,
+        });
+    }
+    for id in [a, b, c] {
+        project.timeline_mut(id).unwrap().end_action = Link::Stop;
+    }
+    let list = project.add_playlist(None).unwrap();
+    for item in [
+        PlaylistItem::Timeline(a),
+        PlaylistItem::Timeline(b),
+        PlaylistItem::TimelineChapter { id: a, chapter: 2 },
+    ] {
+        let _ = project.add_playlist_entry(list, item, None).unwrap();
+    }
+    project.playlist_mut(list).unwrap().end_action = Link::Stop;
+    let nav = disccraft_nav::compile(&project).unwrap();
+    let title = |id| {
+        let found = nav.titles.iter().find(|found| found.timeline == id);
+        found.unwrap().title
+    };
+    let at = |id, chapter| Location::Title {
+        title: title(id),
+        chapter,
+    };
+    for on_disc in [false, true] {
+        let played = |first_play: Link, keys: &[&str]| {
+            let mut project = project.clone();
+            project.settings.first_play = first_play;
+            let model = if on_disc {
+                disccraft_dvd::disc_model(&project)
+            } else {
+                disccraft_dvd::preview_model(&project)
+            };
+            let model = model.unwrap();
+            let mut vm = Vm::start(&model).unwrap();
+            let mut seen = vec![*vm.location()];
+            for key in keys {
+                // (Out of a title, the keys stop.)
+                if !matches!(vm.location(), Location::Title { .. }) {
+                    break;
+                }
+                let location = match *key {
+                    "chapter ends" => vm.end_chapter(),
+                    _ => vm.finish_title(),
+                };
+                seen.push(*location.unwrap());
+            }
+            seen
+        };
+        let playlist = Link::Playlist { id: list };
+        assert_eq!(
+            played(
+                playlist.clone(),
+                &["chapter ends", "chapter ends", "ends", "ends"]
+            ),
+            [at(a, 1), at(a, 2), at(b, 1), at(a, 3), Location::Stopped],
+            "on the disc: {on_disc}"
+        );
+        assert_eq!(
+            played(playlist, &["ends", "ends"]),
+            [at(a, 1), at(b, 1), at(a, 3)],
+            "on the disc: {on_disc}"
+        );
+        // By itself: the chapter's end action (and then its override, the menu).
+        assert_eq!(
+            played(
+                Link::Timeline { id: a, chapter: 0 },
+                &["chapter ends", "chapter ends", "ends"]
+            ),
+            [
+                at(a, 1),
+                at(a, 2),
+                at(c, 1),
+                Location::Menu { pgcn: 1, button: 0 }
+            ],
+            "on the disc: {on_disc}"
+        );
+    }
+}
+
 /// M6.1266: the projects put together at random send the Title button everywhere Encore's can go (M6.1265: a menu, a
 /// timeline, a slideshow, a playlist, a chapter playlist, Stop) and link to entries of chapter playlists, so that the test
 /// above plays them. M6.1274: their playlists play timelines from chapters and chapter playlists from entries too.
@@ -430,18 +534,15 @@ fn a_disc_of_many_menus_playlists_and_overrides_keeps_to_128_commands_a_chain() 
         if let At::Menu(menu, _) = viewer.at {
             seen.insert(menu);
         }
+        // (M6.1670: the last menu comes back with the button pressed in it, so the playlist's button stays selected.)
         step(&mut viewer, &mut vm, &["enter", "menu"]);
         step(
             &mut viewer,
             &mut vm,
-            &["down", "enter", "ends", "menu", "down", "enter"],
+            &["down", "enter", "ends", "menu", "enter"],
         );
-        step(
-            &mut viewer,
-            &mut vm,
-            &["menu", "down", "enter", "ends", "ends"],
-        );
-        step(&mut viewer, &mut vm, &["down", "down", "enter", "ends"]);
+        step(&mut viewer, &mut vm, &["menu", "enter", "ends", "ends"]);
+        step(&mut viewer, &mut vm, &["down", "enter", "ends"]);
     }
     assert_eq!(seen.len(), MENUS);
 }

@@ -158,16 +158,32 @@ impl MenuVideo {
         self.fields.map(FieldsFrom::top_first)
     }
 
+    /// M6.1656: whether the disc's frame `index` comes after the end of the video, where Encore CS6's menu shows black
+    /// (docs/encore-behavior.md 9.151: a menu longer than its video, whose video was replaced by a shorter one). It
+    /// went on with the video's last picture.
+    ///
+    /// # Errors
+    ///
+    /// When the frame's time is out of range.
+    pub fn is_past_its_end(&self, index: u64) -> Result<bool, TranscodeError> {
+        Ok(self.time_of(index)? >= self.source.info().duration)
+    }
+
+    /// The time of the disc's frame `index`.
+    fn time_of(&self, index: u64) -> Result<Tick, TranscodeError> {
+        match &self.shape {
+            Shape::Dvd(standard, _) => crate::picture::dvd_frame_time(index, *standard),
+            Shape::Hd(options) => crate::hd::frame_tick(index, options),
+        }
+    }
+
     /// Decodes what the disc's frame `index` is made of.
     ///
     /// # Errors
     ///
     /// When the video cannot be decoded.
     pub fn frame(&mut self, index: u64) -> Result<MenuVideoFrame, TranscodeError> {
-        let time = match &self.shape {
-            Shape::Dvd(standard, _) => crate::picture::dvd_frame_time(index, *standard)?,
-            Shape::Hd(options) => crate::hd::frame_tick(index, options)?,
-        };
+        let time = self.time_of(index)?;
         let parts = match (self.fields, self.woven.as_mut()) {
             (Some(FieldsFrom::Frames), _) => {
                 let [top, bottom] = picture_times(&self.source, time, self.shape.rate())

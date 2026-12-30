@@ -1,9 +1,10 @@
-//! M6.1344: as in Encore CS6 (docs/encore-behavior.md 9.84), a timeline whose sound goes on past its video is a title as
-//! long as its sound, in whole frames: black after the video, with a GOP at each chapter there. Sound less than a frame
-//! longer, such as the end of a Dolby Digital frame, adds none. M6.1348: after a clip that goes on the disc as it is 352 or
-//! 704 wide, or as MPEG-1, the black is in its shape (ffmpeg makes those clips and checks the disc; skipped without it).
-//! And the title goes on to the end of its subtitles, and to 12 frames after a chapter left past the rest (9.80, 9.92).
-//! M6.1354: also of its subtitles that are a disc's own pictures (a VobSub, a `.sup`).
+//! M6.1344: as in Encore CS6 (docs/encore-behavior.md 9.84), a timeline whose sound goes on past its video is a title
+//! as long as its sound, in frames as Encore counts them (M6.1661, 9.152: the last one once three quarters of it are
+//! in; whole frames before): black after the video, with a GOP at each chapter there. Sound less than three quarters of
+//! a frame longer, such as the end of a Dolby Digital frame, adds none. M6.1348: after a clip that goes on the disc as
+//! it is 352 or 704 wide, or as MPEG-1, the black is in its shape (ffmpeg makes those clips and checks the disc;
+//! skipped without it). And the title goes on to the end of its subtitles, and to 12 frames after a chapter left past
+//! the rest (9.80, 9.92). M6.1354: also of its subtitles that are a disc's own pictures (a VobSub, a `.sup`).
 
 use disccraft_mpeg2venc::Frame420;
 use disccraft_mpeg2venc::encoder::{Encoder, EncoderConfig, Format};
@@ -156,13 +157,20 @@ fn sound_past_the_video_plays_over_black() {
     }
 }
 
-/// Sound less than a frame longer than the video adds no black (Encore CS6's whole frames): 20 ms, or the end of a Dolby
-/// Digital frame (32 ms) past an NTSC frame's 33.4 ms; 34 ms adds a frame.
+/// Sound less than three quarters of a frame longer than the video adds no black (as Encore CS6 counts the frames of a
+/// sound: docs/encore-behavior.md 9.152): 20 ms or 24 ms past an NTSC frame's 33.4 ms; the end of a Dolby Digital frame
+/// (32 ms) and 34 ms add a frame. (M6.1661: 32 ms added none, a frame's whole frames.)
 #[test]
 fn less_than_a_frame_more_sound_adds_no_black() {
     let dir = TempDir::new("dvd-sound-past-video-frame").unwrap();
     // 180 frames of NTSC: 6.006 s, 288 288 samples.
-    for (more, black) in [(0_u32, false), (960, false), (1_536, false), (1_632, true)] {
+    for (more, black) in [
+        (0_u32, false),
+        (960, false),
+        (1_152, false),
+        (1_536, true),
+        (1_632, true),
+    ] {
         let project = project_of(&dir, VideoStandard::Ntsc, 180, 288_288 + more);
         let timeline = project.timelines.values().next().unwrap();
         assert_eq!(
@@ -180,8 +188,8 @@ fn less_than_a_frame_more_sound_adds_no_black() {
 }
 
 /// M6.1348: 3 s of a clip that goes on the disc as it is (352 x 480 or 704 x 480 MPEG-2, 352 x 240 MPEG-1) and 6 s of
-/// sound: black of the clip's size and coding after it, the DVD's title 6 s long, which a decoder reads without an error,
-/// black at its end.
+/// sound: black of the clip's size and coding after it, the DVD's title 6 s long, which a decoder reads without an
+/// error, black at its end. (M6.1661: 180 frames, 179.82 as Encore CS6 counts the frames of a sound; it was 179.)
 #[test]
 fn black_after_a_clip_of_another_shape_is_of_its_shape() {
     let (Some(ffmpeg), Some(ffprobe)) = (ffmpeg(), ffprobe()) else {
@@ -225,7 +233,7 @@ fn black_after_a_clip_of_another_shape_is_of_its_shape() {
         let found = project.timeline(timeline).unwrap();
         assert_eq!(
             disccraft_dvd::black_after_video(&project, found),
-            Some((90, 179)),
+            Some((90, 180)),
             "{size}"
         );
 
@@ -255,7 +263,7 @@ fn black_after_a_clip_of_another_shape_is_of_its_shape() {
             disccraft_dvd::build_video_ts_with(&project, &out, &cache, &mut |_, _| {}).unwrap();
         let seconds = f64::from(report.titles[0].duration_90k) / 90_000.0;
         assert!(
-            (seconds - 179.0 * 1_001.0 / 30_000.0).abs() < 0.04,
+            (seconds - 180.0 * 1_001.0 / 30_000.0).abs() < 0.04,
             "{size}: {seconds} s"
         );
         let vob = out.join("VIDEO_TS/VTS_01_1.VOB");
@@ -282,7 +290,7 @@ fn black_after_a_clip_of_another_shape_is_of_its_shape() {
             .trim_end_matches(',')
             .to_owned();
         let (width, height) = size.split_once('x').unwrap();
-        assert_eq!(probed, format!("{codec},{width},{height},179"), "{size}");
+        assert_eq!(probed, format!("{codec},{width},{height},180"), "{size}");
         // The last picture is black (every picture made small: the last one's bytes).
         let small = Command::new(&ffmpeg)
             .args(["-v", "error", "-i"])
@@ -300,8 +308,8 @@ fn black_after_a_clip_of_another_shape_is_of_its_shape() {
             ])
             .output()
             .unwrap();
-        assert_eq!(small.stdout.len(), 179 * 88 * 60, "{size}");
-        let last = &small.stdout[178 * 88 * 60..];
+        assert_eq!(small.stdout.len(), 180 * 88 * 60, "{size}");
+        let last = &small.stdout[179 * 88 * 60..];
         assert!(last.iter().all(|luma| *luma <= 20), "{size}");
     }
 }
@@ -671,16 +679,17 @@ fn a_clip_of_its_own_sound_with_black_kept_after_it_is_heard() {
     assert!(decoded.stderr.is_empty(), "{decoded:?}");
 }
 
-/// M6.1619: the black an audio clip keeps after its sound (`AudioClip::end_gap`: a shorter sound put in the place of the
-/// one the title was as long as, as Encore CS6's audio clip keeps its out point, docs/encore-behavior.md 9.146) is in the
-/// title as the black after the video is, on NTSC and PAL: 30 frames of video and a second of sound that keeps 60 (NTSC)
-/// or 50 (PAL) frames of black make a title of 89 or 75 frames, black after the video, and the estimate counts the black;
-/// the same clip on a timeline of sound alone makes a title as long. Each title plays its sound (ffmpeg reads it without
-/// an error). (The field is new: a build that does not read it makes titles of 30 frames and of the second of sound.)
+/// M6.1619: the black an audio clip keeps after its sound (`AudioClip::end_gap`: a shorter sound put in the place of
+/// the one the title was as long as, as Encore CS6's audio clip keeps its out point, docs/encore-behavior.md 9.146) is
+/// in the title as the black after the video is, on NTSC and PAL: 30 frames of video and a second of sound that keeps
+/// 60 (NTSC) or 50 (PAL) frames of black make a title of 90 (M6.1661: 89.97 frames, as Encore CS6 counts a sound's
+/// frames; it was 89) or 75 frames, black after the video, and the estimate counts the black; the same clip on a
+/// timeline of sound alone makes a title as long. Each title plays its sound (ffmpeg reads it without an error). (The
+/// field is new: a build that does not read it makes titles of 30 frames and of the second of sound.)
 #[test]
 fn the_black_an_audio_clip_keeps_is_in_the_title() {
     for (standard, gap, end, rate) in [
-        (VideoStandard::Ntsc, 60, 89_u32, 30_000.0_f64 / 1_001.0),
+        (VideoStandard::Ntsc, 60, 90_u32, 30_000.0_f64 / 1_001.0),
         (VideoStandard::Pal, 50, 75, 25.0),
     ] {
         let dir = TempDir::new("dvd-sound-black").unwrap();

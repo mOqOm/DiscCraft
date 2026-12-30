@@ -2,7 +2,7 @@
 //! built all the same. One that builds is on the disc, as it always was.
 
 use super::{StopItem, build_stops};
-use disccraft_project::{AssetId, Link, Project, ProjectError, Severity};
+use disccraft_project::{AssetId, DiscKind, Link, Project, ProjectError, Severity};
 use std::cell::RefCell;
 use std::collections::BTreeSet;
 
@@ -308,9 +308,10 @@ fn is_menu(item: &LeftOff) -> bool {
 }
 
 /// `project` as it is put on a disc: without what is left off it ([`left_off`], which is given too), with its button
-/// transitions as hidden titles (Encore's button Transition) and the transcoded files located for the disc's kind in their
-/// assets' place (Encore's Locate Transcoded File). M6.1375: its links that lead to nothing are what the disc has there
-/// ([`Project::with_faults_as_built`]).
+/// transitions as hidden titles (Encore's button Transition) and the transcoded files located for the disc's kind in
+/// their assets' place (Encore's Locate Transcoded File). M6.1375: its links that lead to nothing are what the disc has
+/// there ([`Project::with_faults_as_built`]; M6.1656: a slideshow of sound alone is a timeline of all its sound files,
+/// [`Project::with_faults_as_built_sounded`]).
 ///
 /// # Errors
 ///
@@ -321,10 +322,40 @@ pub fn of_the_disc(project: &Project) -> Result<(Project, Vec<LeftOff>), Project
     let disc = rest
         .as_ref()
         .unwrap_or(project)
-        .with_faults_as_built()
+        .with_faults_as_built_sounded(&|asset| crate::sound_file_frames(project, asset))
         .with_transitions_expanded()?
         .with_located_transcodes()?;
     Ok((disc, left))
+}
+
+/// M6.1633: [`of_the_disc`] as the size and the rates of the disc are counted: with the hidden title a Blu-ray's build
+/// adds for each video that plays in place of a parental chapter too ([`with_parental_titles`]). The estimate, the
+/// project's check and Transcode Now counted none of them, though the build shares the disc's room with them: of a
+/// 10-second title with a 6-second video in place of a chapter, the estimate said 33 MB of a disc that came out at 54
+/// MB, and a disc whose build stopped at once as too long for it was let go.
+///
+/// # Errors
+///
+/// As [`of_the_disc`], and when the project has no room for the hidden titles.
+pub fn counted_on_the_disc(project: &Project) -> Result<(Project, Vec<LeftOff>), ProjectError> {
+    let (disc, left) = of_the_disc(project)?;
+    Ok((with_parental_titles(disc)?, left))
+}
+
+/// M6.1633: `project` with a hidden title for each video that plays in place of a parental chapter of a Blu-ray's
+/// timeline, as its build makes them (`Project::with_parental_clips`); `project` as it is without one (a DVD's are in their
+/// titles, M6.868).
+///
+/// # Errors
+///
+/// When the project has no room for the hidden titles.
+pub fn with_parental_titles(project: Project) -> Result<Project, ProjectError> {
+    let parental =
+        (project.timelines.values()).any(|timeline| !timeline.parental_chapters.is_empty());
+    if project.settings.kind != DiscKind::BluRay || !parental {
+        return Ok(project);
+    }
+    Ok(project.with_parental_clips()?.0)
 }
 
 /// `project` without the items of `left`, and without the playlists that have nothing left to play.

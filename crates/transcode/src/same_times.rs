@@ -4,7 +4,6 @@
 //! it had decoded by then, so the same title was not the same video when it was converted again. (Its MP4 reader counts
 //! the pictures, and what reads a program or transport stream is asked for their numbers.)
 
-use std::fs;
 use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -75,7 +74,7 @@ impl SameTimes {
 /// The places in the Matroska file at `path`, as the media reader counts the time.
 fn places_of(path: &Path) -> Option<Vec<(Tick, Tick)>> {
     let mut head = [0u8; 4];
-    std::io::Read::read_exact(&mut fs::File::open(path).ok()?, &mut head).ok()?;
+    std::io::Read::read_exact(&mut crate::read_trouble::open_file(path).ok()?, &mut head).ok()?;
     if head != [0x1A, 0x45, 0xDF, 0xA3] {
         return None;
     }
@@ -84,7 +83,7 @@ fn places_of(path: &Path) -> Option<Vec<(Tick, Tick)>> {
         verify_crc: false,
         index_limit: None,
     };
-    let file = open_with(fs::File::open(path).ok()?, &options).ok()?;
+    let file = open_with(crate::read_trouble::open_file(path).ok()?, &options).ok()?;
     let number = file.track_of_kind(matroska::TrackKind::Video)?;
     let start = crate::file_start::of_matroska(&file, number)?;
     let track = file.tracks.get(number)?;

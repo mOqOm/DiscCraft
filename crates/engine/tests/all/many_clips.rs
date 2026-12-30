@@ -284,3 +284,68 @@ fn a_file_put_in_the_place_of_another_among_many_clips_asks_of_each_file_once() 
         );
     }
 }
+
+/// M6.1641: a DVD or a Blu-ray quality preset given to a file among many clips, each of a file of its own, on a
+/// timeline with a poster frame, or taken from it, asks of each file once. How long the timeline is is read after the
+/// edit (M6.1606: a poster frame past its end goes), and each question about a file asked the system again whether it
+/// had changed (167 times here, and 0.12 to 0.15 seconds for six timelines of 60 clips of 60 files with poster frames).
+/// The questions are counted, not timed.
+#[test]
+fn a_preset_given_among_many_clips_asks_of_each_file_once() {
+    let dir = TempDir::new("many-clips-preset").unwrap();
+    let clips = 24;
+    for kind in ["dvd", "bluRay"] {
+        let mut session = Session::new();
+        let _ = session
+            .execute("disc.setKind", &json!({ "kind": kind }))
+            .unwrap();
+        let mut assets = Vec::new();
+        for clip in 0..clips {
+            let path = dir.join(format!("{kind}-{clip}.m2v"));
+            std::fs::write(&path, stream()).unwrap();
+            let answer = session
+                .execute("asset.import", &json!({ "path": path }))
+                .unwrap();
+            assets.push(answer["asset"].clone());
+        }
+        let timeline = session
+            .execute("timeline.create", &json!({ "asset": assets[0] }))
+            .unwrap()["timeline"]
+            .clone();
+        for asset in &assets[1..] {
+            let _ = session
+                .execute(
+                    "timeline.appendVideo",
+                    &json!({ "timeline": timeline, "asset": asset }),
+                )
+                .unwrap();
+        }
+        let rate = session.project.settings.frame_rate();
+        let _ = session
+            .execute(
+                "timeline.setPosterFrame",
+                &json!({ "timeline": timeline, "chapter": 0, "time": rate.tick_of(5).0 }),
+            )
+            .unwrap();
+        let middle = &assets[clips / 2];
+        let (id, kbps) = if kind == "dvd" {
+            (
+                "asset.setTranscode",
+                json!({ "asset": middle, "kbps": 4000 }),
+            )
+        } else {
+            (
+                "asset.setBlurayTranscode",
+                json!({ "asset": middle, "kbps": 9000, "maxKbps": 11000 }),
+            )
+        };
+        for params in [kbps, json!({ "asset": middle, "kbps": null })] {
+            let (walks, stats) = edited(&mut session, id, &params);
+            eprintln!("{kind}: {id} {params}: {walks} walks, {stats} stats");
+            assert!(
+                stats <= u64::try_from(clips).unwrap(),
+                "{kind}: {id} {params}: {stats} stats"
+            );
+        }
+    }
+}
