@@ -280,6 +280,14 @@ pub fn plan_m2ts(
 }
 
 /// Multiplexes `streams` to `out`, or (`None`) goes through it without.
+///
+/// M6.1767: H.264 video is sent no faster than its transport buffer empties at the rate its sequence parameter set says
+/// ([`crate::tstd::avc_transport_rate`]; ITU-T H.222.0 2.14.3.1), where that is slower than the stream's packets come, if
+/// the clip is in time so: everything is in by its time, no video is planned more than [`LONGEST_LEAD`] before it, and
+/// nothing comes before a decoder has room for it.
+/// Else (and where the rate is not slower) the clip is as it was before, the video sent as the decoder's other buffer
+/// has room for it. Going through the clip first to know (without writing it) gives the clip that is then written, and
+/// [`plan_m2ts`] the same.
 fn run(
     streams: &[EsInput],
     readers: &[Option<&dyn UnitData>],
@@ -287,6 +295,85 @@ fn run(
     out: Option<&mut dyn Write>,
 ) -> Result<M2tsLayout, M2tsError> {
     validate(streams, config)?;
+    let reader = |stream: usize| readers.get(stream).copied().flatten();
+    let packet_time = packet_time(config.mux_rate)?;
+    let mut firsts = Vec::with_capacity(streams.len());
+    for (index, stream) in streams.iter().enumerate() {
+        firsts.push(if stream.kind.is_video() && !stream.units.is_empty() {
+            unit_data(streams, index, 0, reader(index))?
+        } else {
+            Cow::default()
+        });
+    }
+    let rates: Vec<Option<u64>> = streams
+        .iter()
+        .zip(&firsts)
+        .map(|(stream, first)| slower_rate(stream.kind, first, packet_time))
+        .collect();
+    let clip = (streams, readers, (config, stop), &firsts[..]);
+    let tried = if rates.iter().any(Option::is_some) {
+        schedule(clip, &rates, None, true)?
+    } else {
+        None
+    };
+    let missing = || M2tsError("missing multiplexing".to_string());
+    match (tried, out) {
+        (Some(layout), None) => Ok(layout),
+        (Some(_), Some(out)) => schedule(clip, &rates, Some(out), false)?.ok_or_else(missing),
+        (None, out) => schedule(clip, &vec![None; streams.len()], out, false)?.ok_or_else(missing),
+    }
+}
+
+/// M6.1767: [`mux_m2ts`] as it was before: H.264 sent as the decoder's other buffer has room for it.
+#[cfg(test)]
+pub(crate) fn mux_as_before(
+    streams: &[EsInput],
+    config: &MuxConfig,
+    out: &mut dyn Write,
+) -> Result<M2tsLayout, M2tsError> {
+    validate(streams, config)?;
+    let firsts: Vec<Cow<'_, [u8]>> = streams
+        .iter()
+        .map(|stream| match stream.units.first() {
+            Some(unit) if stream.kind.is_video() => Cow::Borrowed(&unit.data[..]),
+            _ => Cow::default(),
+        })
+        .collect();
+    let never: fn() -> bool = || false;
+    let clip = (streams, &[][..], (config, never), &firsts[..]);
+    let layout = schedule(clip, &vec![None; streams.len()], Some(out), false)?;
+    layout.ok_or_else(|| M2tsError("missing multiplexing".to_string()))
+}
+
+/// M6.1767: the rate (bit/s) a stream of `kind` that starts with `first` is sent no faster than: of H.264 video, that its
+/// transport buffer empties at, when a transport packet leaves it slower than a source packet comes (`packet_time`, 27
+/// MHz); faster, the clip is the same without it.
+fn slower_rate(kind: StreamKind, first: &[u8], packet_time: u64) -> Option<u64> {
+    if kind != StreamKind::H264Video {
+        return None;
+    }
+    let rate = crate::tstd::avc_transport_rate_in(first)?;
+    let leak = crate::tstd::transport_packet_ticks(rate)?;
+    (leak > packet_time).then_some(rate)
+}
+
+/// What [`run`] multiplexes: the streams, their readers, the settings and Stop, and each stream's first unit.
+type Clip<'a> = (
+    &'a [EsInput],
+    &'a [Option<&'a dyn UnitData>],
+    (&'a MuxConfig, fn() -> bool),
+    &'a [Cow<'a, [u8]>],
+);
+
+/// Multiplexes a clip to `out`, or (`None`) goes through it without, its H.264 sent no faster than the rates of `rates`
+/// ([`slower_rate`]); `None` when it is to `give_up` and is not in time so (a packet late or before its decoder has
+/// room for it, or video planned more than [`LONGEST_LEAD`] before its time): at the first such packet.
+fn schedule(
+    (streams, readers, (config, stop), firsts): Clip<'_>,
+    rates: &[Option<u64>],
+    out: Option<&mut dyn Write>,
+    give_up: bool,
+) -> Result<Option<M2tsLayout>, M2tsError> {
     let written = out.is_some();
     let reader = |stream: usize| readers.get(stream).copied().flatten();
 
@@ -294,16 +381,16 @@ fn run(
     let pmt_section = build_pmt_section(streams)?;
     let mut decoders = Vec::with_capacity(streams.len());
     for (index, stream) in streams.iter().enumerate() {
-        let first = if stream.kind.is_video() && !stream.units.is_empty() {
-            unit_data(streams, index, 0, reader(index))?
-        } else {
-            Cow::default()
-        };
-        decoders.push(Decoder::new(stream.kind, &first));
+        let first = firsts.get(index).map_or(&[][..], |first| &first[..]);
+        let rate = rates.get(index).copied().flatten();
+        decoders.push(Decoder::new(stream.kind, first, rate));
     }
     let leaks: Vec<u64> = decoders.iter().map(Decoder::leak).collect();
     let room = Room::of_streams(streams, readers, config);
-    let (mut queues, start) = build_queues(streams, readers, &leaks, (packet_time, &room))?;
+    let (mut queues, start, lead) = build_queues(streams, readers, &leaks, (packet_time, &room))?;
+    if give_up && lead > Some(LONGEST_LEAD) {
+        return Ok(None);
+    }
     subtitles_follow(&mut queues, streams, &config.starts);
     let start = start.unwrap_or(0);
 
@@ -405,11 +492,19 @@ fn run(
 
         if let Some(packet) = lane.packets.next() {
             if scheduler.t > item.deadline {
+                if give_up {
+                    return Ok(None);
+                }
                 scheduler.late = scheduler
                     .late
                     .checked_add(1)
                     .ok_or_else(|| M2tsError("late packet count overflow".to_string()))?;
                 let _ = late_at.get_or_insert(item.deadline);
+            }
+            // M6.1767: nor where a packet would come before a decoder has room for it (as of video that takes more than
+            // it says), which the clip as it was before may not need.
+            if give_up && scheduler.t < lane.decoder.room_at(item.deadline) {
+                return Ok(None);
             }
             lane.decoder.push(scheduler.t, item.deadline);
             scheduler.write_source(&packet)?;
@@ -432,13 +527,13 @@ fn run(
         scheduler.write_source(&packet)?;
     }
 
-    Ok(M2tsLayout {
+    Ok(Some(M2tsLayout {
         source_packets: scheduler.spn,
         ep_map,
         ep_pid: first_video_pid,
         late_packets: scheduler.late,
         late_at: late_at.map(|time| time / TICKS_PER_90KHZ),
-    })
+    }))
 }
 
 /// Validate multiplexer inputs.
@@ -566,14 +661,16 @@ fn pes_length(
 }
 
 /// Build per-stream PES queues and the initial clock (`packet_time`: one source packet at the mux rate, 27 MHz; `room`:
-/// what the sounds leave the video; `leaks`: each stream's [`Decoder::leak`]).
+/// what the sounds leave the video; `leaks`: each stream's [`Decoder::leak`]), and (M6.1767) the longest that video is
+/// planned to come before its time (27 MHz).
 fn build_queues(
     streams: &[EsInput],
     readers: &[Option<&dyn UnitData>],
     leaks: &[u64],
     (packet_time, room): (u64, &Room),
-) -> Result<(Vec<VecDeque<PesItem>>, Option<u64>), M2tsError> {
+) -> Result<(Vec<VecDeque<PesItem>>, Option<u64>, Option<u64>), M2tsError> {
     let mut queues = Vec::with_capacity(streams.len());
+    let mut longest = None;
 
     for (index, stream) in streams.iter().enumerate() {
         let mut queue = VecDeque::new();
@@ -637,6 +734,7 @@ fn build_queues(
             if queue.iter().map(lead).max() > Some(LONGEST_LEAD) {
                 plan_ahead(queue, fastest, 0);
             }
+            longest = longest.max(queue.iter().map(lead).max());
             for item in queue.iter_mut() {
                 item.earliest = item.send_by.saturating_sub(window);
             }
@@ -669,7 +767,7 @@ fn build_queues(
         .filter(|(stream, _)| !waits || !stream.kind.is_graphics())
         .filter_map(|(_, queue)| queue.iter().map(|item| item.earliest).min())
         .min();
-    Ok((queues, start))
+    Ok((queues, start, longest))
 }
 
 /// The last picture of the video in `streams` that a player can start at and is presented no later than `pts`: its

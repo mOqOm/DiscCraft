@@ -153,6 +153,8 @@ pub use updates::UPDATE_APP;
 pub use xor_line::XorLines;
 
 #[cfg(test)]
+mod ac3_read_tests;
+#[cfg(test)]
 mod big_project_tests;
 #[cfg(test)]
 mod context_menu_tests;
@@ -161,11 +163,21 @@ mod cover_tests;
 #[cfg(test)]
 mod disc_writer_tests;
 #[cfg(test)]
+mod earlier_cache_tests;
+#[cfg(test)]
 mod evening_tests;
+#[cfg(test)]
+mod flac_read_tests;
 #[cfg(test)]
 mod keyboard_walk_tests;
 #[cfg(test)]
+mod last_frame_tests;
+#[cfg(test)]
 mod menu_bar_tests;
+#[cfg(test)]
+mod popup_frame_tests;
+#[cfg(test)]
+mod replace_reads_tests;
 #[cfg(test)]
 mod settle_tests;
 #[cfg(test)]
@@ -174,6 +186,8 @@ mod sweep_tests;
 mod ui_test;
 #[cfg(test)]
 mod undo_steps_tests;
+#[cfg(test)]
+mod window_reads_tests;
 
 #[cfg(test)]
 mod tests {

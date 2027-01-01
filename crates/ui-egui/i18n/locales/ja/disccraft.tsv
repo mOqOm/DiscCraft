@@ -1183,6 +1183,8 @@
 	On a DVD, random and shuffle play pick from the first 64 entries only.	DVD では、ランダム再生とシャッフル再生は先頭の 64 エントリーからだけ選びます。
 	The project needs about {needed}, more than the disc holds ({capacity}).	プロジェクトには約 {needed} 必要で、ディスクに入る量 ({capacity}) を超えています。
 	The project does not fit on the disc: {message}	プロジェクトがディスクに収まりません: {message}
+	The sound, the menus and the rest of the disc leave no room for the video to convert ({seconds} s), which needs {least} at least. Take something off the disc, or choose a larger one.	音、メニューなど、ディスクのほかのものが場所を取り、変換するビデオ（{seconds} 秒）の入る所が残りません（少なくとも {least} 要ります）。ディスクに入れるものを減らすか、大きいディスクを選んでください。
+	The video to convert ({seconds} s) would have {rate} on this disc, less than the {least} it needs at least. Take something off the disc, or choose a larger one.	変換するビデオ（{seconds} 秒）は、このディスクでは {rate} にしかならず、少なくとも要る {least} に足りません。ディスクに入れるものを減らすか、大きいディスクを選んでください。
 	The disc's size cannot be estimated: {message}	ディスクの使用量を見積もれません: {message}
 	The video's bit rate ({rate}) is below {least}: the picture may be poor. Shorten the titles or choose a larger disc.	ビデオのビットレート ({rate}) が {least} を下回っています。画質が落ちることがあります。タイトルを短くするか、大きいディスクを選んでください。
 	The video's bit rate is low: the picture may be poor.	ビデオのビットレートが低く、画質が落ちることがあります。
@@ -1560,6 +1562,8 @@
 	A GOP of {n} frames at {time}: a DVD takes up to {most}	{time} に {n} フレームの GOP があります (DVD は {most} フレームまで)
 	A GOP of {n} frames at {time}: MPEG-2 on a Blu-ray takes up to {most}	{time} に {n} フレームの GOP があります (Blu-ray の MPEG-2 は {most} フレームまで)
 	A buffer of {asked} Mbit at {rate} Mbit/s: its level allows {most} Mbit at {top} Mbit/s	{rate} Mbit/s で {asked} Mbit のバッファーを使います (レベルの上限は {top} Mbit/s で {most} Mbit)
+	{layout} channels at {kbps} kbit/s and {khz} kHz	{layout} チャンネル、{kbps} kbit/s、{khz} kHz
+	Its Dolby Digital changes from {from} to {to} at {time} of the file: it is converted into one form for the disc	ファイルの {time} で Dolby Digital が {from} から {to} に変わります (ディスクには 1 つの形に変換して入れます)
 	A buffer of {asked} Mbit at {rate} Mbit/s: more than a Blu-ray player has ({most} Mbit at {top} Mbit/s), as graphics cards' exports often ask	{rate} Mbit/s で {asked} Mbit のバッファーを使います (Blu-ray のプレーヤーの上限 {top} Mbit/s で {most} Mbit より大きい。グラフィックスカードの書き出しによくあります)
 	A decoder keeps {kept} of its frames, more than the {room} the stream says or its level allows, as graphics cards' exports that refer to B pictures do	デコーダーがフレームを {kept} 枚持ちます (ストリームの言う数かレベルの上限の {room} 枚より多い。B ピクチャーを参照するグラフィックスカードの書き出しによくあります)
 	Its pictures' messages say other times than they can be decoded at	絵のメッセージ (SEI) の言う時刻にデコードできません
@@ -1980,7 +1984,7 @@ xmp:tiff	Copyright	著作権
 	Stops the build; what is already transcoded is kept for the next build	ビルドを止めます。トランスコードが済んだ分は次のビルドのために残ります
 	More comes before the layer break than layer 0 holds.	レイヤーブレークまでの分がレイヤー 0 に入りきりません。
 	More comes after the layer break than before it (layer 1 holds no more than layer 0).	レイヤーブレークのあとの分が前の分より多くなっています (レイヤー 1 はレイヤー 0 以下)。
-	Video and sound {streams}, menus {menus}, subtitles {subtitles}, multiplexing {mux}, ROM content {rom}	ビデオと音声 {streams}、メニュー {menus}、字幕 {subtitles}、多重化 {mux}、ROM コンテンツ {rom}
+	Video and sound {streams}, menus {menus}, subtitles {subtitles}, multiplexing {mux}, ROM content {rom}, file system and navigation {fs}	ビデオと音声 {streams}、メニュー {menus}、字幕 {subtitles}、多重化 {mux}、ROM コンテンツ {rom}、ファイルシステムとナビゲーション {fs}
 	Layer 0 (up to the layer break): about {layer0} of {most}. Layer 1: about {layer1}, at most as much as layer 0.	レイヤー 0 (レイヤーブレークまで): 約 {layer0} / {most}。レイヤー 1: 約 {layer1} (レイヤー 0 以下)。
 	Room left: {room0} on layer 0, {room1} on layer 1.	空き: レイヤー 0 に {room0}、レイヤー 1 に {room1}。
 	{size} used for multiplexing.	多重化に {size} を使います。
@@ -2012,6 +2016,7 @@ xmp:tiff	Copyright	著作権
 	Blu-ray Subtitles to Subtitle Tracks	Blu-ray の字幕を字幕トラックに
 	Change Graphic	グラフィックを変更
 	Change Graphic Order	グラフィックの順序を変更
+	Change Layer Lock	レイヤーのロックを変更
 	Change Layer Visibility	レイヤーの表示を変更
 	Change Menu Preferences	メニューの環境設定を変更
 	Change Motion Buttons	モーションボタンを変更
@@ -2227,6 +2232,8 @@ xmp:tiff	Copyright	著作権
 	Untitled project	名前のないプロジェクト
 	Autosave failed: {error}. Save the project to keep the changes.	自動保存できませんでした: {error}。変更を残すには、プロジェクトを保存してください。
 	Recovered: {name}	復元しました: {name}
+	{name} was recovered in another DiscCraft: it is open there, with its unsaved changes.	{name} はほかの DiscCraft で復元されました。保存していない変更とともに、そちらで開いています。
+	The autosaved copy of {name} is no longer there: its project was saved, closed or discarded in another DiscCraft, or the copy was deleted.	{name} の自動保存のコピーはもうありません。ほかの DiscCraft でプロジェクトを保存したか、閉じたか、破棄したか、コピーが削除されています。
 	The autosaved copy could not be opened: {error}	自動保存のコピーを開けませんでした: {error}
 	The autosaved copy could not be opened: {error}. It is kept as {path} and not offered again.	自動保存のコピーを開けませんでした: {error}。{path} として残したので、次からは聞きません。
 	Recover Unsaved Work	保存していない作業の復元

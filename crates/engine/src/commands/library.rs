@@ -36,7 +36,7 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
         label: "Place Library Button",
         menu: &["Library"],
         shortcut: None,
-        params: r#"{"menu": id, "preset"?: string, "button"?: ButtonSpec, "label"?: string, "x"?: n, "y"?: n (the button's centre, frame pixels: where it was dropped)}"#,
+        params: r#"{"menu": id, "preset"?: string, "button"?: ButtonSpec, "label"?: string, "x"?: n, "y"?: n (the button's centre, frame pixels: where it was dropped; left out: down then across from the title-safe corner, clear of the buttons)}"#,
         enabled: always_enabled,
         run: run_place,
         journal: true,

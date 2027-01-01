@@ -174,6 +174,18 @@ pub(crate) fn video_bytes(path: &Path) -> Option<u64> {
     )
 }
 
+/// M6.1700: how many samples the video track of the MP4 or QuickTime file `path` has (`None`: not such a file, or one
+/// without video): its pictures ([`crate::demux::kept_video_pictures`]).
+pub(crate) fn video_pictures(path: &Path) -> Option<u64> {
+    if !is_mp4(path) {
+        return None;
+    }
+    let source = fs::File::open(path).ok()?;
+    let file = isobmff::open(&source).ok()?;
+    let info = file.tracks.get(file.track_of_kind(TrackKind::Video)?)?;
+    u64::try_from(info.samples.len()).ok()
+}
+
 /// Whether the file starts with one of the boxes an MP4 or QuickTime file starts with.
 pub(crate) fn is_mp4(path: &Path) -> bool {
     let mut head = [0u8; 8];

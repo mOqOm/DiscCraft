@@ -6,14 +6,35 @@
 //!   to the end of the stream (C.1.1: it is not started again), and through pictures whose parameter sets have no HRD
 //!   parameters it cannot: their messages do not say when they leave the buffer (D.2.3: no delays without them), and nothing
 //!   says how fast their bits come (E.2.1, NOTE 14). A Blu-ray's video says it throughout.
+//! - M6.1773: where both say a buffer, it may be another: H.264 lets the rate and the size change where the active parameter
+//!   set does (C.1.1: the model of the buffer goes on, at the new rate from the first bit of the picture on, with a larger
+//!   buffer from then, a smaller one once the picture is taken out), and so the check counts it. What is published of the
+//!   Blu-ray format does not say whether a player does: a warning says where it changes, and from what to what.
 //! - The frames a decoder keeps (`max_dec_frame_buffering`, or what its level allows when it is not said) and the size of a
 //!   frame stay as they are at an IDR picture before which pictures wait to be shown: where one changes, a decoder that goes
 //!   by Annex C drops them (C.4.4, `no_output_of_prior_pics_flag` taken to be 1; 7.4.3: a decoder may, but should not).
 
-use super::super::Severity::Error;
+use super::super::Severity::{Error, Warning};
 use super::avc::{Avc, frames_allowed};
 use super::found::Found;
-use super::h264::Sps;
+use super::h264::{Hrd, Sps};
+
+/// M6.1773: what the HRD parameters of the NAL units and of the VCL ones say of the first buffer: its rate, its size and
+/// whether it is filled all the time.
+fn buffers(sps: &Sps) -> [Option<(i64, i64, bool)>; 2] {
+    [&sps.nal_hrd, &sps.vcl_hrd]
+        .map(|hrd| hrd.as_ref().map(|hrd| (hrd.rate, hrd.size, hrd.constant)))
+}
+
+/// A buffer, as the check says it.
+fn said(hrd: &Hrd) -> String {
+    format!(
+        "{:.1} Mbit/s{} and a buffer of {:.1} Mbit",
+        hrd.rate as f64 / 1e6,
+        if hrd.constant { " all the time" } else { "" },
+        hrd.size as f64 / 1e6
+    )
+}
 
 /// What of a parameter set a decoder's picture buffer goes by (C.4.4): the frames it keeps, and a frame's macroblocks across
 /// and down.
@@ -25,8 +46,49 @@ fn kept(sps: &Sps) -> (u32, u32, u32) {
 }
 
 impl Avc {
+    /// M6.1773: where the buffer the parameter sets say changes, one warning (with how many like it), the place and from
+    /// what to what. (A build asks it too: [`super::H264Messages::errors`].)
+    pub(super) fn check_buffer_changes(&self, found: &mut Found) {
+        let mut before: Option<&Sps> = None;
+        for (at, coded) in self.coded.iter().enumerate() {
+            let Some(sps) = self.sps(coded) else {
+                continue;
+            };
+            let Some(last) = before.replace(sps) else {
+                continue;
+            };
+            // (Of the NAL units, else of the VCL ones, where both say one and it is another.)
+            let (own, other) = (buffers(sps), buffers(last));
+            let changed =
+                |at: usize| matches!((own[at], other[at]), (Some(one), Some(two)) if one != two);
+            let (which, new, old) = if changed(0) {
+                ("", &sps.nal_hrd, &last.nal_hrd)
+            } else if changed(1) {
+                (" (the VCL units')", &sps.vcl_hrd, &last.vcl_hrd)
+            } else {
+                continue;
+            };
+            let (Some(new), Some(old)) = (new, old) else {
+                continue;
+            };
+            found.add(
+                Warning,
+                ("buffer", "changes"),
+                || self.place(at),
+                || {
+                    format!(
+                        "its parameter set says {}{which}, that of the picture before {}: H.264 lets the buffer change where the parameter set does (C.1.1), and it is counted so; whether a Blu-ray player does is not known",
+                        said(new),
+                        said(old)
+                    )
+                },
+            );
+        }
+    }
+
     /// Checks where the parameter sets of the pictures change.
     pub(super) fn check_parts(&self, found: &mut Found) {
+        self.check_buffer_changes(found);
         let mut before: Option<&Sps> = None;
         for (at, coded) in self.coded.iter().enumerate() {
             let Some(sps) = self.sps(coded) else {

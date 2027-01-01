@@ -223,12 +223,37 @@ fn marker_time(drag: Option<MarkerDrag>, index: usize, chapter_time: f64) -> f64
 
 /// M6.1428: a video clip's last frame being made on a thread of its own ([`DiscCraftApp::clip_last_frame`]).
 pub(crate) struct LastFrameMaking {
-    /// The video asset it is of.
-    video: u64,
+    /// What it is of ([`LastFrameKey`]).
+    key: LastFrameKey,
     /// Its texture's name.
     name: String,
     /// The picture, as it comes (`None`: none there).
     coming: std::sync::mpsc::Receiver<Option<disccraft_engine::FramePicture>>,
+}
+
+/// M6.1787: what a clip's last frame is kept by: its video asset and the place in its file, in microseconds.
+pub(crate) type LastFrameKey = (u64, i64);
+
+/// M6.1787: how many last frames are kept at most ([`DiscCraftApp::keep_last_frame`]): each trim of a last clip is
+/// another picture, of 128 x 72.
+pub(crate) const LAST_FRAMES_KEPT: usize = 64;
+
+/// M6.1787: the picture at the end of the last of `clips` (in the order of the track, the one it is drawn on): its video
+/// asset and the place in its file, half a frame of its title (at `rate`, numerator and denominator) before the end of its
+/// trim, inside the title's last frame. `None` without a clip or while its length is not known.
+pub(crate) fn last_picture(
+    clips: &[crate::playback::ClipSpan],
+    rate: (u32, u32),
+) -> Option<(disccraft_project::AssetId, f64)> {
+    let clip = clips.last()?;
+    if !(clip.duration > 0.0 && clip.duration.is_finite() && clip.source.is_finite()) {
+        return None;
+    }
+    let half = 0.5 * f64::from(rate.1.max(1)) / f64::from(rate.0.max(1));
+    Some((
+        clip.asset,
+        clip.source.max(0.0) + (clip.duration - half).max(0.0),
+    ))
 }
 
 /// Cached result of probing a timeline's video asset.
@@ -730,6 +755,7 @@ impl DiscCraftApp {
             selected: selected_chapter(ui.ctx(), id),
             drag: timeline_drag(ui, id),
         };
+        let played_at = interaction.playhead;
         // M6.1598: opened from the Project panel, Properties shows the chapter point chosen here, as Encore's (the sheet
         // of what the panel in use has chosen: docs/encore-behavior.md 9.141).
         if let Some(opened) = self.chapter_sheet_soon.take()
@@ -822,13 +848,24 @@ impl DiscCraftApp {
             ui.ctx().request_repaint_after(MEDIA_LOOK);
         }
         ui.data_mut(|data| data.insert_temp(view_key, view));
+        // M6.1740: the playhead moved here while it plays (a click or a drag on the ruler, a clip moved, a step to a clip's
+        // edge, Ctrl+wheel, a time typed, a double click on a subtitle clip, Preview from Here) plays on from where it was
+        // put, however near that is to where it played (`note_playhead_put`).
+        if (interaction.playhead - played_at).abs() > 0.0 {
+            self.note_playhead_put(crate::monitor_show::OnMonitor::Timeline(id));
+        }
         timeline_store_state(ui, id, &interaction);
         self.viewer_chapter = interaction.selected.map(|index| (id, index));
         // M6.1323: Encore greys Set Poster Frame and Save Frame as File… with the playhead in a gap (M6.1335: and on a
         // timeline with no video, which plays black; M6.1344: and after the video, while the sound goes on).
+        // M6.1743: and at the end and past it, where → takes the playhead (docs/encore-behavior.md 9.161).
+        // M6.1752: from half a frame of its title before it (half of the standard's was a whole frame of a 720p title
+        // of 59.94 or 50).
+        let half = 0.5 / frames_per_second(snapshot.tc_num, snapshot.tc_den).max(1.0);
         let gap = snapshot.video == disccraft_project::NO_VIDEO.0
             || in_a_gap(&snapshot.spans, interaction.playhead)
-            || after_the_video(&snapshot.spans, duration, interaction.playhead);
+            || after_the_video(&snapshot.spans, duration, interaction.playhead)
+            || length.is_some_and(|length| length > 0.0 && interaction.playhead >= length - half);
         if gap {
             self.playhead_in_gap = Some(id);
         } else if self.playhead_in_gap == Some(id) {
@@ -855,7 +892,6 @@ impl DiscCraftApp {
         interaction: &mut TimelineInteraction,
     ) {
         let height = canvas_height(&snapshot.tracks);
-        let video = disccraft_project::AssetId(snapshot.video);
         // M6.1336: a still clip at the end shows its picture there.
         let last_asset = snapshot
             .more_video
@@ -863,8 +899,10 @@ impl DiscCraftApp {
             .map_or(snapshot.video, |(asset, _)| *asset);
         let last = match self.still_thumb(ui.ctx(), id, snapshot.more_video.len(), last_asset) {
             Some(texture) => texture,
-            None => self.clip_last_frame(ui.ctx(), video, duration),
+            None => self.clip_last_frame(ui.ctx(), id, (snapshot.tc_num, snapshot.tc_den)),
         };
+        #[cfg(test)]
+        self.end_picture.clone_from(&last);
         let (canvas, response) = ui.allocate_exact_size(
             egui::vec2(ui.available_width().max(60.0), height),
             egui::Sense::click_and_drag(),
@@ -906,8 +944,11 @@ impl DiscCraftApp {
             // (M6.1406: a frame of its title.)
             let (num, den) = timecode_rate(&self.session.project, id);
             let fps = f64::from(num) / f64::from(den.max(1));
+            // M6.1743: past the end too, as → (Encore's help gives them the same words; 9.161 has → go on). M6.1749: as
+            // far as → goes (`furthest`), which Encore CS6's goes (docs/encore-behavior.md 9.162).
+            let far = crate::monitor_controls::furthest(duration, (num, den));
             interaction.playhead =
-                crate::monitor_controls::step_frames(interaction.playhead, frames, fps, duration);
+                crate::monitor_controls::step_frames(interaction.playhead, frames, fps, far);
             ui.ctx().request_repaint();
         }
         let scrolled = craft_timeline::wheel_scroll(ui, canvas, view, duration, |x| {
@@ -1597,32 +1638,43 @@ impl DiscCraftApp {
         Some(texture)
     }
 
-    /// The last frame of a video asset (cached per asset; `asset.frame` at one frame before the end). M6.1428: it is read
-    /// and decoded on a thread of its own, one at a time, and kept when it comes ([`Self::take_last_frame`]): the window's
-    /// thread made it, in the first pass after a timeline was opened, 0.25 to 0.4 seconds for a 30-minute H.264 1080p
-    /// video in a release build (the GOP before its end decoded). While its file is still opening, it is asked again once
-    /// it is open. The headless test window, which waits for reads ([`DiscCraftApp::wait_reads`]), makes it at once.
+    /// The last frame of timeline `id`'s last video clip, drawn at its end: the picture at the end of its trim
+    /// ([`last_picture`], its title's frames at `rate`), cached by its file and the place in it. M6.1787: it was the first
+    /// clip's file at the timeline's length (less a frame of the disc's standard), cached by the file: the first clip's
+    /// picture after another clip, the picture at the clip's length from the start of its file after a trimmed start, and
+    /// one past a trimmed end after a gap or with more sound or subtitles after the video (the file's last). M6.1428: it is
+    /// read and decoded on a thread of its own, one at a time, and kept when it comes ([`Self::take_last_frame`]): the
+    /// window's thread made it, in the first pass after a timeline was opened, 0.25 to 0.4 seconds for a 30-minute H.264
+    /// 1080p video in a release build (the GOP before its end decoded). While its file is still opening, it is asked again
+    /// once it is open. The headless test window, which waits for reads ([`DiscCraftApp::wait_reads`]), makes it at once.
     fn clip_last_frame(
         &mut self,
         ctx: &egui::Context,
-        video: disccraft_project::AssetId,
-        duration: f64,
+        id: TimelineId,
+        rate: (u32, u32),
     ) -> Option<egui::TextureHandle> {
         self.take_last_frame(ctx);
-        if let Some(cached) = self.last_frames.get(&video.0) {
+        let clips = self.timeline_clips(id);
+        let (video, seconds) = last_picture(&clips, rate)?;
+        // (`as` saturates: the microseconds are only a key.)
+        let key: LastFrameKey = (video.0, (seconds * 1e6).round() as i64);
+        if let Some(cached) = self.last_frames.get(&key) {
             return cached.clone();
         }
         if self.last_frame_making.is_some() {
             return None;
         }
-        let (num, den) = frame_rate(self.session.project.settings.standard);
-        let step = f64::from(den.max(1)) / f64::from(num.max(1));
-        let seconds = (duration - step).max(0.0);
-        let name = format!("clip_last_frame_{}", video.0);
-        // Not waited for: asked again once the file is open.
-        let asked = self
-            .session
-            .frame_asked(&json!({ "asset": video.0, "seconds": seconds, "wait": false }));
+        let name = format!("clip_last_frame_{}_{}", key.0, key.1);
+        // Not waited for: asked again once the file is open. M6.1782: of the size and shape of the pictures along the
+        // clip (`clip_thumbs`); it was the 720 x 480 frame of a 4:3 screen, with black bands above and below a 16:9 video.
+        let (width, height) = crate::clip_thumbs::THUMB_SIZE;
+        let asked = self.session.frame_asked(&json!({
+            "asset": video.0,
+            "seconds": seconds,
+            "width": width,
+            "height": height,
+            "wait": false,
+        }));
         let making = match asked {
             Ok(disccraft_engine::FrameAsked::ToMake(making)) => making,
             Ok(disccraft_engine::FrameAsked::Answered(disccraft_engine::FrameAnswer::Pending)) => {
@@ -1633,11 +1685,11 @@ impl DiscCraftApp {
                 picture,
             ))) => {
                 let texture = crate::project_panel::picture_texture(ctx, &name, &picture);
-                let _ = self.last_frames.insert(video.0, texture.clone());
+                self.keep_last_frame(key, texture.clone());
                 return texture;
             }
             Err(_) => {
-                let _ = self.last_frames.insert(video.0, None);
+                self.keep_last_frame(key, None);
                 return None;
             }
         };
@@ -1648,7 +1700,7 @@ impl DiscCraftApp {
         if self.wait_reads {
             let texture = make()
                 .and_then(|picture| crate::project_panel::picture_texture(ctx, &name, &picture));
-            let _ = self.last_frames.insert(video.0, texture.clone());
+            self.keep_last_frame(key, texture.clone());
             return texture;
         }
         let (send, coming) = std::sync::mpsc::channel();
@@ -1660,15 +1712,27 @@ impl DiscCraftApp {
                 wake.request_repaint();
             });
         if started.is_ok() {
-            self.last_frame_making = Some(LastFrameMaking {
-                video: video.0,
-                name,
-                coming,
-            });
+            self.last_frame_making = Some(LastFrameMaking { key, name, coming });
         } else {
-            let _ = self.last_frames.insert(video.0, None);
+            self.keep_last_frame(key, None);
         }
         None
+    }
+
+    /// M6.1787: keeps a last frame, and no more than [`LAST_FRAMES_KEPT`] of them (others go, to be made again when
+    /// they are drawn).
+    pub(crate) fn keep_last_frame(
+        &mut self,
+        key: LastFrameKey,
+        texture: Option<egui::TextureHandle>,
+    ) {
+        let _ = self.last_frames.insert(key, texture);
+        while self.last_frames.len() > LAST_FRAMES_KEPT {
+            let Some(other) = self.last_frames.keys().copied().find(|kept| *kept != key) else {
+                break;
+            };
+            let _ = self.last_frames.remove(&other);
+        }
     }
 
     /// M6.1428: keeps the last frame made on a thread of its own ([`Self::clip_last_frame`]) once it has come.
@@ -1686,7 +1750,7 @@ impl DiscCraftApp {
                 return;
             }
         };
-        let _ = self.last_frames.insert(making.video, made);
+        self.keep_last_frame(making.key, made);
     }
 
     /// Builds an owned snapshot of the timeline data needed by the view.
@@ -2081,17 +2145,13 @@ impl DiscCraftApp {
         let width = (view.width).max(1.0);
         let playhead_x = view.left + ((interaction.playhead - view.scroll) * view.pps) as f32;
         match self.view_request.take() {
-            Some(ViewRequest::ZoomIn) => {
-                view.zoom_about(1.25, interaction.playhead, playhead_x, width, duration);
-            }
-            Some(ViewRequest::ZoomOut) => {
-                view.zoom_about(
-                    1.0 / 1.25,
-                    interaction.playhead,
-                    playhead_x,
-                    width,
-                    duration,
-                );
+            // M6.1742: a step for each press (one after another, as when pressed in passes of their own).
+            Some(ViewRequest::Zoom(steps)) => {
+                let factor = if steps > 0 { 1.25 } else { 1.0 / 1.25 };
+                let most = u32::try_from(crate::panel_keys::MOST_PRESSES).unwrap_or(1);
+                for _ in 0..steps.unsigned_abs().min(most) {
+                    view.zoom_about(factor, interaction.playhead, playhead_x, width, duration);
+                }
             }
             Some(ViewRequest::Fit) => view.fit_pending = true,
             Some(ViewRequest::AddChapterPoint) => {
@@ -2135,11 +2195,8 @@ impl DiscCraftApp {
         if !self.chapter_adds_at(id, playhead) {
             return;
         }
-        let time = seconds_to_ticks(playhead.clamp(0.0, duration));
-        let _ = self.run_command(
-            "timeline.addChapter",
-            json!({"timeline": id.0, "time": time}),
-        );
+        // (M6.1757: 0.4 seconds from the others, `add_chapter_at`.)
+        let _ = self.add_chapter_at(id, seconds_to_ticks(playhead.clamp(0.0, duration)));
     }
 
     /// Encore's timeline and source times in the timeline header (M6.483): hot text that a drag moves a frame a point
@@ -2164,6 +2221,7 @@ impl DiscCraftApp {
         let frame_seconds = 1.0 / fps;
         let playhead = interaction.playhead;
         let mut moved_to: Option<f64> = None;
+        let mut typed = false;
         match crate::hot_text::hot_timecode(
             ui,
             Id::unique("timeline_time").with(id.0),
@@ -2177,7 +2235,10 @@ impl DiscCraftApp {
             }
             crate::hot_text::HotChange::Typed(text) => {
                 match disccraft_project::parse_time_at(&text, tc_rate) {
-                    Ok(time) => moved_to = Some(ticks_to_seconds(time.0)),
+                    Ok(time) => {
+                        moved_to = Some(ticks_to_seconds(time.0));
+                        typed = true;
+                    }
                     Err(_) => self.status = not_a_time(&text),
                 }
             }
@@ -2234,8 +2295,16 @@ impl DiscCraftApp {
                 );
             }
         }
+        // M6.1749: past the end too, as in Encore CS6 (docs/encore-behavior.md 9.162; it was kept to the end): as far as →
+        // goes, a time typed a frame further.
         if let Some(seconds) = moved_to {
-            interaction.playhead = seconds.clamp(0.0, duration.max(0.0));
+            let far = crate::monitor_controls::furthest(duration.max(0.0), (tc_num, tc_den));
+            let far = if typed {
+                crate::monitor_controls::typed_furthest(far, fps)
+            } else {
+                far
+            };
+            interaction.playhead = seconds.clamp(0.0, far);
         }
     }
 
@@ -2768,10 +2837,8 @@ impl DiscCraftApp {
                 .menu_item_enabled(fits, tl!("Add Chapter Point Here"))
                 .clicked()
             {
-                let _ = self.run_command(
-                    "timeline.addChapter",
-                    json!({"timeline": id.0, "time": seconds_to_ticks(time)}),
-                );
+                // (M6.1757: 0.4 seconds from the others, `add_chapter_at`.)
+                let _ = self.add_chapter_at(id, seconds_to_ticks(time));
             }
             // The first chapter point cannot be removed.
             let removable = hit.filter(|index| *index > 0);
@@ -3416,7 +3483,7 @@ impl DiscCraftApp {
         {
             if response.drag_delta().x.abs() > 0.0 {
                 interaction.playhead =
-                    x_to_time(point.x, frame.origin_x, frame.zoom).clamp(0.0, frame.duration);
+                    x_to_time(point.x, frame.origin_x, frame.zoom).clamp(0.0, far_on(frame));
             }
             return;
         }
@@ -3457,7 +3524,7 @@ impl DiscCraftApp {
             }
 
             interaction.playhead =
-                x_to_time(point.x, frame.origin_x, frame.zoom).clamp(0.0, frame.duration);
+                x_to_time(point.x, frame.origin_x, frame.zoom).clamp(0.0, far_on(frame));
             interaction.selected = None;
         }
     }
@@ -5238,6 +5305,13 @@ fn flag_band(ruler: Rect) -> Rect {
     )
 }
 
+/// M6.1749: how far a press or a drag on the timeline of `frame` takes its playhead: past its end as far as → goes, as
+/// Encore CS6's ruler (docs/encore-behavior.md 9.162; it was kept to the end).
+fn far_on(frame: &TimelineFrame<'_>) -> f64 {
+    let rate = (frame.snapshot.tc_num, frame.snapshot.tc_den);
+    crate::monitor_controls::furthest(frame.duration.max(0.0), rate)
+}
+
 /// The ruler at the top of the timeline's canvas.
 fn ruler_of(canvas: Rect) -> Rect {
     Rect::from_min_max(
@@ -5612,7 +5686,7 @@ impl DiscCraftApp {
     /// M6.1677: clips of timeline `id` dropped where they were dragged to, while it plays, as Encore CS6's Monitor goes on
     /// (docs/encore-behavior.md 9.155): with a `video` clip among them, the playback stops and the playhead stays; else the
     /// playhead goes to where the first of them starts now (`start`), and the playback goes on from there. (Before, it went
-    /// on from where it was.)
+    /// on from where it was. M6.1740: also when that is near where it played.)
     fn moved_while_playing(
         &mut self,
         id: TimelineId,
@@ -6682,19 +6756,17 @@ mod tests {
             .show_panel(crate::workspace::Panel::TimelineViewer);
         let before = disccraft_engine::frames_made_here();
         let began = Instant::now();
-        while !window.app.last_frames.contains_key(&asset.0) {
+        let made = |window: &crate::ui_test::Window| {
+            let mut made = window.app.last_frames.iter();
+            made.find(|((of, _), _)| *of == asset.0)
+                .map(|(_, made)| made.is_some())
+        };
+        while made(&window).is_none() {
             assert!(began.elapsed() < LONGEST_WAIT);
             let _ = window.pass(Vec::new());
             std::thread::sleep(Duration::from_millis(5));
         }
-        assert!(
-            window
-                .app
-                .last_frames
-                .get(&asset.0)
-                .is_some_and(Option::is_some),
-            "drawn once it is made"
-        );
+        assert_eq!(made(&window), Some(true), "drawn once it is made");
         assert_eq!(
             disccraft_engine::frames_made_here() - before,
             0,
@@ -6742,8 +6814,13 @@ mod tests {
             times.map(|time| rate.frame_at(time)).collect()
         };
         assert_eq!(frames(&window), [0, 12, 24]);
-        // Frame 23: the GOP of frame 24 has a chapter. Frame 35: to the GOP of frame 36.
-        for (typed, want) in [("00;00;00;23", [0, 12, 24]), ("00;00;01;05", [0, 24, 36])] {
+        // Frame 23: the GOP of frame 24 has a chapter (M6.1757: and it is less than 0.4 seconds from it). Frame 38: to the
+        // GOP of frame 36 (M6.1757: 35 is less than 0.4 seconds after the chapter at 24, and stays).
+        for (typed, want) in [
+            ("00;00;00;23", [0, 12, 24]),
+            ("00;00;01;05", [0, 12, 24]),
+            ("00;00;01;08", [0, 24, 36]),
+        ] {
             window.app.chapter_focus = Some((id, 1));
             window.app.status = "before".to_owned();
             let _ = window.settle();

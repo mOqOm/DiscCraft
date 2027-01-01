@@ -1644,6 +1644,12 @@ impl Player {
             }
         };
 
+        // M6.1733: a file its workers read that is closed after this is let go of again as they end ([`let_go_if_closed`]).
+        let closes = disccraft_transcode::closes_so_far();
+        let going = match &picture {
+            Picture::File(path, _) | Picture::Held(path, _) => held_opens::going(path),
+            _ => None,
+        };
         let worker = thread::Builder::new()
             .name("disccraft-player".to_string())
             .spawn(move || {
@@ -1713,9 +1719,18 @@ impl Player {
                     Err(_) => PlayerStatus::Failed("the player stopped unexpectedly".to_string()),
                 };
                 set_status(&worker_shared, status);
+                if let Picture::File(path, _) | Picture::Held(path, _) = &picture {
+                    let_go_if_closed(closes, [path.as_path()]);
+                    held_opens::ended(path);
+                }
+                drop(going);
             });
         let worker = match worker {
-            Ok(handle) => Some(handle),
+            Ok(handle) => {
+                // M6.1698: it comes first from now on, not only once it first runs.
+                front::raise_started(&handle);
+                Some(handle)
+            }
             Err(error) => {
                 set_status(&shared, PlayerStatus::Failed(error.to_string()));
                 None
@@ -1903,6 +1918,20 @@ impl Drop for Player {
     }
 }
 
+/// M6.1733: lets go of the media files `paths` that a player's worker read (kept open by `disccraft_transcode`, for whatever asks
+/// for them next), when one was closed since [`disccraft_transcode::closes_so_far`] said `closes`, as the player was made: the
+/// project preview, closed, closes the files of the build's cache it played, and a worker of a player let go of then (one made
+/// ready to come next) that opened its file only after that, as a busy computer let it, opened it again for good. It stayed open
+/// until DiscCraft quit, and on Windows the cache's folder could not be renamed, moved or deleted (the project's, when it was
+/// closed: its files, and their drive could not be taken out). M6.1739: not as a close of its own
+/// ([`disccraft_transcode::let_go_if_closed`]): each player of the file made before it did it again as it ended, and so on, and
+/// the file was opened anew again and again while it played.
+fn let_go_if_closed<'a>(closes: u64, paths: impl IntoIterator<Item = &'a std::path::Path>) {
+    for path in paths {
+        disccraft_transcode::let_go_if_closed(closes, path);
+    }
+}
+
 fn set_status(shared: &Mutex<Shared>, status: PlayerStatus) {
     if let Ok(mut shared) = shared.lock() {
         // A failure or the end is final; keep the first one.
@@ -1931,6 +1960,7 @@ fn start_audio(
     };
     let worker_feed = feed.clone();
     let worker_stop = Arc::clone(stop);
+    let closes = disccraft_transcode::closes_so_far();
     let worker = thread::Builder::new()
         .name("disccraft-player-audio".to_string())
         .spawn(move || {
@@ -1947,9 +1977,15 @@ fn start_audio(
                 queue.done = true;
                 queue.error = error;
             }
+            // (M6.1733: as the picture's worker does.)
+            let parts = audio.parts.iter().map(|part| part.path.as_path());
+            let_go_if_closed(closes, std::iter::once(audio.path.as_path()).chain(parts));
         });
     match worker {
-        Ok(handle) => (feed, Some(handle)),
+        Ok(handle) => {
+            front::raise_started(&handle);
+            (feed, Some(handle))
+        }
         Err(error) => {
             if let Ok(mut queue) = feed.shared.queue.lock() {
                 queue.done = true;
@@ -2386,13 +2422,22 @@ fn play(
 ) -> Result<PlayerStatus, String> {
     #[cfg(test)]
     tests::slow_open(path);
+    held_opens::wait(path);
     // M6.846: the pictures the disc shows, also of a file whose times are rounded.
     // M6.1501: what is made ready while something plays does not take its decoder, when that is of the same file.
-    let opened = if clock.kept_back.load(Ordering::Acquire) {
-        FrameReader::open_to_show_next(path)
-    } else {
-        FrameReader::open_to_show(path)
+    let kept_back = clock.kept_back.load(Ordering::Acquire);
+    let open = || {
+        #[cfg(test)]
+        tests::opens(path);
+        if kept_back {
+            FrameReader::open_to_show_next(path)
+        } else {
+            FrameReader::open_to_show(path)
+        }
     };
+    // M6.1698: on the threads that decode what is shown, as its pictures are: the decoder did a part of the opening on the
+    // program's shared ones (up to 1.39 s on a busy processor, for a playback made ready to go on where another ends).
+    let opened = front::in_front(open);
     let reader = match opened {
         Ok(reader) => reader.at_disc_fps(fps),
         Err(error) if sound => {
@@ -2530,7 +2575,116 @@ fn play(
     Ok(PlayerStatus::Playing)
 }
 
+pub use held_opens::{
+    held_player_opens_for_tests, hold_player_opens_for_tests, player_workers_for_tests,
+};
 pub use unmade::unmade_pictures_for_tests;
+
+/// M6.1733, for tests: a player's worker that opens its file later than its player was made, as one on a busy computer.
+mod held_opens {
+    use std::cell::Cell;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Mutex, PoisonError};
+    use std::time::Duration;
+
+    /// The marks of the files whose workers wait before they open them while a test says so, with how many waited, how
+    /// many of those ended, and (M6.1751) how many workers of them, held or not, go on.
+    static HELD: Mutex<Vec<Mark>> = Mutex::new(Vec::new());
+    /// Whether there are any (not to look for each playback).
+    static ANY: AtomicBool = AtomicBool::new(false);
+
+    type Mark = (String, bool, u64, u64, u64);
+
+    thread_local! {
+        /// Whether this worker waited.
+        static WAITED: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// The mark of `path` that holds its opening (`held` false: that held it), and what is counted of it.
+    fn with_mark<R>(path: &Path, held: bool, of: impl FnOnce(&mut Mark) -> R) -> Option<R> {
+        if !ANY.load(Ordering::Relaxed) {
+            return None;
+        }
+        let mut marks = HELD.lock().unwrap_or_else(PoisonError::into_inner);
+        let path = path.to_string_lossy();
+        let found = marks
+            .iter_mut()
+            .find(|mark| (mark.1 || !held) && path.contains(mark.0.as_str()));
+        found.map(of)
+    }
+
+    /// Before the worker opens the file at `path`: while a test holds it.
+    pub(super) fn wait(path: &Path) {
+        if with_mark(path, true, |mark| mark.2 = mark.2.saturating_add(1)).is_none() {
+            return;
+        }
+        WAITED.with(|waited| waited.set(true));
+        let started = std::time::Instant::now();
+        while with_mark(path, true, |_| ()).is_some() && started.elapsed() < LONGEST_HOLD {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// The longest a worker is held: ten minutes, as the tests' longest wait.
+    const LONGEST_HOLD: Duration = Duration::from_secs(600);
+
+    /// The worker that read the file at `path` ends.
+    pub(super) fn ended(path: &Path) {
+        if WAITED.with(|waited| waited.replace(false)) {
+            let _ = with_mark(path, false, |mark| mark.3 = mark.3.saturating_add(1));
+        }
+    }
+
+    /// M6.1751: a player's worker of a file with a mark goes on until this goes (it is counted from before its thread starts).
+    pub(super) struct Going(PathBuf);
+
+    /// M6.1751: a worker of the file at `path` is to start.
+    pub(super) fn going(path: &Path) -> Option<Going> {
+        with_mark(path, false, |mark| mark.4 = mark.4.saturating_add(1))
+            .map(|()| Going(path.to_path_buf()))
+    }
+
+    impl Drop for Going {
+        fn drop(&mut self) {
+            let _ = with_mark(&self.0, false, |mark| mark.4 = mark.4.saturating_sub(1));
+        }
+    }
+
+    /// M6.1733, for tests: the workers of the players ([`super::Player`]) of the files whose path has `mark` in it wait before they
+    /// open the file (`hold`) until the test lets them (`!hold`). They are counted ([`player_workers_for_tests`]) from the first
+    /// time this is told of the mark, with either.
+    #[doc(hidden)]
+    pub fn hold_player_opens_for_tests(mark: &str, hold: bool) {
+        let mut marks = HELD.lock().unwrap_or_else(PoisonError::into_inner);
+        match marks.iter_mut().find(|known| known.0 == mark) {
+            Some(known) => known.1 = hold,
+            None => marks.push((mark.to_owned(), hold, 0, 0, 0)),
+        }
+        ANY.store(!marks.is_empty(), Ordering::Relaxed);
+    }
+
+    /// M6.1733, for tests: how many workers of the files of `mark` waited ([`hold_player_opens_for_tests`]), and how many of those
+    /// ended.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn held_player_opens_for_tests(mark: &str) -> (u64, u64) {
+        let marks = HELD.lock().unwrap_or_else(PoisonError::into_inner);
+        let found = marks.iter().find(|known| known.0 == mark);
+        found.map_or((0, 0), |known| (known.2, known.3))
+    }
+
+    /// M6.1751, for tests: how many picture workers of players of the files of `mark` have not ended: held or not, let go of by
+    /// their player or not (a dropped player does not wait for its worker to end, or not for long). One reads its file until
+    /// it ends.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn player_workers_for_tests(mark: &str) -> u64 {
+        let marks = HELD.lock().unwrap_or_else(PoisonError::into_inner);
+        let found = marks.iter().find(|known| known.0 == mark);
+        found.map_or(0, |known| known.4)
+    }
+}
 
 /// M6.1576, for tests: a picture of a file that cannot be made, as one of a damaged file, or one that a decoder could not make on
 /// a busy computer.
@@ -2603,6 +2757,83 @@ mod tests {
             }
             OPENING.store(false, Ordering::SeqCst);
         }
+    }
+
+    /// The name of a file whose opening the tests note the thread of (M6.1698).
+    const NOTED_FILE: &str = "noted-open.mpg";
+    /// The names of the threads that opened [`NOTED_FILE`].
+    static OPENED_ON: Mutex<Vec<Option<String>>> = Mutex::new(Vec::new());
+
+    /// Notes the thread that opens [`NOTED_FILE`] (tests only).
+    pub(super) fn opens(path: &std::path::Path) {
+        if path.file_name().is_some_and(|name| name == NOTED_FILE) {
+            let name = std::thread::current().name().map(str::to_string);
+            OPENED_ON.lock().unwrap().push(name);
+        }
+    }
+
+    /// The threads that the thread which started them raised: their names, and the starter.
+    static RAISED: Mutex<Vec<(Option<String>, std::thread::ThreadId)>> = Mutex::new(Vec::new());
+
+    fn raised(thread: &std::thread::JoinHandle<()>) {
+        let name = thread.thread().name().map(str::to_string);
+        RAISED
+            .lock()
+            .unwrap()
+            .push((name, std::thread::current().id()));
+    }
+
+    /// M6.1698: a playback's threads come first from when they are started: the thread that starts them raises them (on a
+    /// busy processor, one made ready to go on where another ends was served as any other thread for up to 0.67 s before it
+    /// raised itself), and its file is opened on the threads that come first (the decoder opened it on the program's shared
+    /// ones then: up to 1.39 s).
+    #[test]
+    fn a_playback_comes_first_from_its_start() {
+        disccraft_transcode::front::set_raise_started(raised);
+        let dir = disccraft_test_support::TempDir::new("player-first").unwrap();
+        let path = dir.path().join(NOTED_FILE);
+        std::fs::write(&path, b"not a video").unwrap();
+        let audio = PlayerAudio {
+            path: path.clone(),
+            rate: 48_000,
+            from: Some(0.0),
+            until: None,
+            parts: Vec::new(),
+            stream: 0,
+        };
+        let player = Player::start_sized(path, Some(audio), 0.0, 25.0, Some((64, 48)));
+        let here = std::thread::current().id();
+        let raised: Vec<_> = RAISED
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, by)| *by == here)
+            .map(|(name, _)| name.clone())
+            .collect();
+        let names =
+            ["disccraft-player", "disccraft-player-audio"].map(|name| Some(name.to_string()));
+        assert_eq!(
+            raised, names,
+            "raised by the thread that started them, as they were started"
+        );
+        let began = Instant::now();
+        while OPENED_ON.lock().unwrap().is_empty() {
+            assert!(
+                began.elapsed() < disccraft_test_support::LONGEST_WAIT,
+                "the file was not opened"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        drop(player);
+        let opened = OPENED_ON.lock().unwrap().clone();
+        let in_front = |name: &Option<String>| {
+            name.as_deref()
+                .is_some_and(|name| name.starts_with("disccraft-shown-"))
+        };
+        assert!(
+            opened.len() == 1 && in_front(&opened[0]),
+            "opened on {opened:?}"
+        );
     }
 
     /// M6.669: a player stopped while its worker is still opening a long file lets go at once (the window waited
@@ -4475,6 +4706,106 @@ mod tests {
         );
         assert!(silent.audio().is_none());
         player.stop();
+    }
+
+    /// M6.1733: a file closed by its path (its project closed: `disccraft_transcode::close_media`) while the worker of a player of
+    /// it waits to open it (held so, as on a busy computer) is not kept open once that worker ends, its player let go of; one
+    /// played after that is, as before. It stayed open until DiscCraft quit.
+    #[test]
+    fn a_file_closed_before_a_players_worker_opened_it_is_let_go_of_then() {
+        let dir = disccraft_test_support::TempDir::new("m1733-player-closed").expect("a folder");
+        let fixture = dir.join("m1733-player-closed.m2v");
+        disccraft_test_support::made::video(&fixture).expect("the tests' video");
+        let mark = "m1733-player-closed";
+        let held = |done: &dyn Fn((u64, u64)) -> bool| {
+            let deadline = Instant::now() + disccraft_test_support::LONGEST_WAIT;
+            while !done(super::held_player_opens_for_tests(mark)) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            super::held_player_opens_for_tests(mark)
+        };
+        super::hold_player_opens_for_tests(mark, true);
+        let player = Player::start(fixture.clone(), 0.0, 29.97);
+        let waiting = held(&|(waited, _)| waited > 0);
+        drop(player);
+        disccraft_transcode::close_media(&fixture);
+        super::hold_player_opens_for_tests(mark, false);
+        let ended = held(&|(_, ended)| ended > 0);
+        let closed = disccraft_transcode::media_open(&fixture);
+        let mut player = Player::start(fixture.clone(), 0.0, 29.97);
+        let deadline = Instant::now() + disccraft_test_support::LONGEST_WAIT;
+        while player.take_frame().is_none() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let after = disccraft_transcode::media_open(&fixture);
+        player.stop();
+        disccraft_transcode::close_media(&fixture);
+        assert_eq!(
+            (waiting, ended, closed, after),
+            ((1, 0), (1, 1), false, true)
+        );
+    }
+
+    /// M6.1739: a worker that lets go of a file closed before it opened it (M6.1733) does not close it again: what is made
+    /// after the close is not let go of as it ends. Its letting go was a close of the file, which each player of it made before
+    /// that did again as it ended, and so on: a file played again and again (a menu's loop made ready to come next, the
+    /// Monitor going from place to place) was let go of each time one ended, and opened anew for the next.
+    #[test]
+    fn a_file_let_go_of_after_its_close_is_not_closed_again_by_the_players_after_it() {
+        let dir = disccraft_test_support::TempDir::new("m1739-player-closes").expect("a folder");
+        let fixture = dir.join("m1739-player-closes.m2v");
+        disccraft_test_support::made::video(&fixture).expect("the tests' video");
+        let mark = "m1739-player-closes";
+        let until = |done: &dyn Fn() -> bool| {
+            let deadline = Instant::now() + disccraft_test_support::LONGEST_WAIT;
+            while !done() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            done()
+        };
+        let ready = || {
+            Player::start_ready(
+                (Some(fixture.clone()), None),
+                (0.0, None, false),
+                (29.97, None),
+                None,
+                1.0,
+            )
+        };
+        super::hold_player_opens_for_tests(mark, true);
+        // One made before its project is closed, whose worker opens the file only after that (a busy computer).
+        let before = Player::start(fixture.clone(), 0.0, 29.97);
+        let _ = until(&|| super::held_player_opens_for_tests(mark).0 == 1);
+        drop(before);
+        disccraft_transcode::close_media(&fixture);
+        let closed = disccraft_transcode::closes_so_far();
+        // One made after it (the same project opened again), made ready.
+        let mut after = ready();
+        let _ = until(&|| super::held_player_opens_for_tests(mark).0 == 2);
+        super::hold_player_opens_for_tests(mark, false);
+        let first_ended =
+            until(&|| super::held_player_opens_for_tests(mark).1 == 1 && after.is_ready());
+        // The worker made before the close let go of it (as M6.1733): no close of it.
+        let closed_again = disccraft_transcode::closed_since(closed, &fixture);
+        // Another made ready meanwhile (to come next), and then the one made after the close ends: no close of it either.
+        let made = disccraft_transcode::closes_so_far();
+        let mut next = ready();
+        let next_ready = until(&|| next.is_ready());
+        after.stop();
+        let second_ended = until(&|| super::held_player_opens_for_tests(mark).1 == 2);
+        let closed_by_it = disccraft_transcode::closed_since(made, &fixture);
+        next.stop();
+        disccraft_transcode::close_media(&fixture);
+        assert_eq!(
+            (
+                first_ended,
+                closed_again,
+                next_ready,
+                second_ended,
+                closed_by_it
+            ),
+            (true, false, true, true, false)
+        );
     }
 
     #[test]

@@ -14,6 +14,7 @@ use std::path::Path;
 use craft_audio::Speaker;
 use craft_audio::ac3::{Header, parse_header};
 
+use crate::TICKS_PER_SECOND;
 use crate::speakers::Speakers;
 
 /// How many frames over the file are looked at to tell that they are all alike.
@@ -40,12 +41,133 @@ pub(crate) struct Told {
     /// The samples from which on its channels are for these speakers: from 0, and wherever that changes (a broadcast
     /// has films in 5.1 with stereo between them).
     pub(crate) layouts: Vec<(u64, Speakers)>,
+    /// M6.1776: the samples from which on its frames are at this sampling frequency: from 0, and wherever that changes (a
+    /// recording whose Dolby Digital goes to 44.1 kHz on the way and back). `samples` counts the frames at every rate.
+    pub(crate) rates: Vec<(u64, u32)>,
 }
 
-/// The length in seconds of a raw AC-3 or E-AC-3 file; `None` when it does not start with a syncframe.
+impl Told {
+    /// How long it is heard, in seconds: each run of frames at its own rate (M6.1776).
+    fn seconds(&self) -> f64 {
+        match RateRuns::new(&self.rates, self.samples) {
+            Some(runs) => runs.seconds(),
+            None => self.samples as f64 / f64::from(self.rate),
+        }
+    }
+}
+
+/// M6.1776: sound whose sampling frequency changes on the way (a recording's Dolby Digital that goes to 44.1 kHz and back)
+/// as it is heard: each run of its samples at its own rate, one after the other. craft-audio's decoder gives the samples of
+/// all of its frames one after the other, and says the rate of the first frame it decodes for each block (measured: of a
+/// file of 48 kHz, then 44.1 kHz, then 48 kHz, every block from its start said 48 kHz), so the runs are found from the frames'
+/// own headers (A/52 5.4.1.1 `fscod`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RateRuns {
+    /// Where each run starts: its first decoded sample, its rate, and when it is heard (ticks from the first).
+    runs: Vec<(u64, u32, i128)>,
+    /// How long all of it is heard (ticks).
+    ticks: i128,
+}
+
+impl RateRuns {
+    /// The runs of `rates` (the decoded sample from which on each rate is, from 0 on, [`Told::rates`]) of `samples` decoded
+    /// samples in all; `None` for sound of one rate, and where a rate is 0 or the runs do not start at 0.
+    pub(crate) fn new(rates: &[(u64, u32)], samples: u64) -> Option<Self> {
+        if rates.len() < 2
+            || rates.first().is_none_or(|(from, _)| *from != 0)
+            || rates.iter().any(|(_, rate)| *rate == 0)
+        {
+            return None;
+        }
+        let mut runs = Vec::with_capacity(rates.len());
+        let mut at = 0_i128;
+        for (index, (from, rate)) in rates.iter().enumerate() {
+            let end = rates
+                .get(index + 1)
+                .map_or(samples, |(next, _)| *next)
+                .min(samples);
+            runs.push((*from, *rate, at));
+            at = at.saturating_add(ticks_of(end.saturating_sub(*from), *rate));
+        }
+        Some(Self { runs, ticks: at })
+    }
+
+    /// The highest of its rates: the one it is read at, as no run loses its treble there.
+    pub(crate) fn highest(&self) -> u32 {
+        self.runs
+            .iter()
+            .map(|(_, rate, _)| *rate)
+            .max()
+            .unwrap_or(1)
+    }
+
+    /// How long it is heard (ticks).
+    pub(crate) fn ticks(&self) -> i128 {
+        self.ticks
+    }
+
+    fn seconds(&self) -> f64 {
+        self.ticks as f64 / TICKS_PER_SECOND as f64
+    }
+
+    /// How many runs there are.
+    pub(crate) fn len(&self) -> usize {
+        self.runs.len()
+    }
+
+    /// Run `run`: its first decoded sample, and its rate.
+    pub(crate) fn run(&self, run: usize) -> Option<(u64, u32)> {
+        self.runs.get(run).map(|(from, rate, _)| (*from, *rate))
+    }
+
+    /// The first frame of run `run` when all is read at `rate` (the nearest; past the last run, where it all ends).
+    pub(crate) fn first_at(&self, run: usize, rate: u32) -> i64 {
+        let at = self.runs.get(run).map_or(self.ticks, |(_, _, at)| *at);
+        frames_of(at, rate)
+    }
+
+    /// The decoded sample that the frame `frame` is at when all is read at `rate`.
+    pub(crate) fn decoded_at(&self, frame: i64, rate: u32) -> u64 {
+        let run = (0..self.runs.len())
+            .rev()
+            .find(|run| self.first_at(*run, rate) <= frame)
+            .unwrap_or(0);
+        let Some((from, own)) = self.run(run) else {
+            return 0;
+        };
+        let into = i128::from(frame.saturating_sub(self.first_at(run, rate)).max(0));
+        let into = into.saturating_mul(i128::from(own)) / i128::from(rate.max(1));
+        from.saturating_add(u64::try_from(into).unwrap_or(u64::MAX))
+    }
+
+    /// When the decoded sample `sample` is heard (ticks from the first).
+    pub(crate) fn ticks_at(&self, sample: u64) -> i128 {
+        let Some((from, rate, at)) = self.runs.iter().rev().find(|(from, _, _)| *from <= sample)
+        else {
+            return 0;
+        };
+        at.saturating_add(ticks_of(sample - from, *rate))
+    }
+}
+
+/// How long `samples` samples at `rate` are heard (ticks).
+fn ticks_of(samples: u64, rate: u32) -> i128 {
+    i128::from(samples).saturating_mul(i128::from(TICKS_PER_SECOND)) / i128::from(rate.max(1))
+}
+
+/// The frame nearest the time `ticks` at `rate`.
+fn frames_of(ticks: i128, rate: u32) -> i64 {
+    let scaled = ticks
+        .saturating_mul(i128::from(rate))
+        .saturating_add(i128::from(TICKS_PER_SECOND / 2));
+    i64::try_from(scaled.div_euclid(i128::from(TICKS_PER_SECOND))).unwrap_or(i64::MAX)
+}
+
+/// The length in seconds of a raw AC-3 or E-AC-3 file; `None` when it does not start with a syncframe. M6.1776: of one
+/// whose sampling frequency changes, each run of frames at its own rate (the frames at another rate than the first one's
+/// were left out: 12 seconds at 48, 44.1 and 48 kHz were 8).
 pub(crate) fn seconds(path: &Path) -> Option<f64> {
-    let told = told(path)?;
-    Some(told.samples as f64 / f64::from(told.rate))
+    Some(told(path)?.seconds())
 }
 
 /// What the raw AC-3 or E-AC-3 file `path` says of itself; `None` when it does not start with a syncframe. Where frames
@@ -78,6 +200,7 @@ pub(crate) fn told_in(mut file: impl Read + Seek, bytes: u64) -> Option<Told> {
                 samples: frames.saturating_mul(first.samples() as u64),
                 rate: first.sample_rate,
                 layouts: vec![(0, speakers(&first))],
+                rates: vec![(0, first.sample_rate)],
             });
         }
     }
@@ -95,12 +218,13 @@ fn header_at(file: &mut (impl Read + Seek), at: u64) -> Option<Header> {
     })
 }
 
-/// [`told`] from the headers of all frames of the file `reader` reads.
+/// [`told`] from the headers of all frames of the file `reader` reads, whose first is at `rate`.
 fn walked(mut reader: BufReader<impl Read + Seek>, rate: u32) -> Option<Told> {
     let mut told = Told {
         samples: 0,
         rate,
         layouts: Vec::new(),
+        rates: Vec::new(),
     };
     let mut head = [0u8; HEAD];
     let mut held = 0usize;
@@ -119,7 +243,8 @@ fn walked(mut reader: BufReader<impl Read + Seek>, rate: u32) -> Option<Told> {
             held = HEAD - 1;
             continue;
         };
-        if header.is_primary() && header.sample_rate == rate {
+        // (M6.1776: and the frames at another rate, which were left out.)
+        if header.is_primary() && header.sample_rate > 0 {
             let speakers = speakers(&header);
             if told
                 .layouts
@@ -127,6 +252,13 @@ fn walked(mut reader: BufReader<impl Read + Seek>, rate: u32) -> Option<Told> {
                 .is_none_or(|(_, before)| *before != speakers)
             {
                 told.layouts.push((told.samples, speakers));
+            }
+            if told
+                .rates
+                .last()
+                .is_none_or(|(_, before)| *before != header.sample_rate)
+            {
+                told.rates.push((told.samples, header.sample_rate));
             }
             told.samples = told.samples.saturating_add(header.samples() as u64);
         }

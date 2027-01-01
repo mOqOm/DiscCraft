@@ -103,10 +103,17 @@ disccraft-cli --version
   >   access unit delimiter and slices of each picture and where a player can start (a parameter set changes only
   >   where an IDR picture starts anew), the profile and the level's limits, the pictures a decoder keeps (and that
   >   their number and the size of a frame stay the same where a part of a title starts while pictures wait to be
-  >   shown), the buffer the stream says it needs (said all through the stream, or nowhere), the times (every picture
-  >   up to an IDR picture is shown before those from it on, and pictures are as far apart as a fixed frame rate
+  >   shown), the buffer the stream says it needs (said all through the stream, or nowhere; where a parameter set
+  >   says another, it is counted on with that one from there, as H.264 C.1.1 does, and a warning says where), the
+  >   times (every picture up to an IDR picture is shown before those from it on, and pictures are as far apart as a fixed frame rate
   >   says), and the buffers the packets go through as they arrive. For each stream file it prints what the video is, how fast it
-  >   comes and how full the buffers get. (In a DVD it checks nothing more.)
+  >   comes and how full the buffers get. In a DVD it reads the video of every VOB to its end, and checks each sequence header
+  >   against the video attributes of its VOBS (the disc's menus' for `VIDEO_TS.VOB`, a title set's menus' for `VTS_xx_0.VOB`,
+  >   its titles' for `VTS_xx_1.VOB` on): the picture size, the aspect ratio, the frame rate, and MPEG-1 or MPEG-2. A size that
+  >   is none of a DVD's and another aspect ratio, frame rate or coding are errors; another of a DVD's sizes (352 or 704 across
+  >   where the attributes say 720) is a warning, and so is a sequence header that changes from the one before it. For each
+  >   VOBS it prints what its attributes say, how many pictures and sequence headers it has, and the pictures of each kind of
+  >   sequence header.
   > - A folder that holds both a DVD (`VIDEO_TS`) and a Blu-ray (`BDMV`), as a Blu-ray built where a DVD was leaves it,
   >   is checked as the DVD-Video, or as the Blu-ray with `--format bd` (`--format` changes nothing for a folder or an
   >   image of one disc). A warning `two-discs` says that both are there and which of them was checked, as the

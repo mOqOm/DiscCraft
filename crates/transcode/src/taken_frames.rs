@@ -434,12 +434,14 @@ struct Taken {
     bytes: usize,
 }
 
-/// The frames of `clip` that are heard, written to `out` (which has `written` bytes) one after another.
+/// The frames of `clip` that are heard, written to `out` (which has `written` bytes) one after another. With `opens_late`,
+/// not one that starts before what is written does.
 fn take_out<C: Coding>(
     clip: &SoundClip<'_>,
     form: C::Form,
     out: &mut impl Write,
     written: &mut u64,
+    opens_late: bool,
 ) -> Result<Vec<Taken>, TranscodeError> {
     let fail =
         |message: &str| TranscodeError::Decode(format!("{}: {message}", clip.path.display()));
@@ -461,31 +463,28 @@ fn take_out<C: Coding>(
     let wanted = |piece: &usize| is_near.get(*piece).copied().unwrap_or(true);
     let mut frames = C::default();
     let mut heard: Vec<Option<i64>> = Vec::new();
-    let mut places: Vec<(u64, usize)> = Vec::new();
-    let mut other_form = false;
+    // (M6.1769: and whether each is of another form, which only frames beside the part may be: the sound of a recording
+    // changes its form on the way, and a part of one form goes on as it is. They were all of one form, or none went on.)
+    let mut places: Vec<(u64, usize, bool)> = Vec::new();
     let pieces = (stream.heard..stream.count).filter(wanted);
     stream
         .read(pieces, |piece, bytes| {
             let time = times.get(piece).copied().flatten();
             for (time, frame) in frames.take(bytes, time) {
-                if C::form(&frame) != Some(form) {
-                    other_form = true;
-                    return Ok(false);
-                }
                 out.write_all(&frame)?;
                 heard.push(time);
-                places.push((*written, frame.len()));
+                places.push((*written, frame.len(), C::form(&frame) != Some(form)));
                 *written = written.saturating_add(frame.len() as u64);
             }
             Ok(true)
         })
         .map_err(|error| crate::io_error(clip.path, error))?;
-    if other_form {
-        return Err(fail(&format!(
+    let other_form = || {
+        fail(&format!(
             "its {} sound changes its channels or its sampling frequency on the way, which a disc cannot carry",
             C::NAME
-        )));
-    }
+        ))
+    };
     // (A file of nothing else says no times: its frames follow each other from its start on.)
     if let Some(first) = heard.first_mut() {
         let _ = first.get_or_insert(stream.starts);
@@ -506,7 +505,7 @@ fn take_out<C: Coding>(
         }
     };
     let mut taken = Vec::with_capacity(places.len());
-    for (number, (place, bytes)) in (0_u64..).zip(places) {
+    for (number, (place, bytes, is_other)) in (0_u64..).zip(places) {
         let run = runs.partition_point(|run| run.frame <= number);
         let Some(run) = run.checked_sub(1).and_then(|run| runs.get(run)) else {
             continue;
@@ -518,7 +517,13 @@ fn take_out<C: Coding>(
         // A frame is in the part that has its middle.
         let middle = time.saturating_add(length.ticks(1) / 2);
         let at = clip.at.saturating_add(time.saturating_sub(clip.from));
-        if at >= -EARLY && middle >= clip.from && clip.to.is_none_or(|to| middle < to) {
+        if (at >= -EARLY || !opens_late)
+            && middle >= clip.from
+            && clip.to.is_none_or(|to| middle < to)
+        {
+            if is_other {
+                return Err(other_form());
+            }
             taken.push(Taken { at, place, bytes });
         }
     }
@@ -566,7 +571,8 @@ fn head_of<C: Coding>(
 
 /// Writes the parts `clips` (in the order they go) of sound whose frames are of `form` into the file `out`, as frames one
 /// after another with no gap: silent frames where there is no sound, and a frame left out where the one before it still
-/// plays, so that each is heard within half a frame of its time, and exactly at it when they are all of one clip. The answer
+/// plays, so that each is heard within half a frame of its time, and exactly at it when they are all of one clip (but for one
+/// whose first frame starts before the title does: M6.1781). The answer
 /// is how long after 0 the first frame starts (90 kHz; less than a frame).
 pub(crate) fn write<C: Coding>(
     clips: &[SoundClip<'_>],
@@ -579,9 +585,15 @@ pub(crate) fn write<C: Coding>(
     let mut writer = BufWriter::with_capacity(CHUNK, File::create(&aside.0).map_err(failed)?);
     let mut written = 0u64;
     let mut taken: Vec<Taken> = Vec::new();
+    // M6.1781: the frame that the start of the title is in goes with it, when more than half of it is heard: all of the sound is
+    // up to half a frame later for it ([`nearest_start`]), as the sound of a whole recording is that goes on the disc as it
+    // is. It was left out, and up to 32 ms of sound at the start with it. (Not for all of a file's only sound, which stays as
+    // it was. M6.1783: that of a file with several goes with it: the second language lacked what the first one has.)
+    let opens_late = matches!(clips, [only] if only.at == 0 && only.from == 0 && only.to.is_none()
+        && only.stream == 0 && crate::audio_stream_count(only.path) < 2);
     for (number, clip) in clips.iter().enumerate() {
         let next = clips.get(number.saturating_add(1)).map(|clip| clip.at);
-        let frames = take_out::<C>(clip, form, &mut writer, &mut written)?.into_iter();
+        let frames = take_out::<C>(clip, form, &mut writer, &mut written, opens_late)?.into_iter();
         // Each ends where the next one starts.
         let half = C::length(form).ticks(1) / 2;
         let is_before =
@@ -596,7 +608,17 @@ pub(crate) fn write<C: Coding>(
     let mut writer = BufWriter::with_capacity(CHUNK, File::create(out).map_err(failed)?);
     let silent = || {
         let clip = clips.first()?;
-        C::silent(&C::opened(clip.path, clip.stream)?.first_frame::<C>()?)
+        let first = C::opened(clip.path, clip.stream)?.first_frame::<C>()?;
+        // M6.1769: of the frames taken, where the stream starts with another form.
+        if C::form(&first) == Some(form) {
+            return C::silent(&first);
+        }
+        let taken = taken.first()?;
+        let mut frames = crate::read_trouble::open_file(&aside.0).ok()?;
+        let _ = frames.seek(SeekFrom::Start(taken.place)).ok()?;
+        let mut frame = vec![0; taken.bytes];
+        frames.read_exact(&mut frame).ok()?;
+        C::silent(&frame)
     };
     let length = C::length(form);
     let delay = laid(&taken, (length, C::NAME), frames, &mut writer, silent).map_err(failed)?;

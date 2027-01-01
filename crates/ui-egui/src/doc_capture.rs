@@ -1,6 +1,7 @@
 //! The user manual's screenshots (M15.1): with `DISCCRAFT_CAPTURE` naming a script, the application plays it and
 //! saves pictures of itself, so that the manual's pictures can be taken again the same way (in another language, after
-//! the screen changed). Nothing of this runs without the variable.
+//! the screen changed). Nothing of this runs without the variable. M6.1786: nor is any sound heard while it runs
+//! ([`crate::audio_out::heard_by_nobody`]).
 //!
 //! The script is JSON Lines (a `#` line is a comment); each line is one step, done in order, one a frame:
 //!

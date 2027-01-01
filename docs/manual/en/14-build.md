@@ -57,8 +57,12 @@ field (the **Custom size** field in the disc's Properties).
 >   Blu-ray BDXL (1 GiB = 1,073,741,824 bytes). Larger DVDs are DVD9
 > - Sizes are displayed in binary MiB and GiB (1 MiB = 1,048,576 bytes). Names like 4.7 GB for disc types use the
 >   manufacturer's notation (billions of bytes)
-> - Usage includes the overhead added by multiplexing video and audio (approx. 2% on a DVD, 6% on an SD Blu-ray). This
->   appears in orange on the bar and as a separate item in the row (hover over the row to see the full breakdown)
+> - Usage includes the overhead added by multiplexing video and audio (approx. 2 to 7% on a DVD, more at lower bit
+>   rates, and 6% on an SD Blu-ray). This appears in orange on the bar and as a separate item in the row (hover over the
+>   row to see the full breakdown)
+> - Usage includes the disc's file system and its navigation files (a DVD's `.IFO` and `.BUP` files; a Blu-ray Disc's
+>   index, movie objects, playlists and clip information): about 0.7 MB on a DVD and 1.4 MB on a Blu-ray Disc of one title,
+>   more with more titles, chapters and menus. They are an item of the row's breakdown
 > - Menus and subtitles count too. A moving menu takes about 0.8 MB a second on DVDs and SD Blu-rays, and about 2 MB on HD
 >   Blu-rays (3 MB in MPEG-2). A still menu takes about 0.2 MB a page, or 1.4 MB in HD. What they take beyond 0.5% of the
 >   disc comes off the video converted at the automatic bit rate

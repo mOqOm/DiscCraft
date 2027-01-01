@@ -281,3 +281,38 @@ fn a_files_h264_is_found_once_for_its_clips() -> Result<(), Box<dyn Error>> {
     }
     Ok(())
 }
+
+/// M6.1726: the project as a build plays it, with an audio track of its clips' own sounds for a title of clips without one
+/// ([`super::with_clip_sounds`]), asks about each file once, not for each clip (whether it can be read, how long it is,
+/// whether it has sound): the Project Preview asks for it at each join of a title's clips, on the window's thread. Before, of
+/// a title of 24 clips of the Matroska file it asked about the file 72 times, of one of 2 clips 6 times.
+#[test]
+fn the_clips_sounds_of_a_title_ask_about_a_file_once() -> Result<(), Box<dyn Error>> {
+    let dir = TempDir::new("looked-once-clip-sounds")?;
+    let Some(films) = films(&dir) else {
+        eprintln!("skipped: no ffmpeg with libx264");
+        return Ok(());
+    };
+    for path in &films {
+        let counted = asked(path, &|project, id| {
+            // (The title without its track: the build gives it one of its clips' sounds.)
+            let mut project = project.clone();
+            let timeline = project.timeline_mut(id).ok_or("no timeline")?;
+            timeline.audio.clear();
+            let clips = timeline.videos().len();
+            let built = super::with_clip_sounds(&project);
+            let timeline = built.timeline(id).ok_or("no timeline")?;
+            let sounds = timeline.audio.first().map(|track| track.more.len() + 1);
+            (timeline.audio.len() == 1 && sounds == Some(clips))
+                .then_some(())
+                .ok_or_else(|| format!("{sounds:?} sounds for {clips} clips").into())
+        })?;
+        let (few, many) = counted;
+        assert!(
+            not_for_each_clip(counted),
+            "{}: {few} times for 2 clips, {many} for 24",
+            path.display()
+        );
+    }
+    Ok(())
+}

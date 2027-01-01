@@ -27,6 +27,7 @@ pub mod foreground;
 pub mod gpu_convert;
 pub mod held_keys;
 pub mod hw_video;
+pub mod io_counts;
 pub mod memory;
 pub mod mmc;
 pub mod nvdec;

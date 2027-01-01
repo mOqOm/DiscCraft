@@ -229,12 +229,20 @@ impl DiscCraftApp {
     }
 
     /// The system's sound at the end of a job that went `well` or not, when the preference has it on.
+    ///
+    /// M6.1786: never in the tests, in a window's sandbox or out of one (where a test with no window of its own would have
+    /// played it; the sandbox still notes it), and not where the sound is heard by nobody
+    /// ([`crate::audio_out::heard_by_nobody`]).
     pub(crate) fn sound_the_end(&mut self, well: bool) {
         if crate::workspace::load_sound_at_end() {
             self.progress_watch.sounded = Some(well);
-            if crate::sandbox::allows("play a system sound") {
+            #[cfg(not(test))]
+            if crate::sandbox::allows("play a system sound") && !crate::audio_out::heard_by_nobody()
+            {
                 disccraft_platform::alert::job_ended(well);
             }
+            #[cfg(test)]
+            let _ = crate::sandbox::allows("play a system sound");
         }
     }
 
@@ -323,7 +331,7 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::panic)]
 
     use crate::build_source::SourceKind;
-    use crate::i18n::Language;
+    use crate::i18n::{Language, tlf};
     use crate::ui_test::Window;
     use disccraft_test_support::TempDir;
     use std::path::{Path, PathBuf};
@@ -735,13 +743,22 @@ mod tests {
         window.app.build_output = disccraft_build::OutputKind::Folder;
         window.app.build_path = dir.join("disc").display().to_string();
         window.app.request_build();
-        // (The check's warnings about a disc without a menu are let be.)
+        // (The check's warnings about a disc without a menu are let be. M6.1710: this small build may be over by the end of
+        // the passes of the click: once in a whole run of the tests, on a busy computer.)
+        let finished = tlf!(
+            "Build finished: {path}",
+            path = dir.join("disc").join("VIDEO_TS").display()
+        );
         let _ = window.settle();
-        if !window.app.build_job.is_running() {
+        if !window.app.build_job.is_running() && window.app.status != finished {
             assert!(window.shows("Ignore and Continue"), "{}", window.app.status);
             let _ = window.click("Ignore and Continue");
         }
-        assert!(window.app.build_job.is_running(), "{}", window.app.status);
+        assert!(
+            window.app.build_job.is_running() || window.app.status == finished,
+            "{}",
+            window.app.status
+        );
         until_done(&mut window);
         let first = dir.join("first.cache").join("DVD");
         assert!(first.is_dir(), "{}", window.app.status);

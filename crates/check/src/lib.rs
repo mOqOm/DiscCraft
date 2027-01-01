@@ -147,7 +147,12 @@ pub fn check_project(project: &Project) -> Vec<Problem> {
         let counted = built
             .with_transitions_expanded()
             .and_then(disccraft_dvd::with_parental_titles);
-        capacity::check(counted.as_ref().unwrap_or(&*built), &mut problems);
+        let counted = counted.as_ref().unwrap_or(&*built);
+        // (M6.1722: what each file's clips make of it found once for that project too: an HD Blu-ray's rates looked for the
+        // asset of each file of its clips through all the assets, two thirds of the 0.9 to 1.1 seconds the check of an HD
+        // Blu-ray of 1,000 videos took, where 0.1.0-alpha.31's took 0.1 to 0.3.)
+        let _same_counted = disccraft_dvd::ProjectLook::new(counted);
+        capacity::check(counted, &mut problems);
         streams::check(disc, &mut problems);
         // The estimate failed at what is said above.
         let of_the_same = |code: &str| {
@@ -175,6 +180,7 @@ pub fn check_project(project: &Project) -> Vec<Problem> {
             ),
         ));
     }
+    // (M6.1769 warned of Dolby Digital at 44.1 kHz on the way, which was not decoded right; M6.1776 converts it right.)
     // M6.1401: a moving menu that the disc has no room for all of.
     for (menu, there, whole) in disccraft_dvd::menus_cut(disc) {
         problems.push(warning(
@@ -699,6 +705,39 @@ mod tests {
         let _timeline = project.add_timeline(asset, None)?;
 
         assert!(usage(&project).is_err());
+        Ok(())
+    }
+
+    /// M6.1722: the check of an HD Blu-ray of many videos finds the assets of each of their files once, also for the project
+    /// whose size and rates it counts (with its hidden titles): its rates looked for the asset of each file of its clips
+    /// through all the assets (two thirds of the 0.9 to 1.1 seconds the check of 1,000 videos took).
+    #[test]
+    fn the_check_of_many_hd_videos_goes_through_the_assets_a_few_times()
+    -> Result<(), Box<dyn Error>> {
+        let dir = disccraft_test_support::TempDir::new("check-asset-walks")?;
+        let first = dir.join("v0.m2v");
+        disccraft_test_support::made::video(&first)?;
+        let walks = |videos: usize| -> Result<u64, Box<dyn Error>> {
+            let mut project = Project::default();
+            project.settings.kind = DiscKind::BluRay;
+            project.settings.bd_video = disccraft_project::BdVideo::Hd720p23;
+            for at in 0..videos {
+                let path = dir.join(format!("v{at}.m2v"));
+                if !path.is_file() {
+                    std::fs::copy(&first, &path)?;
+                }
+                let asset = project.add_asset(&path)?;
+                let _ = project.add_timeline(asset, Some(format!("T{at}")))?;
+            }
+            let before = disccraft_dvd::asset_walks();
+            let _ = check_project(&project);
+            Ok(disccraft_dvd::asset_walks() - before)
+        };
+        let (few, many) = (walks(3)?, walks(30)?);
+        assert!(
+            many <= few,
+            "{few} walks through the assets for 3 videos, {many} for 30"
+        );
         Ok(())
     }
 }

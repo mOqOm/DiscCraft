@@ -326,7 +326,7 @@ pub(crate) fn taken_out(path: &Path) -> Option<Ac3Inside> {
     let take = || {
         let reader: SharedReader = Arc::new(crate::read_trouble::file_reader(path).ok()?);
         let bursts = Bursts::of(&reader, coded)?;
-        let out = crate::ts_audio::file_for(path, "wave", 0, "ac3")?;
+        let out = crate::ts_audio::file_for(path, crate::ts_audio::WAVE, 0, "ac3")?;
         let partial = disccraft_project::part_of(&out);
         let written = bursts.write(&partial);
         if written != Some(true) || disccraft_project::finish_file(&partial, &out).is_err() {

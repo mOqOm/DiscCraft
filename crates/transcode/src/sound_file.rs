@@ -145,14 +145,18 @@ struct SoundFile {
     /// again and decoded up to where it is asked for.
     seeks: bool,
     info: MediaInfo,
-    /// The decoded sample rate and channel count.
+    /// The decoded sample rate and channel count (M6.1776: of Dolby Digital whose rate changes, the highest of its rates).
     rate: u32,
     channels: usize,
-    /// The length in sample frames.
+    /// The length in sample frames (of Dolby Digital whose rate changes, the decoded ones at all of its rates).
     frames: u64,
     /// M6.853: of a sound whose channels change, where they do (in sample frames, from 0 on), and how they go into the
     /// file's. Empty for any other.
     changes: Vec<(u64, Mix)>,
+    /// M6.1776: of Dolby Digital whose sampling frequency changes, where it does: each run is read at the rate asked for from
+    /// its own. The samples of the frames at another rate than the first one's were read as if they were at that one (a
+    /// 44.1 kHz part of a 48 kHz file 8.8 % high and short, all after it early).
+    runs: Option<crate::raw_ac3::RateRuns>,
     readers: Mutex<Readers>,
 }
 
@@ -203,10 +207,12 @@ impl SoundFile {
         }
         let mut channels = usize::from(sound.channels);
         let mut changes = Vec::new();
+        let mut runs = None;
+        let told = (sound.container == Container::Ac3)
+            .then(|| held.dolby_digital())
+            .flatten();
         // M6.853: a Dolby Digital file with stereo and 5.1 one after the other has the most channels any of it does.
-        if sound.container == Container::Ac3
-            && let Some(told) = held.dolby_digital().filter(|told| told.layouts.len() > 1)
-        {
+        if let Some(told) = told.as_ref().filter(|told| told.layouts.len() > 1) {
             let all = widest(&told.layouts);
             channels = all.len();
             changes = told
@@ -214,6 +220,11 @@ impl SoundFile {
                 .iter()
                 .map(|(from, speakers)| (*from, Mix::between(speakers, &all)))
                 .collect();
+        }
+        // M6.1776: Dolby Digital whose sampling frequency changes on the way (48 kHz, then 44.1 kHz) is at the highest of its
+        // rates, each part read from its own.
+        if let Some(told) = told.as_ref() {
+            runs = crate::raw_ac3::RateRuns::new(&told.rates, sound.frames);
         }
         // M6.991: MPEG audio with mono and stereo one after the other.
         if sound.container == Container::MpegAudio && channels == 1 && held.has_mono_and_stereo() {
@@ -225,15 +236,23 @@ impl SoundFile {
                 sound.sample_rate
             )));
         }
-        let duration =
-            i128::from(sound.frames) * i128::from(TICKS_PER_SECOND) / i128::from(sound.sample_rate);
+        let rate = runs
+            .as_ref()
+            .map_or(sound.sample_rate, crate::raw_ac3::RateRuns::highest);
+        let duration = runs.as_ref().map_or_else(
+            || {
+                i128::from(sound.frames) * i128::from(TICKS_PER_SECOND)
+                    / i128::from(sound.sample_rate)
+            },
+            crate::raw_ac3::RateRuns::ticks,
+        );
         let info = MediaInfo {
             name: name.to_string(),
             kind: MediaKind::AudioOnly,
             duration: Tick(i64::try_from(duration).unwrap_or(i64::MAX)),
             video: None,
             audio_streams: vec![AudioStreamInfo {
-                sample_rate: sound.sample_rate,
+                sample_rate: rate,
                 channels: u32::try_from(channels).unwrap_or(u32::MAX),
                 codec: sound.codec.name().to_string(),
                 bits_per_sample: bits(sound.sample_format),
@@ -249,10 +268,11 @@ impl SoundFile {
             held,
             seeks,
             info,
-            rate: sound.sample_rate,
+            rate,
             channels,
             frames: sound.frames,
             changes,
+            runs,
             readers: Mutex::new(Readers {
                 open: vec![first],
                 clock: 0,
@@ -266,8 +286,13 @@ impl SoundFile {
             return Ok(AudioBuffer::silence(rate.max(1), self.channels, frames));
         }
         // The file's frame the read starts at, to choose the reader nearest it.
-        let at = i128::from(start) * i128::from(self.rate) / i128::from(rate);
-        let at = u64::try_from(at.max(0)).unwrap_or(u64::MAX);
+        let at = match &self.runs {
+            Some(runs) => runs.decoded_at(start, rate),
+            None => {
+                let at = i128::from(start) * i128::from(self.rate) / i128::from(rate);
+                u64::try_from(at.max(0)).unwrap_or(u64::MAX)
+            }
+        };
         let mut readers = self.readers.lock().unwrap_or_else(PoisonError::into_inner);
         readers.clock = readers.clock.wrapping_add(1);
         let clock = readers.clock;
@@ -293,7 +318,9 @@ impl SoundFile {
             return Err(MediaError::Decode("no sound reader".to_string()));
         };
         reader.used = clock;
-        let channels = if rate == self.rate {
+        let channels = if let Some(runs) = &self.runs {
+            self.read_runs(reader, runs, (start, frames), rate)?
+        } else if rate == self.rate {
             self.read_from(reader, start, frames)?
         } else {
             self.converted(reader, start, frames, rate)?
@@ -353,6 +380,54 @@ impl SoundFile {
             .ok_or_else(|| MediaError::Decode("sound position out of range".to_string()))?;
         let source = self.read_from(reader, first, count)?;
         Ok(conversion.convert(start, frames, first, &source, Some(self.frames)))
+    }
+
+    /// M6.1776: [`SoundFile::read`] of sound whose sampling frequency changes (`runs`): each run from its own rate, as
+    /// [`SoundFile::converted`] does the whole of a file at one rate, from the frame of `rate` nearest its start. What is
+    /// before the first run's start and after the last one's end is silent.
+    fn read_runs(
+        &self,
+        reader: &mut Reader,
+        runs: &crate::raw_ac3::RateRuns,
+        (start, frames): (i64, usize),
+        rate: u32,
+    ) -> Result<Vec<Vec<f32>>, MediaError> {
+        let mut out = vec![vec![0.0f32; frames]; self.channels];
+        let end = start.saturating_add(i64::try_from(frames).unwrap_or(i64::MAX));
+        for run in 0..runs.len() {
+            let (first, last) = (runs.first_at(run, rate), runs.first_at(run + 1, rate));
+            let (from, to) = (start.max(first), end.min(last));
+            let (Some((decoded, own)), true) = (runs.run(run), from < to) else {
+                continue;
+            };
+            let length = runs
+                .run(run + 1)
+                .map_or(self.frames, |(next, _)| next)
+                .saturating_sub(decoded);
+            let decoded = i64::try_from(decoded).unwrap_or(i64::MAX);
+            let (into, count) = (from - first, usize::try_from(to - from).unwrap_or(0));
+            let made = if own == rate {
+                self.read_from(reader, decoded.saturating_add(into), count)?
+            } else {
+                let conversion = crate::rate::conversion(own, rate)
+                    .ok_or_else(|| MediaError::Decode("no sound rate to convert".to_string()))?;
+                let (ahead, span) = conversion
+                    .input_span(into, count)
+                    .ok_or_else(|| MediaError::Decode("sound position out of range".to_string()))?;
+                let source = self.read_from(reader, decoded.saturating_add(ahead), span)?;
+                conversion.convert(into, count, ahead, &source, Some(length))
+            };
+            let at = usize::try_from(from - start).unwrap_or(usize::MAX);
+            for (out, made) in out.iter_mut().zip(&made) {
+                let take = count.min(made.len());
+                if let (Some(target), Some(source)) =
+                    (out.get_mut(at..at.saturating_add(take)), made.get(..take))
+                {
+                    target.copy_from_slice(source);
+                }
+            }
+        }
+        Ok(out)
     }
 }
 

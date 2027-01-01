@@ -1386,15 +1386,23 @@ impl DiscCraftApp {
     pub(crate) fn apply_transcode(&mut self, value: &Value) {
         self.taken_out = (value.get("takenOutBytes").and_then(Value::as_u64)).unwrap_or(0);
         let assets = value.get("assets").and_then(Value::as_array);
-        self.dvd_reasons = assets
-            .into_iter()
-            .flatten()
-            .filter_map(|entry| {
-                let asset = entry.get("asset").and_then(Value::as_u64)?;
-                let reason = entry.get("dvdReason").filter(|reason| !reason.is_null())?;
-                Some((asset, reason.clone()))
-            })
+        // M6.1711: what the build makes again in its place.
+        self.made_again = (assets.into_iter().flatten())
+            .filter(|entry| entry.get("madeAgain").and_then(Value::as_bool) == Some(true))
+            .filter_map(|entry| entry.get("asset").and_then(Value::as_u64))
             .collect();
+        let reasons = |key: &str| {
+            (assets.into_iter().flatten())
+                .filter_map(|entry| {
+                    let asset = entry.get("asset").and_then(Value::as_u64)?;
+                    let reason = entry.get(key).filter(|reason| !reason.is_null())?;
+                    Some((asset, reason.clone()))
+                })
+                .collect()
+        };
+        self.dvd_reasons = reasons("dvdReason");
+        // M6.1769.
+        self.sound_reasons = reasons("soundReason");
         self.transcode_fits = value
             .get("assets")
             .and_then(Value::as_array)

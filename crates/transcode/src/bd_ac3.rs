@@ -64,7 +64,7 @@ const AC3: Frames = Frames {
 };
 
 /// The 16-bit words of a syncframe of `fscod` and `frmsizecod` (Table 4.13); `None` for a reserved code.
-fn frame_words(fscod: u8, frmsizecod: u8) -> Option<usize> {
+pub(crate) fn frame_words(fscod: u8, frmsizecod: u8) -> Option<usize> {
     let (at_32, at_44, at_48) = *WORDS.get(usize::from(frmsizecod >> 1))?;
     let words = match fscod {
         0 => at_48,

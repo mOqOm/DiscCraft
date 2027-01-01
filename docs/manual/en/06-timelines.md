@@ -29,7 +29,10 @@ they would wait for as long as DiscCraft runs); one asked for meanwhile whose fi
 An edit asked for meanwhile that names items by their place in a list (a button, a text, a chapter, a slide, a clip, a track,
 a subtitle, an item of a playlist, or where a link goes) is not made when an edit that waits before it may change their
 places (one that deletes, adds or moves items of that list, an **Edit ▸ Undo** or **Edit ▸ Redo**): the status bar says
-**Waiting for ‹name›: do it again once the edits before it are made.**, and nothing changes. Drag a video from the
+**Waiting for ‹name›: do it again once the edits before it are made.**, and nothing changes. The edits that wait are
+made once no mouse button is held down in the window (a drag is let go first), and the buttons, texts and images chosen
+on the Menu Viewer, and what is typed in a button's **Button text** field, stay with their items when those edits move
+them. Drag a video from the
 Project panel onto an empty timeline and it becomes the first clip. As in Encore, a timeline with neither video nor
 audio is built too: its title is 1.28 seconds of black and silence (38 frames on an NTSC DVD), the Monitor shows it
 black, and the project check says nothing of it.
@@ -245,10 +248,11 @@ junction (up to 99 clips per title).
 - In clips of MPEG-1 and MPEG-2 program stream and elementary stream files (`.mpg`, `.m2v` and the like, at the disc's
   frame rate), chapters go to a GOP start of the file also where it is converted (set to be transcoded, an SD file on an
   HD Blu-ray, and so on), as in Encore: the conversion starts a GOP there. H.264, DV and other files do not snap. Where
-  chapters snap, **Add Chapter Point** puts one at the GOP start at or before the playhead (the next one when that is
-  taken), and dragging a flag or typing its **In:** in Properties puts it at the nearest GOP start, or leaves it where it
-  was when another chapter is there, as in Encore. Chapters set before do not move when the project is opened or its
-  authoring mode changed.
+  chapters snap, **Add Chapter Point** puts one at the GOP start at or before the playhead (the next one when a chapter
+  is there; when the one it goes to is less than 0.4 seconds from a chapter point, the one after that, none when that one
+  is too or has a chapter, and the same one where no GOP start is after it), and dragging a flag or typing its **In:** in
+  Properties puts it at the nearest GOP start, or leaves it where it was when another chapter is there, as in Encore.
+  Chapters set before do not move when the project is opened or its authoring mode changed.
 
 ![A box dragged from an empty place of the tracks: the clips it touches are chosen](../images/en/timelines/marquee.png)
 
@@ -266,10 +270,18 @@ Dropping audio and subtitle assets into the Timeline Viewer places them in the f
   item in the tray of the Flowchart, puts you to work in its viewer).
 - With the playhead on a chapter point (the first is at the start), **Add Chapter Point**, the Monitor's and the Timeline
   Viewer's **Add Chapter** are grey and `*` does nothing, as in Encore.
+- As in Encore, a chapter point is added 0.4 seconds or more from the others, in the frames of the timeline's timecode
+  (12 frames of 29.97, 10 of 25 and of 23.976, 24 of 59.94):
+  **Add Chapter Point**, `*`, **Add Chapter** and **Add Chapter Point Here** put one that would be nearer to the chapter
+  point before it 0.4 seconds after that one, else one nearer to the chapter point after it 0.4 seconds before that one
+  (where chapters snap, on the next GOP start, as above), and add none, saying nothing, where that place is nearer to one
+  too.
 - A timeline takes up to 99 chapter points, on a DVD and on a Blu-ray Disc: with 99, **Add Chapter Point**,
   **Add Chapter Point Here** (the right-click on the Timeline Viewer), the Monitor's and the Timeline Viewer's
   **Add Chapter** are grey and `*` does nothing, as in Encore.
-- You can also move chapter points by dragging the flags below the ruler in the Timeline Viewer.
+- You can also move chapter points by dragging the flags below the ruler in the Timeline Viewer. As in Encore, a chapter
+  point dragged, or given an **In:** in Properties, 0.4 seconds or less after the start of the timeline or before its
+  end, past its end, or less than 0.4 seconds from another chapter point stays where it was, and nothing is said.
 - Use **Add Chapter Points at Interval…** (default 5 min) to add them in bulk.
 - If an MKV or MP4 file contains chapters, they become chapter points when creating a timeline from that file (names are
   also imported). To import later, use **Timeline ▸ Import Chapters from Source**.

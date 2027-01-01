@@ -180,6 +180,7 @@ impl Disc {
 
     /// Previews from `from`, on an output of its own.
     fn preview(&mut self, from: Value) {
+        self.settle_refresh();
         // (M6.1643: with the buffer chosen for it.)
         self.device = Written {
             buffer: self.device.buffer,
@@ -190,6 +191,28 @@ impl Disc {
         assert!(
             self.window.app.project_preview.is_some(),
             "{}",
+            self.window.app.status
+        );
+    }
+
+    /// M6.1710: passes until what the edits before left to work out (the estimate, the check, the transcode status: after the
+    /// files they added are read) is worked out, at most `LONGEST_WAIT`. The test window waits for it in the pass it starts in
+    /// (`wait_refresh`), which the window on screen does not: in the preview after it, a Blu-ray disc's estimate with a menu
+    /// that moves with a sound of its own (whose plays it makes to know their size) held up a pass for 4 to 17 s, from just
+    /// after the title began; and once in a whole run of the tests, on a busy computer, as the menu played, whose sound
+    /// stopped for 9 s, as nothing came after it.
+    fn settle_refresh(&mut self) {
+        let started = Instant::now();
+        let due = |app: &crate::DiscCraftApp| {
+            app.usage_dirty || app.check_dirty || app.transcode_dirty || app.refresh_job.is_some()
+        };
+        while due(&self.window.app) && started.elapsed() < disccraft_test_support::LONGEST_WAIT {
+            let _ = self.window.pass(Vec::new());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            !due(&self.window.app),
+            "still to work out: {}",
             self.window.app.status
         );
     }
@@ -354,7 +377,10 @@ fn heard_as(disc: &mut Disc, wanted: &[(f64, u32)], play: impl Fn(&mut Disc) -> 
             "{wanted:?}: {opened} {heard:?}, ready {ready}, the longest between two looks {:.2} s",
             disc.held
         );
-        Err((found, behind))
+        // (M6.1710: played again too when this thread, which gives the window its passes, was away for longer than the
+        // window makes what comes next ready ahead of it at the least, as on a busy computer. On a quiet one it looks every
+        // few hundredths of a second, and 0.2 s at the most.)
+        Err((found, behind || disc.held > crate::playback::PREPARE_LEAST))
     });
 }
 

@@ -11,6 +11,7 @@ mod coded;
 mod found;
 mod h264;
 mod kept;
+mod messages;
 mod mpeg2;
 mod parts;
 mod shown;
@@ -24,6 +25,8 @@ use clip::{Packet, TICKS, Unit, VIDEO_PID};
 use found::Found;
 use std::collections::BTreeMap;
 
+pub use messages::H264Messages;
+
 /// The longest (27 MHz) that H.264 may wait in the buffers, and MPEG-2 (H.222.0 2.14.3.1, 2.4.2.7).
 const LONGEST: [i64; 2] = [10 * CLOCK, CLOCK];
 /// The longest from one clock to the next (H.222.0 2.7.2).
@@ -31,7 +34,7 @@ const CLOCKS_APART: i64 = CLOCK / 10;
 /// How far a clock may be from the arrival times (500 ns, H.222.0 2.4.2.2; the arrival times are whole ticks).
 const CLOCK_OFF: i64 = 14;
 
-/// What was found in one stream file.
+/// What was found in one stream file (M6.1775: or in a DVD-Video's VOBS, its files from the first to the last).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct StreamFacts {
     /// The file, from the disc's root.
@@ -99,6 +102,18 @@ impl Video {
         }
     }
 
+    /// M6.1773: the sizes of the buffers for the picture taken last: of H.264, by its own parameter set.
+    fn sizes_now(&self) -> Option<Sizes> {
+        match self {
+            Self::Avc(avc) => avc
+                .coded
+                .last()
+                .and_then(|coded| avc.sps(coded))
+                .and_then(avc::sizes),
+            Self::Mpeg2(mpeg2) => mpeg2.sizes(),
+        }
+    }
+
     fn check(&self, found: &mut Found) -> Vec<String> {
         match self {
             Self::Avc(avc) => avc.check(found),
@@ -121,7 +136,8 @@ struct Reading<'a> {
     base: i64,
     unit: Option<Unit>,
     units: usize,
-    /// `None` until the first picture, which says how large they are, is in; what came before that.
+    /// `None` until the first picture, which says how large they are, is in; what came since the picture that came in last
+    /// began (M6.1773: that picture's parameter set, when it is another, says the buffers it comes to).
     buffers: Option<Buffers>,
     early: Vec<Event>,
     entries: Option<BTreeMap<u64, u64>>,
@@ -176,10 +192,7 @@ impl Reading<'_> {
     }
 
     fn event(&mut self, event: Event) {
-        match self.buffers.as_mut() {
-            Some(buffers) => happen(buffers, &event),
-            None => self.early.push(event),
-        }
+        self.early.push(event);
     }
 
     /// The video of the PES packet that came in is whole.
@@ -191,11 +204,19 @@ impl Reading<'_> {
         if self.buffers.is_none()
             && let Some(sizes) = self.video.sizes()
         {
-            let mut buffers = Buffers::new(sizes);
-            for event in self.early.drain(..) {
-                happen(&mut buffers, &event);
+            self.buffers = Some(Buffers::new(sizes));
+        }
+        if let Some(buffers) = self.buffers.as_mut() {
+            // M6.1773: where the parameter set changes, the buffers of its own from its first packet on.
+            if let Some(sizes) = self.video.sizes_now()
+                && sizes != buffers.said()
+            {
+                let decoded = unit.dts.saturating_mul(TICKS);
+                buffers.change(sizes, decoded);
             }
-            self.buffers = Some(buffers);
+            for event in self.early.drain(..) {
+                happen(buffers, &event);
+            }
         }
         let Some(entry) = self
             .entries
@@ -270,10 +291,9 @@ fn check_clip(
     reading.finish();
     let mut lines = reading.video.check(reading.found);
     if let Some(buffers) = reading.buffers.take() {
-        let sizes = reading.video.sizes();
         let mpeg2 = matches!(reading.video, Video::Mpeg2(_));
         let outcome = buffers.end();
-        lines.extend(sizes.map(|sizes| transport(&outcome, sizes, mpeg2, reading.found)));
+        lines.push(transport(&outcome, mpeg2, reading.found));
     }
     reading.clocks();
     if let Some(entries) = &reading.entries
@@ -320,7 +340,7 @@ fn ms(ticks: i64) -> f64 {
 }
 
 /// What the packets do to the decoder's buffers, and a line that says it.
-fn transport(outcome: &Outcome, sizes: Sizes, mpeg2: bool, found: &mut Found) -> String {
+fn transport(outcome: &Outcome, mpeg2: bool, found: &mut Found) -> String {
     let at = |number: usize| format!("picture packet {}", number + 1);
     let (spare, tightest) = outcome.spare.unwrap_or((0, 0));
     for number in &outcome.late {
@@ -340,14 +360,16 @@ fn transport(outcome: &Outcome, sizes: Sizes, mpeg2: bool, found: &mut Found) ->
             ("transport", "over"),
             || format!("at {:.3} s of the clock", ms(when) / 1e3),
             || {
+                let (elementary, multiplex) = outcome.over_of;
                 format!(
-                    "{over} bits more than the {} and {} the buffers hold, {} packets too many",
-                    sizes.elementary, sizes.multiplex, outcome.overs
+                    "{over} bits more than the {elementary} and {multiplex} the buffers hold, {} packets too many",
+                    outcome.overs
                 )
             },
         );
     }
-    // (Encore CS6's discs do it too, where they say a low rate: the players do not mind.)
+    // (Encore CS6's discs do it too, where they say a low rate. DiscCraft's multiplexer keeps to the buffer (M6.1767)
+    // unless that would bring a clip's pictures in late: it then sends the clip as before, and this is what is left.)
     if let Some(first) = outcome.transport_over.first() {
         found.add(
             Warning,
@@ -379,7 +401,7 @@ fn transport(outcome: &Outcome, sizes: Sizes, mpeg2: bool, found: &mut Found) ->
     format!(
         "from the packets the buffers hold {:.1} of {:.1} Mbit at the most, and a picture is in {:.1} ms before it is decoded at the least ({}), {:.0} ms at the most; the transport buffer holds {} bytes",
         outcome.most as f64 / 1e6,
-        sizes.elementary as f64 / 1e6,
+        outcome.elementary as f64 / 1e6,
         ms(spare),
         at(tightest),
         ms(outcome.longest),

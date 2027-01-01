@@ -64,6 +64,10 @@ pub(crate) fn threads_now(why: &str) -> String {
     format!("=== threads: {why}\n(told on Windows only)\n")
 }
 
+/// M6.1764: what each window of a floated panel gets in its next pass ([`Window::own_windows`]).
+pub(crate) type OwnEvents =
+    std::rc::Rc<std::cell::RefCell<std::collections::BTreeMap<egui::ViewportId, Vec<egui::Event>>>>;
+
 /// A window of DiscCraft with no project's welcome screen, in the sandbox (no program started, no disc written, no
 /// sound played, no update asked for); file dialogs are cancelled unless [`Window::answer_dialogs`] says otherwise.
 pub(crate) struct Window {
@@ -217,12 +221,17 @@ impl Window {
 
     /// One pass with `files` dropped on the window, then a few to settle.
     pub(crate) fn drop_files(&mut self, files: &[PathBuf]) -> &[(String, egui::Rect)] {
+        let _ = self.drop_pass(files);
+        self.settle()
+    }
+
+    /// M6.1723: the one pass with `files` dropped on the window.
+    pub(crate) fn drop_pass(&mut self, files: &[PathBuf]) -> &[(String, egui::Rect)] {
         let dropped = files
             .iter()
             .map(|path| -> egui::DroppedFileHandle { std::sync::Arc::new(Dropped(path.clone())) })
             .collect();
-        let _ = self.pass_with(|input| input.dropped_files = dropped);
-        self.settle()
+        self.pass_with(|input| input.dropped_files = dropped)
     }
 
     /// One pass of the window with the input `change` sets.
@@ -506,6 +515,56 @@ impl Window {
         key: egui::Key,
         modifiers: egui::Modifiers,
     ) -> &[(String, egui::Rect)] {
+        self.press_times(key, modifiers, 1)
+    }
+
+    /// M6.1764: the panels floated from now on are windows of their own, as the system shows them (else egui draws them
+    /// inside the main one), 600 by 400 points; what each gets in its next pass is put in what is returned.
+    pub(crate) fn own_windows(&self) -> OwnEvents {
+        let sent = OwnEvents::default();
+        let to_them = std::rc::Rc::clone(&sent);
+        self.ctx.set_embed_viewports(false);
+        egui::Context::set_immediate_viewport_renderer(move |ctx, viewport| {
+            let id = viewport.ids.this;
+            let events = to_them.borrow_mut().remove(&id).unwrap_or_default();
+            let mut input = egui::RawInput {
+                viewport_id: id,
+                time: Some(ctx.input_for(egui::ViewportId::ROOT, |input| input.time)),
+                events,
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(600.0, 400.0),
+                )),
+                ..Default::default()
+            };
+            let _ = input.viewports.insert(id, egui::ViewportInfo::default());
+            let mut draw = viewport.viewport_ui_cb;
+            // (Nothing is painted: its textures go nowhere.)
+            ctx.run_ui(input, |ui| draw(ui)).textures_delta.clear();
+        });
+        sent
+    }
+
+    /// M6.1764: `panel` floated into a window of its own ([`Self::own_windows`]); its window.
+    pub(crate) fn float_out(&mut self, panel: crate::workspace::Panel) -> egui::ViewportId {
+        let place = egui::Rect::from_min_size(egui::pos2(300.0, 200.0), egui::vec2(600.0, 400.0));
+        let float = craft_behavior::dock::Action::float(panel, place);
+        self.app.apply_dock(vec![float]);
+        let _ = self.settle();
+        let window = crate::framework::tab_window(&self.ctx, panel);
+        window
+            .filter(|window| *window != egui::ViewportId::ROOT)
+            .unwrap_or_else(|| panic!("{panel:?} has no window of its own: {window:?}"))
+    }
+
+    /// M6.1742: presses `key` with `modifiers` held `times` times in one pass (as a busy window gets presses made one
+    /// quickly after another), then lets the window settle.
+    pub(crate) fn press_times(
+        &mut self,
+        key: egui::Key,
+        modifiers: egui::Modifiers,
+        times: usize,
+    ) -> &[(String, egui::Rect)] {
         let event = |pressed| egui::Event::Key {
             key,
             physical_key: None,
@@ -517,7 +576,9 @@ impl Window {
         if modifiers != egui::Modifiers::NONE {
             events.push(egui::Event::ModifiersChanged(modifiers));
         }
-        events.extend([event(true), event(false)]);
+        for _ in 0..times {
+            events.extend([event(true), event(false)]);
+        }
         if modifiers != egui::Modifiers::NONE {
             events.push(egui::Event::ModifiersChanged(egui::Modifiers::NONE));
         }

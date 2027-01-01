@@ -105,7 +105,7 @@ DiscCraft のすべての操作はエンジンのコマンドで、画面から�
 - `asset.frame` — アセットのフレームを取り出す（アセット）。取り消せない  
   `{"asset": id (a video, or a picture: placed on the disc's frame as a still clip shows it), "seconds": f64, "bright"?: bool, "poster"?: bool, "bars"?: bool, "title"?: "4:3" | "16:9" (on a DVD: the whole frame of a title of that shape, as a video thumbnail shows it), "width"?: n, "height"?: n (the frame to fit it in, with bands), "wait"?: bool (default true; false: when not open yet, opens it in the background and returns {"pending": true})}`
 - `asset.transcodeStatus` — アセットのトランスコードの状態（アセット）。取り消せない  
-  `{"output"?: "folder" | "iso" | "ddp", "path"?: string, "projectCache"?: bool (as build.start's)} → {"assets": [{"asset": id, "status", "fits", "fitsDvd", "fitsBluray", "dvdReason"}], "takenOutBytes": n (what that build makes in its cache and is not there yet, but for the titles a Blu-ray encodes itself: what it takes out of the videos that go on a DVD as they are, the videos it converts for a DVD (each whole and once) and joins for its titles, the sound it converts, joins, cuts, moves and takes out of its files, and the moving menus; 0 without "path")}`
+  `{"output"?: "folder" | "iso" | "ddp", "path"?: string, "projectCache"?: bool (as build.start's)} → {"assets": [{"asset": id, "status", "madeAgain": bool ("untranscoded" only as the build takes away the HD video that cache has of it, over its bit rate, and encodes it again in its place: a build's room counts none of it), "fits", "fitsDvd", "fitsBluray", "dvdReason", "soundReason": {"code": "dolbyDigitalChanges", "message", "timecode", "from", "to": {"channels": "2.0" | "5.1" | "1+1"…, "kbps", "sampleRate"}} | null (why its Dolby Digital is converted rather than going on as it is: it changes its form where a title plays it, first at that time of the file)}], "takenOutBytes": n (what that build makes in its cache and is not there yet, but for the titles a Blu-ray encodes itself: what it takes out of the videos that go on a DVD as they are, the videos it converts for a DVD (each whole and once) and joins for its titles, the sound it converts, joins, cuts, moves and takes out of its files, and the moving menus; 0 without "path")}`
 
 ## 25.5 タイムライン (`timeline`)
 
@@ -114,7 +114,7 @@ DiscCraft のすべての操作はエンジンのコマンドで、画面から�
 - `timeline.create` — タイムラインを作成（タイムライン）  
   `{"asset"?: id (left out: an empty timeline; a sound: no video and the sound on audio track 1, which plays black; a picture: one still clip), "name"?: string, "stillSeconds"?: number (a picture's still clip, 6 when left out)} → {"timeline", "soundLeftOut"?: [string] (sound of the video that no disc takes and DiscCraft cannot decode, such as Dolby TrueHD: it has no track), "soundAsItIs"?: [string] (DTS: its track goes on the disc as it is and is not heard before), "soundStreamsLeftOut"?: [number] (the video's sound streams past the 8 audio tracks a timeline has, 0 = its first: they get no track), "subtitlesLeftOut"?: [{"format", "language", "why"}] (subtitle tracks of the video that the timeline did not get: "format" for one that is not read, such as WebVTT in an MP4, "nothing" for an empty or damaged one, "full" past 32), "unreadCharacters"?: number (characters of its subtitles that have no text, such as those a Japanese broadcaster sends as drawings: each is written as 〓)}`
 - `timeline.addChapter` — チャプターを追加（タイムライン）。C  
-  `{"timeline": id, "timecode"?: "HH:MM:SS;FF", "time"?: ticks, "name"?: string}`
+  `{"timeline": id, "timecode"?: "HH:MM:SS;FF", "time"?: ticks, "name"?: string, "apart"?: bool (true: 0.4 seconds or more from the other chapters, as Encore adds one: on a GOP, the next one when that is nearer; elsewhere, 0.4 seconds after the chapter before or before the one after, when nearer than that; none where that too is nearer)}`
 - `timeline.appendVideo` — ビデオクリップを追加（タイムライン）  
   `{"timeline": id, "asset": id (a video, or a picture: a still clip), "stillSeconds"?: number (a still clip's length, 6 when left out)} → {"clip", "chapter", "audioTrack": number or null, "time", "timecode", "soundLeftOut"?, "soundAsItIs"?, "soundStreamsLeftOut"?, "subtitlesLeftOut"? (as timeline.create gives), "soundNotJoined"?: true (its sound or that of the clips before is DTS, and the other is not)}`
 - `timeline.removeVideo` — ビデオクリップを削除（タイムライン）  
@@ -126,7 +126,7 @@ DiscCraft のすべての操作はエンジンのコマンドで、画面から�
 - `timeline.clips` — ビデオクリップの一覧。取り消せない  
   `{"timeline": id} → {"clips": [{"asset", "start", "duration", "sourceStart", "still"?: true (a still clip: a picture), "scale"?: "scaleAndMatte" | "scaleAndCrop" | "noScale"}], "duration" (the timeline's: its clips, or to the end of its sound when that goes on past them, which plays over black), "endGap"?: frames (the black the timeline keeps after its last clip, a shorter file having been put in its place)}`
 - `timeline.stepGop` — GOP へ移動。取り消せない  
-  `{"timeline": id, "timecode"?: "HH:MM:SS;FF", "time"?: ticks, "forward"?: bool (false: the previous GOP)} → {"time": ticks or null (the clip there is converted for the disc, or it is the empty stretch in front of a clip: the monitor steps one frame)}`
+  `{"timeline": id, "timecode"?: "HH:MM:SS;FF", "time"?: ticks, "forward"?: bool (false: the previous GOP)} → {"time": ticks or null (no GOP to go to: forward from the last GOP, back from the start, in a clip whose GOPs are not known (H.264, a file converted from another rate), in the empty stretch in front of a clip, past the end of the video; the Monitor's playhead stays)}`
 - `timeline.removeChapter` — チャプターを削除（タイムライン）  
   `{"timeline": id, "chapter": index}`
 - `timeline.moveChapter` — チャプターを移動（タイムライン）  
@@ -443,22 +443,24 @@ DiscCraft のすべての操作はエンジンのコマンドで、画面から�
   `{"menu": id, "kind": "button" | "text" | "graphic", "index": n, "hidden"?: bool (not true for a button that draws a button set of the menu's PSD), "locked"?: bool}`
 - `menu.setPsdLayerHidden` — レイヤーの表示を変更（メニュー）  
   `{"menu": id, "layer"?: id (a layer of the menu's PSD by its PSD layer id: no button set, page group, or (=n) layer in a button set), "name"?: string (without "layer": the topmost such layer of that name), "hidden": bool} → {"layer": id}`
+- `menu.setPsdLayerLocked` — レイヤーのロックを変更（メニュー）  
+  `{"menu": id, "layer"?: id (a layer or group of the menu's PSD by its PSD layer id: no (=n) layer in a button set), "name"?: string (without "layer": the topmost such layer of that name), "locked": bool} → {"layer": id}`
 - `menu.movePsdLayers` — 移動（メニュー）  
-  `{"menu": id, "layers": [{"layer": id (a layer of the menu's PSD by its PSD layer id: no group, drawing something), "x": n, "y": n, "width": n, "height": n (the box its own box is moved and stretched onto, in the PSD's pixels: 1 to 8192 a side, at most 16384 off the canvas's corner)}]} → {"layers": [id], "buttons": [index] (the buttons fitted to their sets again)}`
+  `{"menu": id, "layers": [{"layer": id (a layer of the menu's PSD by its PSD layer id: no group, drawing something, not locked nor in a locked group (in a button set: by the set's lock only)), "x": n, "y": n, "width": n, "height": n (the box its own box is moved and stretched onto, in the PSD's pixels: 1 to 8192 a side, at most 16384 off the canvas's corner)}]} → {"layers": [id], "buttons": [index] (the buttons fitted to their sets again)}`
 - `menu.scalePsdLayers` — 拡大・縮小（メニュー）  
-  `{"menu": id, "layers": [{"layer": id (a layer of the menu's PSD by its PSD layer id: no group, drawing something), "x": n, "y": n, "width": n, "height": n (the box its own box is moved and stretched onto, in the PSD's pixels: 1 to 8192 a side, at most 16384 off the canvas's corner)}]} → {"layers": [id], "buttons": [index] (the buttons fitted to their sets again)}`
+  `{"menu": id, "layers": [{"layer": id (a layer of the menu's PSD by its PSD layer id: no group, drawing something, not locked nor in a locked group (in a button set: by the set's lock only)), "x": n, "y": n, "width": n, "height": n (the box its own box is moved and stretched onto, in the PSD's pixels: 1 to 8192 a side, at most 16384 off the canvas's corner)}]} → {"layers": [id], "buttons": [index] (the buttons fitted to their sets again)}`
 - `menu.deletePsdLayers` — オブジェクトをクリア（メニュー）  
-  `{"menu": id, "layers": [id] (layers of the menu's PSD by their PSD layer ids: no group, drawing something, not its bottom layer, not all that a button set draws)} → {"layers": [id], "buttons": [index] (the buttons fitted to the layers left in their sets)}`
+  `{"menu": id, "layers": [id] (layers of the menu's PSD by their PSD layer ids: no group, drawing something, not its bottom layer, not all that a button set draws, not locked nor in a locked group (in a button set: by the set's lock only))} → {"layers": [id], "buttons": [index] (the buttons fitted to the layers left in their sets)}`
 - `menu.convertPsdLayersToButtons` — ボタンに変換 (複数)（メニュー）  
-  `{"menu": id, "layers": [id] (layers of the menu's PSD by their PSD layer ids: in no button set nor (#) group, no group, (+) or (#) layer, not the locked bottom layer; hidden, (=n), (%), clipped ones and bases of clipped ones as Encore makes them)} → {"buttons": [index] (the new buttons, the lowest layer's first)}`
+  `{"menu": id, "layers": [id] (layers of the menu's PSD by their PSD layer ids: in no button set nor (#) group, no group, (+) or (#) layer, not the locked bottom layer, not locked nor in a locked group (in a button set: by the set's lock only); hidden, (=n), (%), clipped ones and bases of clipped ones as Encore makes them)} → {"buttons": [index] (the new buttons, the lowest layer's first)}`
 - `menu.convertPsdLayersToReplacementLayers` — 置換レイヤーに変換 (複数)（メニュー）  
-  `{"menu": id, "layers": [id] (layers of the menu's PSD by their PSD layer ids: in a button set or not, no group, (+), (#) or (!) layer, no (=n) or (%) layer of a set, not the locked bottom layer)} → {"layers": [id]}`
+  `{"menu": id, "layers": [id] (layers of the menu's PSD by their PSD layer ids: in a button set or not, no group, (+), (#) or (!) layer, no (=n) or (%) layer of a set, not the locked bottom layer, not locked nor in a locked group (in a button set: by the set's lock only))} → {"layers": [id]}`
 - `menu.replacePsdLayer` — 置換（メニュー）  
   `{"menu": id, "layer": id (a replacement layer of the menu's PSD by its PSD layer id: (!) in its name, or made one), "asset": id (a still)} → {"asset": id (the menu's PSD written again with it), "place": [x, y, w, h] (where the still is in the PSD)}`
 - `menu.addImage` — 画像を配置（メニュー）  
   `{"menu": id, "asset": id, "x"?: n, "y"?: n, "w"?: n, "h"?: n, "opacity"?: 1..100}`
 - `menu.placePsdButton` — PSD のボタンを配置 (ライブラリのボタン)（メニュー）  
-  `{"menu": id, "path": "button.psd", "x"?: n, "y"?: n (the PSD's top left goes there; left out: centred)} → {"graphic": index, "button": index}`
+  `{"menu": id, "path": "button.psd", "x"?: n, "y"?: n (the PSD's top left goes there; both left out: down then across from the title-safe corner, clear of the buttons)} → {"graphic": index, "button": index}`
 - `menu.addShape` — シェイプを配置（メニュー）  
   `{"menu": id, "shape": "rectangle" | "roundedRectangle" | "ellipse", "color"?: "#RRGGBB", "x"?: n, "y"?: n, "w"?: n, "h"?: n, "opacity"?: 1..100}`
 - `menu.placeLayers` — レイヤーを配置 (ライブラリのレイヤーセット / 置換レイヤー)（メニュー）  
@@ -553,7 +555,7 @@ DiscCraft のすべての操作はエンジンのコマンドで、画面から�
 - `library.newMenu` — ライブラリから新規メニュー（ライブラリ）  
   `{"preset"?: string, "spec"?: MenuSpec, "name"?: string, "base"?: string, "labels"?: [string], "popup"?: bool}`
 - `library.place` — ライブラリのボタンを配置（ライブラリ）  
-  `{"menu": id, "preset"?: string, "button"?: ButtonSpec, "label"?: string, "x"?: n, "y"?: n (the button's centre, frame pixels: where it was dropped)}`
+  `{"menu": id, "preset"?: string, "button"?: ButtonSpec, "label"?: string, "x"?: n, "y"?: n (the button's centre, frame pixels: where it was dropped; left out: down then across from the title-safe corner, clear of the buttons)}`
 - `library.chapterIndex` — チャプターインデックスを作成（メニュー）  
   `{"timeline": id, "name": string, "perPage"?: count, "labels"?: [string], "previous"?: string, "next"?: string}`
 - `library.setBackground` — ライブラリの背景を設定（ライブラリ）  
@@ -662,4 +664,4 @@ DiscCraft のすべての操作はエンジンのコマンドで、画面から�
 - `build.transcode` — 今すぐトランスコード（ファイル ▸ トランスコード）。取り消せない  
   `{"output": "folder" | "iso" | "ddp" (DVD only), "path": string, "cache"?: string, "projectCache"?: bool (as build.start's), "asset"?: id (only the timelines that use that asset; without it, the whole project)}`
 - `build.revert` — オリジナルに戻す（ファイル ▸ トランスコード）。取り消せない  
-  `{"output": "folder" | "iso" | "ddp" (DVD only), "path": string, "cache"?: string, "projectCache"?: bool (as build.start's), "asset": id} → {"removed": the number of files removed}`
+  `{"output": "folder" | "iso" | "ddp" (DVD only), "path": string, "cache"?: string, "projectCache"?: bool (as build.start's), "asset": id, or "assets": [id] (several at once, as Encore's of the assets chosen: the rates are worked out once)} → {"removed": the number of files removed}`

@@ -318,6 +318,17 @@ pub fn channels_were_misplaced(path: &Path) -> bool {
         return known == "1";
     }
     let Ok(source) = crate::source::Source::open_audio_or_extracted(path) else {
+        // (M6.1722: that a file without sound, a video stream of its own, has none misplaced is remembered as of the others,
+        // with the file as it is: it was opened again each time, its video read through, for the key of each conversion of
+        // it, which the window's transcode status asks after each edit: two thirds of its time for 300 such videos of a DVD
+        // in a test build. Only of one that opens and says it has no sound: not of a file that does not open, nor of a
+        // transport or program stream, whose sound may be taken out of it another time.)
+        let silent = !crate::ts_probe::looks_like_ts(path)
+            && !crate::ts_probe::looks_like_ps(path)
+            && crate::source::Source::open(path).is_ok_and(|opened| opened.audio_streams() == 0);
+        if silent {
+            crate::media_cache::remember(fact, path, "0");
+        }
         return false;
     };
     let answer = (0..source.audio_streams()).any(|stream| {
@@ -675,5 +686,24 @@ mod tests {
             );
         }
         assert_eq!(of(&dir.join("missing.wav"), 0, 4), usual(4));
+    }
+
+    /// M6.1722: that a video without sound has none of its channels misplaced is remembered with the file as it is (each key
+    /// of its conversions opened it again), not of a file that does not open, and is asked again of the file that takes its
+    /// place.
+    #[test]
+    fn a_video_without_sound_is_remembered_to_have_none_misplaced() {
+        let dir = disccraft_test_support::TempDir::new("speakers-silent").unwrap();
+        let (video, broken) = (dir.join("silent.m2v"), dir.join("broken.m2v"));
+        disccraft_test_support::made::video(&video).unwrap();
+        std::fs::write(&broken, b"not a video").unwrap();
+        let known = |path: &Path| crate::media_cache::fact("misplaced channels", path);
+        let asked = [&video, &broken].map(|path| channels_were_misplaced(path));
+        let kept = [&video, &broken].map(|path| known(path));
+        std::fs::write(&video, b"another file in its place").unwrap();
+        assert_eq!(
+            (asked, kept, known(&video)),
+            ([false, false], [Some("0".to_owned()), None], None)
+        );
     }
 }

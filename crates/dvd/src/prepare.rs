@@ -25,6 +25,8 @@ use disccraft_psmux::mux::{packed_lpcm_rate, packed_mpeg_rate, video_room};
 mod anew;
 mod as_it_is;
 mod buffers;
+#[cfg(test)]
+mod built_room;
 pub use buffers::{
     bd_big_buffer, bd_big_buffer_in, bd_player_misfit, bd_player_misfit_in, bd_player_misfits,
 };
@@ -42,8 +44,14 @@ pub(crate) use gops::file_gops;
 pub(crate) use gops::read_through;
 pub use gops::{BdLongGop, LongGop, bd_long_gops, bd_mpeg2_long_gop, long_gop_cuts};
 mod hd_budget;
+mod image_room;
+mod joined_pictures;
+#[doc(hidden)]
+pub use image_room::UncountedFileSystem;
 mod joins;
-pub use hd_budget::{HdBudget, hd_budget, hd_default_kbps, hd_menu_kbps};
+pub use hd_budget::{
+    HdBudget, hd_budget, hd_budgets, hd_default_kbps, hd_menu_kbps, hd_on_sd_title_bitrate,
+};
 mod paces;
 pub use paces::{PaceMisfit, PlayedIn, pace_misfits};
 mod black_like;
@@ -103,6 +111,19 @@ pub(crate) const MAX_MUX_VIDEO_BITRATE: u32 = 9_800_000;
 pub(crate) const MIN_VIDEO_BITRATE: u32 = 2_000_000;
 /// The lowest bit rate that the titles' videos are given to fit the disc.
 const LOWEST_FITTED: f64 = 1_000_000.0;
+/// M6.1712: what video converted at a constant rate takes of that rate (its target is its peak: a DVD's titles at the most
+/// their sound leaves them, as beside two LPCM soundtracks, or a CBR preset's video). The rate control that keeps such a rate
+/// (Test Model 5's) made 0.80 % to 1.23 % more at the best quality (6.536 Mbit/s, 60 and 120 s of noise and of a test pattern,
+/// NTSC video for a PAL DVD) and up to 0.58 % more at a preset's (2 to 6.5 Mbit/s); the estimate counted the rate alone, and
+/// a DVD of two such titles of a minute came out 0.91 MB larger than it. With some to spare. (One-pass VBR keeps to its
+/// average: 0.03 % more at 4 Mbit/s.)
+const CONSTANT_OVER: f64 = 1.015;
+/// M6.1720: what an MPEG-2 conversion at a constant rate makes more than that besides [`CONSTANT_OVER`], however long it is,
+/// bits: the buffer of the decoder that MP@ML's VBV has (1,835,008 bits, 229,376 bytes), which the rate control fills at the
+/// start and leaves partly full at the end. Of 1 to 24 s of noise at 4 to 8 Mbit/s, CBR and at the peak, NTSC and PAL, a
+/// conversion made 86 to 154 kB more than its rate, whatever its length (VBR: 0.06 % at most); so short ones were counted too
+/// little (a PAL DVD of two titles of 6 s converted at the peak came out 45.5 kB larger than its estimate).
+const CONSTANT_START_BITS: f64 = 1_835_008.0;
 /// The part of a disc that [`capacity_bits`] keeps free for what multiplexing adds.
 const RESERVE: f64 = 0.04;
 const MAX_LPCM_AUDIO_BITRATE: u32 = 5 * LPCM_STEREO_BITRATE;
@@ -313,9 +334,71 @@ struct Scan {
     largest_audio_bitrate: u32,
     /// What the packs of a DVD's sound leave empty (M6.1037).
     empty_bits: f64,
+    /// M6.1703: the bits of the titles' sounds, of them all (a DVD's multiplexing counts their packs apart: [`mux_bytes`]).
+    sound_bits: f64,
     /// M6.1616: the files converted at the shared rate, their names, sizes and times ([`fit::with_file`]): the key of
     /// what is taken off for a disc that came out too large is another for other files of the same lengths.
     sources: u64,
+    /// M6.1712: of `passthrough_bits`, those of video converted at a rate of its own that is kept constant (a CBR preset's),
+    /// which come out more ([`CONSTANT_OVER`]).
+    constant_bits: f64,
+    /// M6.1720: the video converted at a rate of its own (M6.251) that is not in `passthrough_bits` yet: its seconds, that
+    /// rate and whether it is kept constant. The build converts it at no more than the sound of the titles leaves the video
+    /// ([`timeline_budget`]), which the whole scan tells ([`Scan::own_at_most`]).
+    own: Vec<(f64, u32, bool)>,
+    /// M6.1720: the videos converted at the shared rate, one for each title or clip that has its own (each goes on the disc
+    /// as it is made: [`CONSTANT_START_BITS`]).
+    shared_encodes: usize,
+    /// M6.1720: those converted at a rate of their own that is kept constant (a CBR preset's, or at the peak).
+    constant_encodes: usize,
+}
+
+impl Scan {
+    /// M6.1720: the video converted at a rate of its own ([`Scan::own`]) in `passthrough_bits` (and `constant_bits`), at the
+    /// rate the build converts it at: no more than `most` ([`Budget::max_average`], what the titles' sound leaves the video
+    /// as [`timeline_budget`] takes it). It was counted at its own rate: a DVD of two titles of 6 s of a video at 8 Mbit/s
+    /// of its own, kept constant, beside two PCM sounds (which leave the video 6.728 Mbit/s), was estimated 1.53 MB larger
+    /// than it came out, and an SD Blu-ray's at 15 Mbit/s (its MPEG-2 takes 9.8) 5.6 MB a title of 6 s.
+    fn own_at_most(&mut self, most: u32) {
+        for (seconds, rate, constant) in std::mem::take(&mut self.own) {
+            let bits = seconds * f64::from(rate.min(most));
+            // `as` saturates; bits of a title.
+            self.passthrough_bits = self.passthrough_bits.saturating_add(bits.ceil() as u64);
+            // (Converted at the peak, it is at a constant rate too.)
+            if constant || rate >= most {
+                self.constant_bits += bits;
+                self.constant_encodes = self.constant_encodes.saturating_add(1);
+            }
+        }
+    }
+
+    /// M6.1720: the most of a video's own rate that the build converts it at beside the sound of the titles scanned, as
+    /// [`budget_with_probe`] works it out (none where the sound takes too much: the budget fails then).
+    fn own_most(&self, kind: DiscKind) -> u32 {
+        let audio = if self.transcode_count == 0 {
+            LPCM_STEREO_BITRATE
+        } else {
+            self.largest_audio_bitrate
+        };
+        max_bitrate_for_audio_bitrate(audio, kind).unwrap_or(u32::MAX)
+    }
+
+    /// M6.1712: the bits of the video converted in it, at `budget`'s shared rate, more than its rates give it: of video at a
+    /// constant rate ([`CONSTANT_OVER`]), the shared rate's where it is its peak, and that of a CBR preset. M6.1720: and what
+    /// each such conversion makes more however long it is ([`CONSTANT_START_BITS`]).
+    fn constant_more(&self, budget: &Budget) -> f64 {
+        let (shared, encodes) =
+            if budget.video_bitrate > 0 && budget.video_bitrate >= budget.max_bitrate {
+                (
+                    self.transcode_seconds * f64::from(budget.video_bitrate),
+                    self.shared_encodes,
+                )
+            } else {
+                (0.0, 0)
+            };
+        let encodes = encodes.saturating_add(self.constant_encodes) as f64;
+        (shared + self.constant_bits) * (CONSTANT_OVER - 1.0) + encodes * CONSTANT_START_BITS
+    }
 }
 
 /// Internal classification of an audio asset.
@@ -630,7 +713,9 @@ pub fn is_put_on_time(path: &Path) -> bool {
 
 /// A program or transport stream's AC-3 that goes on `project`'s disc as it is (M6.1072: also that beside Dolby TrueHD).
 /// M6.1455: not that of a first sound that moved to another PID on the way and is heard as one: its stream is half of it (it
-/// is taken out of both, [`crate::ac3_track`], or converted).
+/// is taken out of both, [`crate::ac3_track`], or converted). M6.1769: nor one that changes its form (its channels, its bit
+/// rate, its sampling frequency) in what a title plays of it ([`plays_ac3_changes`]): a disc's stream is of one form, and
+/// it is converted into one.
 pub(crate) fn container_ac3(project: &Project, path: &Path) -> Option<crate::demux::Ac3Plan> {
     let joined = disccraft_transcode::joined_streams(path);
     if joined.iter().flatten().any(|stream| *stream == 0) {
@@ -638,10 +723,221 @@ pub(crate) fn container_ac3(project: &Project, path: &Path) -> Option<crate::dem
     }
     let kind = project.settings.kind;
     if closed_up(project, path).is_some() {
-        return crate::demux::probe(path, project.settings.standard, kind)?.moved_ac3;
+        let probe = crate::demux::probe(path, project.settings.standard, kind)?;
+        // (Moved with its pictures, its frames are at other times than the file's: of any change.)
+        let changes = probe
+            .ac3_stream
+            .is_some_and(|stream| ac3_changes_in(path, stream, &[ALL_OF_IT]).is_some());
+        return probe.moved_ac3.filter(|_| !changes);
     }
-    let own = crate::demux::probe(path, VideoStandard::Ntsc, kind).and_then(|probe| probe.ac3);
-    own.or_else(|| crate::demux::inside_plan(path, kind))
+    let probe = crate::demux::probe(path, VideoStandard::Ntsc, kind);
+    match probe
+        .as_deref()
+        .and_then(|probe| Some((probe.ac3?, probe.ac3_stream?)))
+    {
+        Some((own, stream)) => (!plays_ac3_changes(project, path, stream)).then_some(own),
+        None => crate::demux::inside_plan(path, kind),
+    }
+}
+
+/// M6.1769: all of a file, as the part played of it.
+const ALL_OF_IT: (f64, f64) = (f64::NEG_INFINITY, f64::INFINITY);
+
+/// M6.1769: whether the Dolby Digital of the stream `stream` (of the index) of the program or transport stream `path` changes
+/// its form in what a track of `project` plays of it, or is played where it is not at 48 kHz ([`ac3_changes_in`]). As before
+/// when that is not known (the window's thread, while all of its frames are found on another one).
+fn plays_ac3_changes(project: &Project, path: &Path, stream: usize) -> bool {
+    remembered(project, "playsAc3Changes", path, || {
+        let tracks = ac3_played_tracks(project, path);
+        (tracks.iter()).any(|parts| ac3_changes_in(path, stream, parts).is_some())
+    })
+}
+
+/// M6.1769: the parts of the file `path` that each track of `project`'s titles plays, seconds of it: of a timeline without
+/// audio tracks, its video clips' own sound as one track (and the sound of a parental alternative of it, all of it); of each
+/// audio track, its clips of it. Tracks that play none of it are left out; all of it as one track when no title plays any of
+/// the file (none when titles play only its pictures).
+fn ac3_played_tracks(project: &Project, path: &Path) -> Vec<Vec<(f64, f64)>> {
+    let rate = project.settings.frame_rate();
+    let time = |frame: u32| rate.tick_of(i64::from(frame)).seconds();
+    let is_it = |asset: &AssetId| {
+        let asset = project.assets.get(asset);
+        asset.is_some_and(|asset| asset.media_file().as_ref() == path)
+    };
+    let mut tracks = Vec::new();
+    let mut pictures = false;
+    for timeline in project.timelines.values() {
+        pictures |= timeline.videos().iter().any(is_it);
+        if timeline.audio.is_empty() {
+            let videos = timeline.videos().into_iter().enumerate();
+            let trims = videos.filter(|(_, video)| is_it(video));
+            let trims = trims.map(|(clip, _)| timeline.video_trim(clip));
+            let own: Vec<(f64, f64)> = trims
+                .map(|trim| (time(trim.start), trim.end.map_or(f64::INFINITY, time)))
+                .collect();
+            if !own.is_empty() {
+                tracks.push(own);
+            }
+        }
+        let alternatives = timeline.parental_chapters.iter();
+        let alternatives = alternatives.filter(|chapter| is_it(&chapter.alternative));
+        tracks.extend(alternatives.map(|_| vec![ALL_OF_IT]));
+        for track in &timeline.audio {
+            let clips = track.clips().into_iter().map(|(_, clip)| clip);
+            let parts: Vec<(f64, f64)> = (clips.filter(|clip| is_it(&clip.asset)))
+                .map(|clip| {
+                    (
+                        time(clip.trim_start),
+                        clip.trim_end.map_or(f64::INFINITY, time),
+                    )
+                })
+                .collect();
+            if !parts.is_empty() {
+                tracks.push(parts);
+            }
+        }
+    }
+    if tracks.is_empty() && !pictures {
+        tracks.push(vec![ALL_OF_IT]);
+    }
+    tracks
+}
+
+/// M6.1769: where the Dolby Digital of the stream `stream` (of the index; any of a raw AC-3 file) of the file `path` changes
+/// its form in what one track plays of it, the parts `parts` of it (seconds): the runs it plays
+/// ([`disccraft_transcode::ac3_runs_played`]) are not all of one form, or one after its first is not at 48 kHz. Its runs
+/// ([`disccraft_transcode::ac3_runs`]) and the number of the first of them that is of another form than the first played.
+/// `None` when it does not, or that is not known. (Parts of one form with another between them go on as they are.)
+fn ac3_changes_in(
+    path: &Path,
+    stream: usize,
+    parts: &[(f64, f64)],
+) -> Option<(disccraft_transcode::Ac3Runs, usize)> {
+    let runs = disccraft_transcode::ac3_runs(path, stream)?;
+    if runs.len() < 2 {
+        return None;
+    }
+    let played = disccraft_transcode::ac3_runs_played(&runs, parts);
+    let (&first, rest) = played.split_first()?;
+    let form = |run: usize| runs.get(run).map(|(_, form)| *form);
+    let first_form = form(first)?;
+    let other = |run: &&usize| {
+        form(**run).is_some_and(|own| own != first_form || (**run > 0 && own.sample_rate != 48_000))
+    };
+    let changed = match first > 0 && first_form.sample_rate != 48_000 {
+        true => first,
+        false => *rest.iter().find(other)?,
+    };
+    Some((runs, changed))
+}
+
+/// M6.1769: the form of the Dolby Digital that `track` plays of the file `path` (its clips of it), where the file's frames
+/// change their form: `Some(Some(…))` when the parts it plays are of one form at 48 kHz (their frames go on the disc as they
+/// are), `Some(None)` when they are not (it is converted). `None` when that is not known, the file's frames are of one form,
+/// or they are not looked at so (not the first sound of a program or transport stream, sound moved with pictures that close
+/// up, or heard as one with another stream's): as before, by the file's frames ([`crate::ac3_track`]).
+pub(crate) fn track_ac3_form(
+    project: &Project,
+    track: &disccraft_project::AudioTrack,
+    path: &Path,
+) -> Option<Option<disccraft_transcode::Ac3Form>> {
+    let stream = match is_ac3_named(path) {
+        true => 0,
+        false => {
+            let joined = disccraft_transcode::joined_streams(path);
+            if crate::dts_track::clip_stream(path, track.stream) != 0
+                || joined.iter().flatten().any(|stream| *stream == 0)
+                || closed_up(project, path).is_some()
+            {
+                return None;
+            }
+            let probe = crate::demux::probe(path, VideoStandard::Ntsc, project.settings.kind)?;
+            probe.ac3_stream?
+        }
+    };
+    let runs = disccraft_transcode::ac3_runs(path, stream).filter(|runs| runs.len() > 1)?;
+    let rate = project.settings.frame_rate();
+    let time = |frame: u32| rate.tick_of(i64::from(frame)).seconds();
+    let is_it = |clip: &disccraft_project::AudioClip| {
+        let asset = project.assets.get(&clip.asset);
+        asset.is_some_and(|asset| asset.media_file().as_ref() == path)
+    };
+    let clips = track.clips().into_iter().map(|(_, clip)| clip);
+    let parts: Vec<(f64, f64)> = (clips.filter(is_it))
+        .map(|clip| {
+            (
+                time(clip.trim_start),
+                clip.trim_end.map_or(f64::INFINITY, time),
+            )
+        })
+        .collect();
+    let played = disccraft_transcode::ac3_runs_played(&runs, &parts);
+    let mut forms = played
+        .iter()
+        .filter_map(|run| runs.get(*run))
+        .map(|(_, form)| *form);
+    let first = forms.next()?;
+    Some((first.sample_rate == 48_000 && forms.all(|form| form == first)).then_some(first))
+}
+
+/// M6.1769: where the Dolby Digital of a file changes its form in what a disc plays of it, so that it is converted into one
+/// ([`ac3_change`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Ac3Change {
+    /// When it changes: seconds of the file, after its first picture (of a raw AC-3 file, its start).
+    pub seconds: f64,
+    /// Its form before, and after.
+    pub from: disccraft_transcode::Ac3Form,
+    pub to: disccraft_transcode::Ac3Form,
+}
+
+/// M6.1769: why the Dolby Digital of the asset `asset`'s file is converted for `project`'s disc rather than going on it as it
+/// is: it changes its form in what a track of a title plays of it (a video's program or transport stream, the first change
+/// of any track), or anywhere (a raw AC-3 file). `None` when it does not, or that is not known yet.
+#[must_use]
+pub fn ac3_change(project: &Project, asset: AssetId) -> Option<Ac3Change> {
+    let found = project.assets.get(&asset)?;
+    let path = found.media_file();
+    let kind = project.settings.kind;
+    let (runs, changed) = match found.kind {
+        AssetKind::Video => {
+            if disccraft_transcode::joined_streams(&path)
+                .iter()
+                .flatten()
+                .any(|stream| *stream == 0)
+            {
+                return None;
+            }
+            let (standard, all) = match closed_up(project, &path) {
+                Some(_) => (project.settings.standard, true),
+                None => (VideoStandard::Ntsc, false),
+            };
+            // (Also where its frames change their length, its bit rate with them, which was converted before too: M6.783.)
+            let stream = crate::demux::probe(&path, standard, kind)?.ac3_stream?;
+            let tracks = match all {
+                true => vec![vec![ALL_OF_IT]],
+                false => ac3_played_tracks(project, &path),
+            };
+            let changes = tracks
+                .iter()
+                .filter_map(|parts| ac3_changes_in(&path, stream, parts));
+            changes.min_by_key(|(_, changed)| *changed)?
+        }
+        AssetKind::Audio if is_ac3_named(&path) && !is_foreign_at_its_start(&path, kind) => {
+            ac3_changes_in(&path, 0, &[ALL_OF_IT])?
+        }
+        _ => return None,
+    };
+    let (seconds, to) = *runs.get(changed)?;
+    let (_, from) = *runs.get(changed.checked_sub(1)?)?;
+    Some(Ac3Change { seconds, from, to })
+}
+
+/// Whether the file at `path` is named as an AC-3 file.
+fn is_ac3_named(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("ac3"))
 }
 
 /// Puts that AC-3 ([`container_ac3`]) into a file of its own in `cache_dir`.
@@ -751,29 +1047,17 @@ pub(crate) fn prepare_all_of(
     timelines: bool,
     only: Option<AssetId>,
 ) -> Result<(), DvdError> {
-    // The titles' video is made elsewhere (HD Blu-ray titles): neither the timelines' nor the slideshows' DVD video
-    // is wanted, but their sound is made here side by side (M6.381), so the titles loaded one by one afterwards
-    // find it in the cache.
     if !timelines {
-        let jobs: Vec<&Timeline> = project
-            .timelines
-            .values()
-            .filter(|timeline| only.is_none_or(|asset| timeline_uses(timeline, asset)))
-            .collect();
-        let results = crate::parallel::run(&jobs, progress, |timeline, _report| {
-            prepare_title_sound(project, timeline, cache_dir).map(|_| ())
-        });
-        for result in results {
-            result?;
-        }
-        return Ok(());
+        return prepare_all_sound(project, cache_dir, progress, only);
     }
     // M6.495: the clips of the timelines of several clips first, side by side (each on a core of its own, as the
     // titles are); the timelines then join them from the cache. Before, a timeline's clips were made one after
     // another on one core (a Blu-ray's playlist of 7 clips imported took as long as all of them in a row).
     let clips = clips_to_transcode(project, budget, only);
     let results = crate::parallel::run(&clips, progress, |(one, outer), report| {
-        prepare_title_video(project, one, cache_dir, outer, report).map(|_| ())
+        let made = prepare_title_video(project, one, cache_dir, outer, report).map(|_| ());
+        let_go_of_what_it_converted();
+        made
     });
     for result in results {
         result?;
@@ -807,12 +1091,52 @@ pub(crate) fn prepare_all_of(
             jobs.push(Job::Slideshow(slideshow));
         }
     }
-    let results = crate::parallel::run(&jobs, progress, |job, report| match job {
-        Job::Timeline(timeline) => prepare_title(project, timeline, cache_dir, budget, report),
-        Job::Sound(timeline) => prepare_title_sound(project, timeline, cache_dir),
-        Job::Slideshow(slideshow) => {
-            prepare_slideshow(project, slideshow, cache_dir, budget, report)
-        }
+    let results = crate::parallel::run(&jobs, progress, |job, report| {
+        let made = match job {
+            Job::Timeline(timeline) => prepare_title(project, timeline, cache_dir, budget, report),
+            Job::Sound(timeline) => prepare_title_sound(project, timeline, cache_dir),
+            Job::Slideshow(slideshow) => {
+                prepare_slideshow(project, slideshow, cache_dir, budget, report)
+            }
+        };
+        let_go_of_what_it_converted();
+        made
+    });
+    for result in results {
+        result?;
+    }
+    Ok(())
+}
+
+/// M6.1762: as a conversion job of [`prepare_all_of`] ends, the readers of the files it went through are let go of, with the
+/// pictures they decoded ahead, of those that nothing goes through now (as at the end of the build, M6.1563, and of each title
+/// of a Blu-ray in HD, M6.1760): they were kept to the end, eight of them at most. On a computer of four threads, the build of a
+/// DVD of ten 20-second 1080p H.264 files, four at a time, had 0.4 GB more at its peak (3.1 GB). One asked for again is opened
+/// again.
+fn let_go_of_what_it_converted() {
+    disccraft_transcode::let_go_of_converted_pictures();
+}
+
+/// The sound of the timelines (with `only`, of those that play that asset) for titles whose video is made elsewhere (HD
+/// Blu-ray titles: neither the timelines' nor the slideshows' DVD video is wanted), made side by side (M6.381), so the
+/// titles loaded one by one afterwards find it in the cache. M6.1736: without the SD budget, which it does not take.
+///
+/// # Errors
+///
+/// The first timeline whose sound cannot be made (in project order).
+pub(crate) fn prepare_all_sound(
+    project: &Project,
+    cache_dir: &Path,
+    progress: &mut dyn FnMut(&str, f32),
+    only: Option<AssetId>,
+) -> Result<(), DvdError> {
+    let jobs: Vec<&Timeline> = project
+        .timelines
+        .values()
+        .filter(|timeline| only.is_none_or(|asset| timeline_uses(timeline, asset)))
+        .collect();
+    let results = crate::parallel::run(&jobs, progress, |timeline, _report| {
+        prepare_title_sound(project, timeline, cache_dir).map(|_| ())
     });
     for result in results {
         result?;
@@ -1426,12 +1750,8 @@ fn ac3_sequence(
     let Some((_, kbps, acmod, lfe)) = form else {
         return Ok(None);
     };
-    let frame = if project.settings.standard == VideoStandard::Ntsc {
-        1001.0 / 30_000.0
-    } else {
-        1.0 / 25.0
-    };
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    "on the nearest grid".hash(&mut hasher);
     for (clip, path) in &files {
         (
             audio_cache_key(path)?,
@@ -1449,24 +1769,15 @@ fn ac3_sequence(
             .map_err(|err| crate::io_error(path, err))?
             .len();
         let all = length / u64::from(kbps).saturating_mul(4).max(1);
-        let (late, frames) = ac3_frames_of(clip, frame, all);
-        let start = delay_samples(clip.start, project.settings.standard).saturating_add(late);
-        pieces.push((start, frames));
+        pieces.push(ac3_piece(clip, project.settings.standard, all));
     }
-    let next_of = |index: usize| pieces.get(index.saturating_add(1)).map(|(start, _)| *start);
-    let mut at = 0u64;
-    let ends_early = pieces.iter().enumerate().any(|(index, (start, frames))| {
-        next_ac3_piece(&mut at, *start, *frames, next_of(index)).1 < *frames
-    });
-    if ends_early {
-        "each ends at the next".hash(&mut hasher);
-    }
+    let delay = ac3_grid(&pieces);
     let out = crate::cache::file(cache_dir, &format!("ac3seq{:016x}.ac3", hasher.finish()));
     Ok(Some(Ac3Sequence {
         files,
         pieces,
+        delay,
         form: (kbps, acmod, lfe),
-        frame,
         out,
     }))
 }
@@ -1475,45 +1786,60 @@ fn ac3_sequence(
 struct Ac3Sequence {
     /// Each clip with its file.
     files: Vec<(disccraft_project::AudioClip, PathBuf)>,
-    /// Where each clip's first frame sounds (samples), and its frames.
-    pieces: Vec<(u64, u64)>,
+    /// What is heard of each clip.
+    pieces: Vec<Ac3Piece>,
+    /// How long after the title's start the first frame starts (27 MHz; less than a frame).
+    delay: i64,
     /// Their bit rate (kbit/s), channel layout and low-frequency channel.
     form: (u32, u8, bool),
-    /// A frame of the disc, in seconds.
-    frame: f64,
     /// Where it is kept.
     out: PathBuf,
 }
 
+/// The frames of an AC-3 file that one clip of a track plays.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Ac3Piece {
+    /// When the first of them sounds (27 MHz from the title's start; up to half a frame before it).
+    start: i64,
+    /// Its number in the file.
+    first: u64,
+    /// How many there are.
+    frames: u64,
+}
+
 impl Ac3Sequence {
+    /// The silent frames in front of each clip, and how many of its own are heard.
+    fn laid(&self) -> Vec<(u64, u64)> {
+        let mut at = self.delay;
+        let next = self.pieces.iter().skip(1).map(|next| Some(next.start));
+        self.pieces
+            .iter()
+            .zip(next.chain([None]))
+            .map(|(piece, next)| next_ac3_piece(&mut at, piece, next))
+            .collect()
+    }
+
     /// Its bytes: its silent frames and the clips' frames heard, all of one size (48 kHz).
     fn bytes(&self) -> u64 {
-        let next_of = |index: usize| {
-            self.pieces
-                .get(index.saturating_add(1))
-                .map(|(start, _)| *start)
-        };
-        let mut at = 0u64;
-        let frames = self
-            .pieces
-            .iter()
-            .enumerate()
-            .fold(0u64, |sum, (index, (start, count))| {
-                let (silence, heard) = next_ac3_piece(&mut at, *start, *count, next_of(index));
-                sum.saturating_add(silence).saturating_add(heard)
-            });
+        let frames = self.laid().into_iter().fold(0u64, |sum, (silence, heard)| {
+            sum.saturating_add(silence).saturating_add(heard)
+        });
         let (kbps, _, _) = self.form;
         frames.saturating_mul(u64::from(kbps).saturating_mul(4))
     }
 }
 
 /// The clips of `track` joined as Dolby Digital without decoding them, when they are all AC-3 files of one form
-/// (48 kHz, one bit rate and channel layout): each clip's part of its file cut at its frames (as a trimmed clip is),
-/// placed where the clip starts by silent frames of the same form in between (to the nearest frame, 32 ms). M6.844: a
-/// clip's last frame sounds on behind its end, so a clip ends at the frame nearest to where the next one starts: every
-/// clip was up to a frame later than the one before it, 16 ms on average, and half a second behind its picture after
-/// thirty. `None` when they are not all of one form (they are
-/// decoded and joined then). Kept in `cache_dir`, named by the clips.
+/// (48 kHz, one bit rate and channel layout): each clip's part of its file cut at its frames (a frame is in the part that
+/// has its middle), placed where the clip starts by silent frames of the same form in between (to the nearest frame,
+/// 32 ms). M6.844: a clip's last frame sounds on behind its end, so a clip ends at the frame nearest to where the next one
+/// starts: every clip was up to a frame later than the one before it, 16 ms on average, and half a second behind its
+/// picture after thirty. `None` when they are not all of one form (they are decoded and joined then). Kept in `cache_dir`,
+/// named by the clips.
+///
+/// M6.1781: with how long after the title's start the first frame is heard ([`ac3_grid`]), and also for one clip that is
+/// moved or trimmed, which is then exactly where it is on the timeline: its sound was up to half a frame off, and that
+/// of one trimmed at its start up to a whole frame early, and its first 32 ms could be missing.
 ///
 /// # Errors
 ///
@@ -1522,25 +1848,26 @@ fn ac3_clip_sequence(
     project: &Project,
     track: &disccraft_project::AudioTrack,
     cache_dir: &Path,
-) -> Result<Option<PathBuf>, DvdError> {
+) -> Result<Option<PreparedAudio>, DvdError> {
     use std::io::Write;
-    let Some(Ac3Sequence {
-        files,
-        pieces,
-        form: (kbps, acmod, lfe),
-        frame,
-        out,
-    }) = ac3_sequence(project, track, cache_dir)?
-    else {
+    let Some(sequence) = ac3_sequence(project, track, cache_dir)? else {
         return Ok(None);
     };
+    let laid = sequence.laid();
+    let Ac3Sequence {
+        files,
+        pieces,
+        delay,
+        form: (kbps, acmod, lfe),
+        out,
+    } = sequence;
+    let done = |path| Ok(Some(PreparedAudio::DelayedAc3 { path, delay }));
     fs::create_dir_all(cache_dir).map_err(|err| crate::io_error(cache_dir, err))?;
-    let next_of = |index: usize| pieces.get(index.saturating_add(1)).map(|(start, _)| *start);
     // M6.1188: made once, however many titles want it at the same time.
     let lock = crate::cache::making(&out);
     let _alone = crate::cache::alone(&lock);
     if out.is_file() {
-        return Ok(Some(out));
+        return done(out);
     }
     let silent = disccraft_ac3enc::silent_frame(acmod, lfe, kbps)
         .map_err(|err| DvdError::Unsupported(err.to_string()))?;
@@ -1549,45 +1876,38 @@ fn ac3_clip_sequence(
         1 << 20,
         fs::File::create(&part).map_err(|err| crate::io_error(&part, err))?,
     );
-    // Where the stream has got to, in samples.
-    let mut at = 0u64;
-    let mut write = |writer: &mut std::io::BufWriter<fs::File>| -> Result<(), DvdError> {
-        for (index, ((clip, path), (start, _))) in files.iter().zip(&pieces).enumerate() {
-            let trimmed = clip.trim_start > 0 || clip.trim_end.is_some();
-            let cut = if trimmed {
-                trimmed_ac3(
-                    path,
-                    cache_dir,
-                    &audio_cache_key(path)?,
-                    0,
-                    (
-                        f64::from(clip.trim_start) * frame,
-                        clip.trim_end.map(|end| f64::from(end) * frame),
-                    ),
-                )?
-                .0
-            } else {
-                path.clone()
-            };
-            let mut data = fs::read(&cut).map_err(|err| crate::io_error(&cut, err))?;
-            let frames = disccraft_psmux::es::parse_ac3(&data, 0)
-                .map_err(|err| DvdError::Unsupported(format!("{}: {err}", cut.display())))?
-                .frames;
-            let count = u64::try_from(frames.len()).unwrap_or(0);
-            let (silence, heard) = next_ac3_piece(&mut at, *start, count, next_of(index));
-            if let Some(behind) = usize::try_from(heard)
-                .ok()
-                .and_then(|heard| frames.get(heard))
-            {
-                data.truncate(behind.offset);
+    let write = |writer: &mut std::io::BufWriter<fs::File>| -> Result<(), DvdError> {
+        // The file read last: the clips of a track are often parts of one.
+        let mut read: Option<(&Path, Vec<u8>, Vec<disccraft_psmux::es::Ac3Frame>)> = None;
+        for (((_, path), piece), (silence, heard)) in files.iter().zip(&pieces).zip(&laid) {
+            if read.as_ref().is_none_or(|(known, ..)| known != path) {
+                let data = fs::read(path).map_err(|err| crate::io_error(path, err))?;
+                let frames = disccraft_psmux::es::parse_ac3(&data, 0)
+                    .map_err(|err| DvdError::Unsupported(format!("{}: {err}", path.display())))?
+                    .frames;
+                read = Some((path, data, frames));
             }
-            for _ in 0..silence {
+            for _ in 0..*silence {
                 writer
                     .write_all(&silent)
                     .map_err(|err| crate::io_error(&part, err))?;
             }
+            let Some((_, data, frames)) = &read else {
+                continue;
+            };
+            let number = |count: u64| usize::try_from(count).unwrap_or(usize::MAX);
+            let own = frames.iter().skip(number(piece.first));
+            for frame in own.take(number(*heard)) {
+                let end = frame.offset.saturating_add(frame.len);
+                writer
+                    .write_all(data.get(frame.offset..end).unwrap_or_default())
+                    .map_err(|err| crate::io_error(&part, err))?;
+            }
+        }
+        if laid.iter().all(|piece| *piece == (0, 0)) {
+            // Nothing is heard: the track is there all the same.
             writer
-                .write_all(&data)
+                .write_all(&silent)
                 .map_err(|err| crate::io_error(&part, err))?;
         }
         writer.flush().map_err(|err| crate::io_error(&part, err))
@@ -1599,41 +1919,89 @@ fn ac3_clip_sequence(
     }
     drop(writer);
     disccraft_project::finish_cached(&part, &out).map_err(|err| crate::io_error(&out, err))?;
-    Ok(Some(out))
+    done(out)
 }
 
-/// How long (samples) after the in point of `clip`, of an AC-3 file of `all` frames, the first of its frames that starts
-/// in it does, and how many of them do, as [`trimmed_ac3`] takes them. `frame` is a frame of the disc in seconds.
-fn ac3_frames_of(clip: &disccraft_project::AudioClip, frame: f64, all: u64) -> (u64, u64) {
-    const CLOCK: f64 = 27_000_000.0;
-    const LENGTH: u64 = 864_000;
-    // `as` saturates; times are far inside the range.
-    let ticks = |frames: u32| (f64::from(frames) * frame * CLOCK).round() as u64;
-    let (from, to) = (ticks(clip.trim_start), clip.trim_end.map(ticks));
-    let first = from.div_ceil(LENGTH);
-    let end = to.map_or(all, |to| to.div_ceil(LENGTH).min(all));
-    let late = first.saturating_mul(LENGTH).saturating_sub(from);
-    (
-        late.saturating_mul(48_000) / 27_000_000,
-        end.saturating_sub(first),
-    )
+/// An AC-3 frame of 1536 samples at 48 kHz (27 MHz).
+const AC3_FRAME: i64 = 864_000;
+
+/// The frames of `clip`, of an AC-3 file of `all` frames, on a disc of `standard`: those whose middle is in the clip.
+fn ac3_piece(clip: &disccraft_project::AudioClip, standard: VideoStandard, all: u64) -> Ac3Piece {
+    let per = match standard {
+        VideoStandard::Ntsc => 900_900,
+        VideoStandard::Pal => 1_080_000,
+    };
+    let ticks = |frames: u32| i64::from(frames).saturating_mul(per);
+    // The first frame whose middle is at `time` or after it.
+    let from = |time: i64| {
+        let after = time.saturating_sub(AC3_FRAME / 2).max(0);
+        after.unsigned_abs().div_ceil(AC3_FRAME.unsigned_abs())
+    };
+    let first = from(ticks(clip.trim_start));
+    let end = clip.trim_end.map_or(all, |end| from(ticks(end)).min(all));
+    let late = i64::try_from(first)
+        .unwrap_or(i64::MAX)
+        .saturating_mul(AC3_FRAME)
+        .saturating_sub(ticks(clip.trim_start));
+    Ac3Piece {
+        start: ticks(clip.start).saturating_add(late),
+        first,
+        frames: end.saturating_sub(first),
+    }
 }
 
-/// The samples of an AC-3 frame.
-const AC3_FRAME_SAMPLES: u64 = 1536;
+/// How long after the title's start the first frame of an AC-3 stream starts (27 MHz, in whole ticks of 90 kHz; less than a
+/// frame), for the frames of `pieces`, which are a whole number of frames behind it, to be near their times: the sum of the
+/// squares is the least. The first piece is at most half a frame from its time, and not before the title's start.
+/// M6.1781: as the sound taken out of other files is placed (M6.1119).
+fn ac3_grid(pieces: &[Ac3Piece]) -> i64 {
+    /// What the places tried are apart (the 256th part of a frame: 1/8 ms).
+    const STEP: i64 = AC3_FRAME / 256;
+    let Some(opening) = pieces.first() else {
+        return 0;
+    };
+    let wrapped =
+        |off: i64| off.saturating_add(AC3_FRAME / 2).rem_euclid(AC3_FRAME) - AC3_FRAME / 2;
+    let cost = |grid: i64| -> i128 {
+        let squares = pieces.iter().map(|piece| {
+            let off = i128::from(wrapped(piece.start.saturating_sub(grid)));
+            i128::from(piece.frames).saturating_mul(off * off)
+        });
+        squares.fold(0, i128::saturating_add)
+    };
+    let fits = |grid: &i64| {
+        let behind =
+            nearest_ac3_frame(opening.start.saturating_sub(*grid)).saturating_mul(AC3_FRAME);
+        let off = grid.saturating_add(behind).saturating_sub(opening.start);
+        off.saturating_abs() <= AC3_FRAME / 2
+    };
+    // (Where each piece would have it, first: one clip is then exactly at its time.)
+    let own = pieces.iter().map(|piece| piece.start.rem_euclid(AC3_FRAME));
+    let steps = (0..AC3_FRAME / STEP).map(|step| step * STEP);
+    let found = own.chain(steps).filter(fits).min_by_key(|grid| cost(*grid));
+    let found = found.unwrap_or(0);
+    found - found % 300
+}
 
-/// How many silent frames go in front of a clip of `frames` AC-3 frames that starts at `start` (samples), and how many of
-/// its own are heard before the one that starts at `next`, each to the nearest frame. `at` is where the stream has got to,
-/// and goes behind them.
-fn next_ac3_piece(at: &mut u64, start: u64, frames: u64, next: Option<u64>) -> (u64, u64) {
-    let nearest = |samples: u64| samples.saturating_add(AC3_FRAME_SAMPLES / 2) / AC3_FRAME_SAMPLES;
-    let silence = nearest(start.saturating_sub(*at));
-    let begins = at.saturating_add(silence.saturating_mul(AC3_FRAME_SAMPLES));
-    let heard = next.map_or(frames, |next| {
-        frames.min(nearest(next.saturating_sub(begins)))
+/// How many whole AC-3 frames are nearest to `time` (27 MHz); none for one before the start.
+fn nearest_ac3_frame(time: i64) -> i64 {
+    (time.saturating_add(AC3_FRAME / 2) / AC3_FRAME).max(0)
+}
+
+/// How many silent frames go in front of the clip `piece`, and how many of its own are heard before the one that starts at
+/// `next` (27 MHz), each to the nearest frame. `at` is where the stream has got to, and goes behind them.
+fn next_ac3_piece(at: &mut i64, piece: &Ac3Piece, next: Option<i64>) -> (u64, u64) {
+    let silence = nearest_ac3_frame(piece.start.saturating_sub(*at));
+    let begins = at.saturating_add(silence.saturating_mul(AC3_FRAME));
+    let heard = next.map_or(piece.frames, |next| {
+        let room = nearest_ac3_frame(next.saturating_sub(begins));
+        piece.frames.min(room.unsigned_abs())
     });
-    *at = begins.saturating_add(heard.saturating_mul(AC3_FRAME_SAMPLES));
-    (silence, heard)
+    let heard_ticks = i64::try_from(heard)
+        .unwrap_or(i64::MAX)
+        .saturating_mul(AC3_FRAME);
+    *at = begins.saturating_add(heard_ticks);
+    (silence.unsigned_abs(), heard)
 }
 
 /// Whether every clip of `track` is a WAV file: its sound then stays LPCM when it is moved, trimmed or joined.
@@ -1974,6 +2342,14 @@ fn budget_with_probe(
     };
 
     let max_bitrate = max_bitrate_for_audio_bitrate(audio_bitrate, project.settings.kind)?;
+    let shared = |video_bitrate| Budget {
+        video_bitrate,
+        max_bitrate,
+        max_average: max_bitrate,
+        wide: project.settings.widescreen,
+        audio_bitrate,
+        mended: false,
+    };
 
     if scan.transcode_count == 0 {
         return Ok(Budget {
@@ -1991,24 +2367,19 @@ fn budget_with_probe(
         // M6.1616: less what was taken off for a disc that came out too large.
         let (capacity_bits, extras) = fitted_room(project, probe, (room, extras), &scan)?;
         let video_bitrate = allocate_video_bitrate(capacity_bits, &scan, max_bitrate)?;
-        beside_empty_packs(
+        let video_bitrate = beside_empty_packs(
             project,
             probe,
             extras,
             (&scan, capacity_bits, video_bitrate),
-        )?
+        )?;
+        // M6.1703: and where the disc then does not fit as the estimate counts it, a rate at which it does.
+        within_estimate(project, probe, extras, (&scan, shared(video_bitrate)))?
     } else {
         0
     };
 
-    Ok(Budget {
-        video_bitrate,
-        max_bitrate,
-        max_average: max_bitrate,
-        wide: project.settings.widescreen,
-        audio_bitrate,
-        mended: false,
-    })
+    Ok(shared(video_bitrate))
 }
 
 /// The video bit rate (bit/s) asset `video` is transcoded at by its own transcode setting for the disc's kind (the
@@ -2034,10 +2405,7 @@ pub(crate) fn fixed_video_bitrate(
 pub(crate) fn rate_mode(project: &Project, input: &Path) -> disccraft_transcode::RateMode {
     use disccraft_project::TranscodeMode;
     use disccraft_transcode::RateMode;
-    let asset = project
-        .assets
-        .values()
-        .find(|asset| asset.media_file().as_ref() == input);
+    let asset = crate::project_look::first_asset_of(project, input);
     // A Blu-ray's: its own Blu-ray setting's (Encore's presets are one-pass VBR; a preset of the user's may take
     // two passes or keep the rate constant, M6.328).
     let mode = if project.settings.kind == DiscKind::BluRay {
@@ -2063,14 +2431,10 @@ pub(crate) fn rate_mode(project: &Project, input: &Path) -> disccraft_transcode:
 pub(crate) fn film_of(project: &Project, input: &Path) -> bool {
     project.settings.kind == DiscKind::Dvd
         && project.settings.standard == VideoStandard::Ntsc
-        && project
-            .assets
-            .values()
-            .find(|asset| asset.media_file().as_ref() == input)
-            .is_some_and(|asset| {
-                (asset.transcode_kbps.is_some() && asset.transcode_film)
-                    || (!asset.frame_blend && disccraft_transcode::is_film(input))
-            })
+        && crate::project_look::first_asset_of(project, input).is_some_and(|asset| {
+            (asset.transcode_kbps.is_some() && asset.transcode_film)
+                || (!asset.frame_blend && disccraft_transcode::is_film(input))
+        })
 }
 
 /// M6.1359: whether the DVD makes the video of asset `asset` film ([`film_of`]; its GOP then at most 14 pictures,
@@ -2087,10 +2451,7 @@ pub fn asset_dvd_film(project: &Project, asset: disccraft_project::AssetId) -> b
 /// DVD (with a rate of its own), its Blu-ray preset's on a Blu-ray (an SD one's MPEG-2); else the best.
 pub(crate) fn quality_of(project: &Project, input: &Path) -> u8 {
     use disccraft_project::{BEST_QUALITY, MIN_QUALITY};
-    let asset = project
-        .assets
-        .values()
-        .find(|asset| asset.media_file().as_ref() == input);
+    let asset = crate::project_look::first_asset_of(project, input);
     let quality = match project.settings.kind {
         DiscKind::Dvd => asset
             .filter(|asset| asset.transcode_kbps.is_some())
@@ -2107,24 +2468,19 @@ pub(crate) fn quality_of(project: &Project, input: &Path) -> u8 {
 /// How the transcode of `input` makes its pictures (M6.327): its asset's Encore rendering checkboxes, for either
 /// kind of disc.
 pub(crate) fn rendering_of(project: &Project, input: &Path) -> disccraft_transcode::Rendering {
-    project
-        .assets
-        .values()
-        .find(|asset| asset.media_file().as_ref() == input)
-        .map_or_else(Default::default, |asset| disccraft_transcode::Rendering {
+    crate::project_look::first_asset_of(project, input).map_or_else(Default::default, |asset| {
+        disccraft_transcode::Rendering {
             max_quality: asset.max_render_quality,
             frame_blend: asset.frame_blend,
-        })
+        }
+    })
 }
 
 /// M6.1322: the GOP of the transcode of `input` for a DVD: its asset's own (Encore's preset's M and N Frames; with a rate
 /// of its own), else DiscCraft's. M6.1328: for an SD Blu-ray's MPEG-2 (made here, to a DVD's GOP), its Blu-ray preset's.
 pub(crate) fn gop_of(project: &Project, input: &Path) -> disccraft_transcode::GopShape {
-    project
-        .assets
-        .values()
-        .find(|asset| asset.media_file().as_ref() == input)
-        .map_or_else(Default::default, |asset| match project.settings.kind {
+    crate::project_look::first_asset_of(project, input).map_or_else(Default::default, |asset| {
+        match project.settings.kind {
             // M6.1340: an M of 2 to 8 (one written outside DiscCraft to the nearest).
             DiscKind::Dvd if asset.transcode_kbps.is_some() => disccraft_transcode::GopShape {
                 m: asset.transcode_gop_m.map(|m| m.clamp(2, 8)),
@@ -2137,7 +2493,8 @@ pub(crate) fn gop_of(project: &Project, input: &Path) -> disccraft_transcode::Go
                 n: asset.bluray_gop_n,
             },
             DiscKind::Dvd | DiscKind::BluRay => Default::default(),
-        })
+        }
+    })
 }
 
 /// M6.1332: the field order the transcode of the video `input` is made in: its asset's own ([`chosen_field_order`]).
@@ -2145,10 +2502,7 @@ pub(crate) fn field_order_of(
     project: &Project,
     input: &Path,
 ) -> Option<disccraft_project::FieldOrder> {
-    project
-        .assets
-        .values()
-        .find(|asset| asset.media_file().as_ref() == input)
+    crate::project_look::first_asset_of(project, input)
         .and_then(|asset| chosen_field_order(project, asset))
 }
 
@@ -2174,10 +2528,7 @@ pub fn chosen_field_order(
 /// Bitrate of its preset), with a rate of its own on a DVD, of its Blu-ray preset on an SD Blu-ray (its MPEG-2 is made
 /// here); 0: none.
 pub(crate) fn min_rate_of(project: &Project, input: &Path) -> u32 {
-    project
-        .assets
-        .values()
-        .find(|asset| asset.media_file().as_ref() == input)
+    crate::project_look::first_asset_of(project, input)
         .and_then(|asset| match project.settings.kind {
             DiscKind::Dvd => asset.transcode_kbps.and(asset.transcode_min_kbps),
             DiscKind::BluRay => asset.bluray_transcode.as_ref().and(asset.bluray_min_kbps),
@@ -2296,6 +2647,7 @@ fn scan_project(
 ) -> Result<Scan, DvdError> {
     let mut scan = scan_timelines(project, probe)?;
     scan_slideshows(project, &mut scan)?;
+    scan.own_at_most(scan.own_most(project.settings.kind));
     Ok(scan)
 }
 
@@ -2425,12 +2777,13 @@ fn scan_passthrough(
                 .or_else(|| fixed_video_bitrate(project, timeline.video))
             {
                 Some(fixed) => {
-                    // `as` saturates; bits of a clip.
-                    let bits = (seconds * f64::from(fixed)).ceil() as u64;
-                    scan.passthrough_bits = scan.passthrough_bits.saturating_add(bits);
+                    // (M6.1712: one kept constant comes out more. M6.1720: at no more than the sound leaves it.)
+                    let constant = rate_mode(project, path) == disccraft_transcode::RateMode::Cbr;
+                    scan.own.push((seconds, fixed, constant));
                 }
                 None => {
                     scan.transcode_seconds += seconds;
+                    scan.shared_encodes = scan.shared_encodes.saturating_add(1);
                     scan.sources = fit::with_file(scan.sources, path);
                 }
             }
@@ -2488,6 +2841,7 @@ fn scan_passthrough(
             }
         };
         scan.passthrough_bits = scan.passthrough_bits.saturating_add(bits);
+        scan.sound_bits += bits as f64;
         if let Ok(secs) = seconds()
             && let Ok(sound) = track_sound(project, track, secs)
         {
@@ -2512,6 +2866,7 @@ fn scan_passthrough(
             None => 0,
         };
         scan.passthrough_bits = scan.passthrough_bits.saturating_add(bits);
+        scan.sound_bits += bits as f64;
     }
 
     Ok(())
@@ -2613,14 +2968,19 @@ fn scan_transcode(
     scan.largest_audio_bitrate = scan.largest_audio_bitrate.max(sound.playing);
     scan.empty_bits += f64::from(sound.empty) * played;
     let audio_bitrate = sound.average;
+    scan.sound_bits += f64::from(audio_bitrate) * played;
     // A video with a bit rate of its own (M6.251) takes that much of the disc, whatever is left for the others.
     if let Some(fixed) = fixed_video_bitrate(project, timeline.video) {
-        // `as` saturates; bits of a title.
-        let bits = (seconds * f64::from(fixed) + played * f64::from(audio_bitrate)).ceil() as u64;
+        // `as` saturates; bits of a title's sound.
+        let bits = (played * f64::from(audio_bitrate)).ceil() as u64;
         scan.passthrough_bits = scan.passthrough_bits.saturating_add(bits);
+        // (M6.1712: one kept constant comes out more. M6.1720: its video at no more than the sound leaves it.)
+        let constant = rate_mode(project, video_path) == disccraft_transcode::RateMode::Cbr;
+        scan.own.push((seconds, fixed, constant));
         return Ok(());
     }
     scan.transcode_seconds += seconds;
+    scan.shared_encodes = scan.shared_encodes.saturating_add(1);
     scan.audio_bits += f64::from(audio_bitrate) * played;
     scan.sources = fit::with_file(scan.sources, video_path);
     Ok(())
@@ -2646,6 +3006,7 @@ fn scan_slideshows(project: &Project, scan: &mut Scan) -> Result<(), DvdError> {
 
         scan.largest_audio_bitrate = scan.largest_audio_bitrate.max(AC3_STEREO_BITRATE);
         scan.audio_bits += f64::from(AC3_STEREO_BITRATE) * seconds;
+        scan.sound_bits += f64::from(AC3_STEREO_BITRATE) * seconds;
 
         if !scan.audio_bits.is_finite() {
             return Err(DvdError::Invalid("audio bitrate overflow".to_string()));
@@ -2717,6 +3078,9 @@ pub(crate) struct SoundRate {
     pub(crate) packed: u32,
     /// On the average of the whole title, what its packs leave empty.
     pub(crate) empty: u32,
+    /// M6.1732: of DTS, the bytes of each of its frames, which a Blu-ray's transport stream carries in a PES packet of its own
+    /// ([`hd_budget::sound_wrap`]); 0 of other sound, and of sounds together.
+    pub(crate) frame: u32,
 }
 
 impl SoundRate {
@@ -2733,6 +3097,15 @@ impl SoundRate {
             average: (f64::from(rate) * share).ceil() as u32,
             packed: rate,
             empty: 0,
+            frame: 0,
+        }
+    }
+
+    /// M6.1732: the same, of DTS whose frames are of `bytes` ([`SoundRate::frame`]).
+    fn of_dts_frames(self, bytes: usize) -> Self {
+        Self {
+            frame: u32::try_from(bytes).unwrap_or(u32::MAX),
+            ..self
         }
     }
 
@@ -2771,6 +3144,7 @@ impl SoundRate {
             average,
             packed: rate.unwrap_or(playing),
             empty: 0,
+            frame: 0,
         })
     }
 }
@@ -2797,7 +3171,7 @@ fn file_rate(project: &Project, path: &Path) -> Option<u32> {
     match audio_kind(path, project.settings.kind) {
         AudioKind::Ac3 => ac3_rate(path),
         AudioKind::Dts => {
-            let (rate, packed) = dts_rates(path)?;
+            let (rate, packed, _) = dts_rates(path)?;
             Some(match project.settings.kind {
                 DiscKind::Dvd => packed,
                 DiscKind::BluRay => rate,
@@ -2808,13 +3182,18 @@ fn file_rate(project: &Project, path: &Path) -> Option<u32> {
     }
 }
 
-/// The bit rate of the DTS file `path`, as its first frame says, and what it takes of a DVD's mux rate.
-fn dts_rates(path: &Path) -> Option<(u32, u32)> {
+/// The bit rate of the DTS file `path`, as its first frame says, what it takes of a DVD's mux rate, and the bytes of its
+/// frames. (M6.1732: to the bit: it was of whole kbit/s, 1,509 of the 1,509.75 of frames of 2,013 bytes.)
+fn dts_rates(path: &Path) -> Option<(u32, u32, usize)> {
     use disccraft_psmux::es::dts;
     let head = read_head(path)?;
-    let rate = dts::first_frame_bit_rate_kbps(&head)?.checked_mul(1000)?;
+    let rate = dts::first_frame_bit_rate(&head)?;
     let frame = dts::first_frame(&head)?;
-    Some((rate, disccraft_psmux::mux::packed_dts_rate(rate, frame)))
+    Some((
+        rate,
+        disccraft_psmux::mux::packed_dts_rate(rate, frame),
+        frame.len,
+    ))
 }
 
 /// The bit rate of the Dolby Digital file `path`, as its first frame says.
@@ -2844,6 +3223,7 @@ pub(crate) fn title_sound(
             average: add(total.average, sound.average)?,
             packed: add(total.packed, sound.packed)?,
             empty: add(total.empty, sound.empty)?,
+            frame: 0,
         };
     }
     Ok(total)
@@ -2857,13 +3237,39 @@ pub(crate) fn title_sounds(
     seconds: f64,
 ) -> Result<Vec<SoundRate>, DvdError> {
     if timeline.audio.is_empty() {
-        return Ok(vec![own_sound_rate(project, timeline, seconds)?]);
+        let own = own_sound_rate(project, timeline, seconds)?;
+        // M6.1727: a title whose videos have no sound has none on the disc (the build writes no soundtrack for it), and
+        // its sound was counted as a converted one's: 192 kbit/s of Dolby Digital (1.536 Mbit/s of LPCM where the video
+        // asks for PCM) all along: 1.44 MB a minute (11.5 MB with PCM). What the video beside it leaves free while it
+        // plays stays as it was.
+        let own = if brings_no_sound(project, timeline) {
+            SoundRate {
+                average: 0,
+                empty: 0,
+                ..own
+            }
+        } else {
+            own
+        };
+        return Ok(vec![own]);
     }
     timeline
         .audio
         .iter()
         .map(|track| track_sound(project, track, seconds))
         .collect()
+}
+
+/// M6.1727: whether no video of `timeline`, which has no audio track, has sound: each one read, without sound, nor
+/// Dolby Digital the disc carries as it is. A title of clips joined gets an audio track of their sounds where one has
+/// any ([`with_clip_sounds`]). `false` when a file cannot be read.
+fn brings_no_sound(project: &Project, timeline: &Timeline) -> bool {
+    timeline.videos().into_iter().all(|video| {
+        asset_path(project, video).is_ok_and(|path| {
+            disccraft_transcode::probe_video(&path).is_ok_and(|probe| !probe.has_audio)
+                && container_ac3(project, &path).is_none()
+        })
+    })
 }
 
 /// The share of a title of `seconds` that the sound of `track` fills: up to the end of its last clip (the silence in
@@ -3068,10 +3474,8 @@ pub(crate) fn track_sound(
         && !(is_plain_dts(path, kind) && track.is_whole())
     {
         let rate = crate::dts_track::bit_rate(sound, project.settings.kind);
-        return Ok(SoundRate::for_part(
-            rate,
-            track_share(project, track, seconds),
-        ));
+        let part = SoundRate::for_part(rate, track_share(project, track, seconds));
+        return Ok(part.of_dts_frames(sound.frame_bytes));
     }
     if let Some(sound) = crate::ac3_track::of_track(project, track) {
         return Ok(SoundRate::for_part(
@@ -3115,18 +3519,16 @@ pub(crate) fn track_sound(
             (AudioKind::Ac3 | AudioKind::Dts, _) => {
                 let rate = file_rate(project, path);
                 let file = SoundRate::of_file(file_size(path)?, rate, seconds)?;
-                let file = match kind {
-                    AudioKind::Dts => dts_rates(path)
-                        .map_or(file, |(rate, packed)| file.in_packs_of(rate, packed)),
-                    _ => file,
-                };
-                match rate.filter(|_| !track.is_whole()).map(for_its_part) {
+                let dts = (kind == AudioKind::Dts).then(|| dts_rates(path)).flatten();
+                let file = dts.map_or(file, |(rate, packed, _)| file.in_packs_of(rate, packed));
+                let sound = match rate.filter(|_| !track.is_whole()).map(for_its_part) {
                     // M6.985: the silence in front of a moved one counts, what is cut off a trimmed one does not.
                     Some(part) if part.average < part.playing || file.average < file.playing => {
                         part
                     }
                     _ => file,
-                }
+                };
+                dts.map_or(sound, |(_, _, frame)| sound.of_dts_frames(frame))
             }
             // M6.725: a WAV used as it is at its own rate (its channels: it was counted as stereo); one moved or
             // trimmed is converted, 5.1 for five to eight channels.
@@ -3229,6 +3631,7 @@ fn own_sound_rate(
             average: own.average.max(AC3_STEREO_BITRATE),
             packed: own.packed.max(AC3_STEREO_BITRATE),
             empty: own.empty,
+            frame: 0,
         });
     }
     let channels = disccraft_transcode::converted_channels(&video, 0);
@@ -3259,7 +3662,8 @@ fn bits_for_seconds(seconds: f64, bitrate: u32) -> Result<u64, DvdError> {
 /// The bit rate `video_bitrate` of a DVD's titles, or the lower one at which they fit it with what the packs of their sound
 /// leave empty (M6.1038): the reserve of [`capacity_bits`] is for what multiplexing adds to full ones, and an hour with
 /// 5.1 PCM, or two and a half with stereo, came out larger than the disc. What fits keeps its rate, and the videos made
-/// at it.
+/// at it. (M6.1703: as multiplexing was counted then, [`packs_and_navs`], so that the rates it gave stay as they were;
+/// [`within_estimate`] looks at them as the estimate counts the disc now.)
 fn beside_empty_packs(
     project: &Project,
     probe: &dyn Fn(&Path) -> Result<f64, DvdError>,
@@ -3277,17 +3681,22 @@ fn beside_empty_packs(
     // `as` saturates; bytes of a disc.
     let full = (full / 8.0) as u64;
     // (M6.1616: and what was taken off for a disc that came out too large, as if the disc held that less.)
-    let disc = [mux_bytes(full, seconds), extras.menu_bytes]
+    // (M6.1694: and what the file system and the .IFO files take more than 0.2 % of the disc, on a disc of a few MB.)
+    let file_system = image_room::image_bytes(project, probe);
+    let share = capacity / 500;
+    let disc = [packs_and_navs(full, seconds), extras.menu_bytes]
         .into_iter()
         .chain([extras.subtitle_bytes, rom_bytes(project)?, extras.fit_bytes])
+        .chain([file_system.saturating_sub(share)])
         .fold(full, u64::saturating_add);
     if disc <= capacity {
         return Ok(video_bitrate);
     }
     // All the disc but the menus, the subtitles and the ROM content in their steps, and 0.2 % for the .IFO files and the
-    // file system; less the NAV packs, in full packs.
-    let room = capacity_bits as f64 + capacity as f64 * 8.0 * (RESERVE - 0.002);
-    let streams = (room - mux_bytes(0, seconds) as f64 * 8.0) / (1.0 + 32.0 / 2016.0);
+    // file system (M6.1694: or what they take, where that is more); less the NAV packs, in full packs.
+    let room = capacity_bits as f64 + capacity as f64 * 8.0 * RESERVE
+        - share.max(file_system) as f64 * 8.0;
+    let streams = (room - packs_and_navs(0, seconds) as f64 * 8.0) / (1.0 + 32.0 / 2016.0);
     let video = (streams - sound - scan.empty_bits) / scan.transcode_seconds;
     // `as` saturates; no more than the rate. (Where even the lowest is too much, the Project Check says how much.)
     Ok(video_bitrate.min(video.max(LOWEST_FITTED) as u32))
@@ -3309,10 +3718,14 @@ fn allocate_video_bitrate(
     let video_bitrate = fitted_bitrate(capacity_bits, scan)?;
 
     if !video_bitrate.is_finite() || video_bitrate < LOWEST_FITTED {
+        // M6.1712: what is left for the video, never below nothing (the sound may take more than the disc leaves the titles:
+        // it said a rate below 0), and the least that is needed, as the HD titles say it. (`as` saturates, and takes what
+        // is no number as 0.)
+        let left = (video_bitrate / 1_000.0).round() as u64;
         return Err(DvdError::Invalid(format!(
-            "the timelines are too long for the disc capacity ({:.0} s at {:.0} kbit/s)",
+            "the timelines are too long for the disc capacity ({:.0} s at {left} kbit/s; at least {} kbit/s is needed)",
             scan.transcode_seconds,
-            video_bitrate / 1_000.0
+            LOWEST_FITTED as u64 / 1_000
         )));
     }
 
@@ -3601,7 +4014,8 @@ fn joined_clips(
         if let Some(beside) = mended {
             drop(file);
             let mut done = |fraction: f32| progress(&timeline.name, fraction);
-            joins::mend(&part, &mut pieces, beside, &again, &mut done)?;
+            let room = crate::source::built_input_bytes(project);
+            joins::mend(&part, &mut pieces, (beside, room), &again, &mut done)?;
             disccraft_project::finish_file(&again, &part).map_err(io)?;
             let file = fs::File::options().read(true).write(true).open(&part);
             pace_film(&mut file.map_err(io)?, &mut pieces).map_err(io)?;
@@ -3664,6 +4078,7 @@ fn sound_beside(project: &Project, timeline: &Timeline) -> SoundRate {
         average: sum.average.saturating_add(sound.average),
         packed: sum.packed.saturating_add(sound.packed),
         empty: sum.empty.saturating_add(sound.empty),
+        frame: 0,
     })
 }
 
@@ -3866,6 +4281,30 @@ pub(super) fn gop_bytes(
         from = to;
     }
     bytes
+}
+
+/// M6.1703: the GOPs of `frames` pictures of black with a GOP at each of `gop_starts`, as [`black_video`] writes them (and
+/// the black in a clip's shape: [`black_like::black_like_bytes`]): one at most every 15 (NTSC) or 12 (PAL) pictures from
+/// the last start. Each is a VOBU of a DVD (or part of one: a VOBU is one GOP or more, M6.914).
+pub(super) fn black_gops((frames, gop_starts): (u32, &[u32]), standard: VideoStandard) -> u64 {
+    let size = match standard {
+        VideoStandard::Ntsc => 15_u32,
+        VideoStandard::Pal => 12,
+    };
+    let mut starts: Vec<u32> = gop_starts
+        .iter()
+        .copied()
+        .filter(|start| *start > 0 && *start < frames)
+        .collect();
+    starts.sort_unstable();
+    starts.dedup();
+    let mut gops = 0_u64;
+    let mut from = 0_u32;
+    for to in starts.into_iter().chain(std::iter::once(frames)) {
+        gops = gops.saturating_add(u64::from(to.saturating_sub(from).div_ceil(size)));
+        from = to;
+    }
+    gops
 }
 
 /// M6.1647: what the black video at `path` that a build made ([`is_built_black`]) takes of a DVD's packs, as the bytes of a
@@ -4432,7 +4871,7 @@ fn prepare_audio_tracks(
             if track.stream == 0
                 && let Some(ac3) = ac3_clip_sequence(project, track, cache_dir)?
             {
-                out.push(PreparedAudio::Ac3(ac3));
+                out.push(ac3);
                 continue;
             }
             let wav = audio_clip_sequence(project, track, cache_dir)?;
@@ -4456,27 +4895,16 @@ fn prepare_audio_tracks(
         // a stream used as it is cannot start late by minutes).
         if !track.is_whole() {
             let key = decoded_sound_key(path)?;
-            let TrackPart { mut samples, part } = TrackPart::of(track, project.settings.standard);
+            let TrackPart { samples, part } = TrackPart::of(track, project.settings.standard);
             let part_key_of = |key: &str| TrackPart::key(track, key);
             let delayed = match kind {
                 // Dolby Digital stays as it is: its frames of the part, and silent frames of its own form in
                 // front.
-                AudioKind::Ac3 => PreparedAudio::Ac3({
-                    let cut = if track.is_trimmed() {
-                        let (cut, late) = trimmed_ac3(path, cache_dir, &key, 0, part)?;
-                        // The first frame kept starts a little after the in point (less than a frame).
-                        let late = u64::try_from(late.max(0)).unwrap_or(0);
-                        samples = samples.saturating_add(late.saturating_mul(48_000) / 27_000_000);
-                        cut
-                    } else {
-                        path.to_path_buf()
-                    };
-                    if track.start > 0 {
-                        delayed_ac3(&cut, cache_dir, &part_key_of(&key), samples)?
-                    } else {
-                        cut
-                    }
-                }),
+                AudioKind::Ac3 => {
+                    ac3_clip_sequence(project, track, cache_dir)?.ok_or_else(|| {
+                        DvdError::Unsupported(format!("{}: not an AC-3 stream", path.display()))
+                    })?
+                }
                 // (DTS a disc carries is cut above.)
                 AudioKind::Dts => {
                     let problem = sound_problem(path, project.settings.kind);
@@ -5003,68 +5431,6 @@ pub(crate) fn delay_samples(frames: u32, standard: VideoStandard) -> u64 {
     }
 }
 
-/// The AC-3 stream `path` with silence in front for `samples` samples (to the nearest frame of 1536), kept in
-/// `cache_dir` as `{key}.delay{frames}f.ac3`. The silent frames are in the stream's own form (coding mode, LFE,
-/// bit rate), so the stream is not decoded.
-///
-/// # Errors
-///
-/// [`DvdError::Unsupported`] when the file is not 48 kHz AC-3 or its form cannot be made, and I/O errors.
-pub(crate) fn delayed_ac3(
-    path: &Path,
-    cache_dir: &Path,
-    key: &str,
-    samples: u64,
-) -> Result<PathBuf, DvdError> {
-    use std::io::Write;
-    let frames = delay_frames(samples);
-    fs::create_dir_all(cache_dir).map_err(|err| crate::io_error(cache_dir, err))?;
-    let out = crate::cache::file(cache_dir, &delayed_ac3_name(key, frames));
-    // M6.1188: made once, however many titles want it at the same time.
-    let lock = crate::cache::making(&out);
-    let _alone = crate::cache::alone(&lock);
-    if out.is_file() {
-        return Ok(out);
-    }
-    let unsupported = |what: String| DvdError::Unsupported(format!("{}: {what}", path.display()));
-    let head = read_head(path).ok_or_else(|| unsupported("cannot be read".to_string()))?;
-    let (rate, kbps, acmod, lfe) = disccraft_psmux::es::ac3::first_frame_format(&head)
-        .ok_or_else(|| unsupported("not an AC-3 stream".to_string()))?;
-    if rate != 48_000 {
-        return Err(unsupported(format!("AC-3 at {rate} Hz cannot start later")));
-    }
-    let silent = disccraft_ac3enc::silent_frame(acmod, lfe, kbps)
-        .map_err(|err| unsupported(err.to_string()))?;
-    let part = crate::cache::file(
-        cache_dir,
-        &format!("{key}.delay{frames}f.{}.ac3.part", part_tag()),
-    );
-    let write = || -> std::io::Result<()> {
-        let mut writer = std::io::BufWriter::with_capacity(1 << 20, fs::File::create(&part)?);
-        for _ in 0..frames {
-            writer.write_all(&silent)?;
-        }
-        let _ = std::io::copy(&mut fs::File::open(path)?, &mut writer)?;
-        writer.flush()
-    };
-    if let Err(err) = write() {
-        fs::remove_file(&part).unwrap_or(());
-        return Err(crate::io_error(&part, err));
-    }
-    disccraft_project::finish_cached(&part, &out).map_err(|err| crate::io_error(&out, err))?;
-    Ok(out)
-}
-
-/// The silent AC-3 frames of 1536 samples that [`delayed_ac3`] puts in front for `samples` samples.
-const fn delay_frames(samples: u64) -> u64 {
-    (samples + 768) / 1536
-}
-
-/// [`delayed_ac3`]'s file of the AC-3 named `key` with `frames` silent frames in front.
-fn delayed_ac3_name(key: &str, frames: u64) -> String {
-    format!("{key}.delay{frames}f.ac3")
-}
-
 /// `wav` (a cached transcode: 16-bit PCM) with `samples` sample frames of silence in front, kept next to it in
 /// `cache_dir` as `{key}.delay{samples}.wav`.
 ///
@@ -5138,9 +5504,10 @@ fn cut_wav_name(key: &str, (start, end): (f64, Option<f64>)) -> String {
 }
 
 /// The frames of the AC-3 stream `ac3`, whose first frame sounds `delay` (27 MHz) after the file's first
-/// picture, that start from `start` seconds up to `end` seconds of the file (`None`: to its end): kept in
-/// `cache_dir`, with how long after the trimmed clip's first picture the first of them starts (less than a
-/// frame: 32 ms).
+/// picture, whose middle is from `start` seconds up to `end` seconds of the file (`None`: to its end): kept in
+/// `cache_dir`, with how long after the trimmed clip's first picture the first of them starts (less than half a
+/// frame: 16 ms; M6.1781: the one that starts before it is heard from it on. It was left out, and up to 32 ms of the
+/// clip's sound with it).
 ///
 /// # Errors
 ///
@@ -5160,7 +5527,10 @@ fn trimmed_ac3(
     let kept: Vec<&disccraft_psmux::es::Ac3Frame> = stream
         .frames
         .iter()
-        .filter(|frame| at(frame) >= from && to.is_none_or(|to| at(frame) < to))
+        .filter(|frame| {
+            let middle = at(frame).saturating_add(AC3_FRAME / 2);
+            middle >= from && to.is_none_or(|to| middle < to)
+        })
         .collect();
     let first = kept.first().ok_or_else(|| {
         DvdError::Unsupported(format!(
@@ -5168,7 +5538,7 @@ fn trimmed_ac3(
             ac3.display()
         ))
     })?;
-    let new_delay = at(first).saturating_sub(from);
+    let new_delay = at(first).saturating_sub(from).max(0);
     let out = crate::cache::file(cache_dir, &cut_ac3_name(key, (from, to)));
     // M6.1188: made once, however many titles want it at the same time.
     let lock = crate::cache::making(&out);
@@ -5203,8 +5573,8 @@ fn cut_ticks((start, end): (f64, Option<f64>)) -> (i64, Option<i64>) {
 fn cut_ac3_name(key: &str, (from, to): (i64, Option<i64>)) -> String {
     let ms = |ticks: i64| ticks / 27_000;
     match to {
-        Some(to) => format!("{key}.cut{}-{}.ac3", ms(from), ms(to)),
-        None => format!("{key}.cut{}-.ac3", ms(from)),
+        Some(to) => format!("{key}.cut{}-{}.mid.ac3", ms(from), ms(to)),
+        None => format!("{key}.cut{}-.mid.ac3", ms(from)),
     }
 }
 
@@ -5397,7 +5767,15 @@ fn reshaped_wav(
 /// Whether the file at `path` starts with a frame a disc of `kind` does not carry: an E-AC-3 syncframe (Dolby Digital Plus:
 /// `bsid` above 10, ATSC A/52 Annex E), an AC-3 one at 44.1 or 32 kHz (`fscod` 1 and 2, 5.3.2), or on a DVD one at more
 /// than 448 kbit/s (`frmsizecod` from 32 on, M6.947).
+/// M6.1769: or one whose frames change their form on the way ([`disccraft_transcode::ac3_runs`]: as before while that is not
+/// known, on the window's thread): a disc's stream is of one form, and the multiplexer stopped at it.
 fn is_foreign_ac3(path: &Path, kind: DiscKind) -> bool {
+    is_foreign_at_its_start(path, kind)
+        || disccraft_transcode::ac3_runs(path, 0).is_some_and(|runs| runs.len() > 1)
+}
+
+/// [`is_foreign_ac3`] of the file's first frame.
+fn is_foreign_at_its_start(path: &Path, kind: DiscKind) -> bool {
     let mut head = [0u8; 6];
     let read =
         fs::File::open(path).and_then(|mut file| std::io::Read::read_exact(&mut file, &mut head));
@@ -6169,10 +6547,8 @@ fn has_another_shape(project: &Project, path: &Path) -> bool {
 
 /// [`has_another_shape`], found now.
 fn has_another_shape_now(project: &Project, path: &Path) -> bool {
-    let mut shapes = project
-        .timelines
-        .values()
-        .filter(|timeline| plays(project, timeline, path))
+    let mut shapes = timelines_playing(project, path)
+        .into_iter()
         .map(|timeline| timeline.wide(&project.settings))
         .peekable();
     // (The file is not looked into when no title plays it.)
@@ -6182,8 +6558,31 @@ fn has_another_shape_now(project: &Project, path: &Path) -> bool {
     disccraft_transcode::probe_video(path).is_ok_and(|video| shapes.any(|wide| wide != video.wide))
 }
 
+/// M6.1722: the timelines of `project` one of whose clips is the video at `path`, in their order: while the project is
+/// looked at, those that the clips of each file found once say ([`crate::project_look::Plays::clip_timelines`]), else by
+/// asking each timeline ([`plays`]). Each video asked each timeline (of 1,000 videos, a million times its path found among
+/// the files of the clips: half the time of a DVD's transcode status).
+fn timelines_playing<'p>(project: &'p Project, path: &Path) -> Vec<&'p Timeline> {
+    match crate::project_look::plays_of(project) {
+        Some(plays) => (plays.clip_timelines(path).into_iter())
+            .filter_map(|id| project.timelines.get(&id))
+            .collect(),
+        None => (project.timelines.values())
+            .filter(|timeline| plays(project, timeline, path))
+            .collect(),
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// M6.1722: how many times this thread asked whether a timeline plays a file ([`plays`]).
+    static TIMELINES_ASKED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 /// Whether one of `timeline`'s clips is the video at `path`.
 fn plays(project: &Project, timeline: &Timeline, path: &Path) -> bool {
+    #[cfg(test)]
+    TIMELINES_ASKED.set(TIMELINES_ASKED.get().saturating_add(1));
     // (Of the project's own timeline.)
     let own = project.timelines.get(&timeline.id);
     if own.is_some_and(|own| std::ptr::eq(own, timeline))
@@ -6490,6 +6889,12 @@ fn cache_key(
     Ok(format!("{seed:016x}"))
 }
 
+#[cfg(test)]
+thread_local! {
+    /// M6.1722: how many keys of conversions (and their scans) this thread has made ([`cache_seed`]).
+    static SEEDS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 /// M6.756: the cache file of one-pass VBR's scan of a transcode ([`TranscodeOptions::scan_file`]): `<`[`scan_key`]`>.scan`.
 /// `None` for the other rate modes, which make no scan.
 fn scan_file(
@@ -6589,15 +6994,13 @@ fn cache_seed(
     budget: Option<&Budget>,
     (wide, gop_starts): (bool, &[u64]),
 ) -> Result<u64, DvdError> {
+    #[cfg(test)]
+    SEEDS.set(SEEDS.get().saturating_add(1));
     // At the asset's own bit rate (M6.251), also when asked for the file alone (its transcode status).
     let budget = budget.map(|budget| {
-        project
-            .assets
-            .iter()
-            .find(|(id, asset)| {
-                asset.media_file().as_ref() == input && fixed_video_bitrate(project, **id).is_some()
-            })
-            .and_then(|(id, _)| fixed_video_bitrate(project, *id))
+        crate::project_look::assets_of(project, input)
+            .into_iter()
+            .find_map(|id| fixed_video_bitrate(project, id))
             .map_or(*budget, |fixed| Budget {
                 video_bitrate: fixed.min(budget.max_average),
                 ..*budget
@@ -7002,7 +7405,12 @@ fn marked_frames(
     film: bool,
     marks: &dyn Fn(&Timeline) -> Vec<Tick>,
 ) -> Vec<u64> {
-    crate::project_look::walked();
+    // M6.1717: of the timelines that play it, while the project is looked at as a whole (the transcode status of each
+    // video went through all of them for the frames its GOPs start at).
+    let playing = crate::project_look::plays_of(project).map(|plays| plays.timelines(path));
+    if playing.is_none() {
+        crate::project_look::walked();
+    }
     let frame = frame_ticks(project.settings.standard);
     let per_frame = if film { FILM_FRAME_TICKS } else { frame };
     let ticks_of = |frames: i64| frames.saturating_mul(i64::try_from(frame).unwrap_or(i64::MAX));
@@ -7013,7 +7421,12 @@ fn marked_frames(
             .is_some_and(|asset| asset.media_file().as_ref() == path)
     };
     let mut frames: Vec<u64> = Vec::new();
-    for timeline in project.timelines.values() {
+    let timelines = project.timelines.values();
+    for timeline in timelines.filter(|timeline| {
+        playing
+            .as_ref()
+            .is_none_or(|playing| playing.contains(&timeline.id))
+    }) {
         let videos = timeline.videos();
         // The clips up to the last that plays the file are walked (the ones after it do not move it).
         let Some(last) = videos.iter().rposition(plays) else {
@@ -7129,6 +7542,20 @@ pub(crate) fn gap_black_bytes(project: &Project, timeline: &Timeline, counted: B
         .fold(0_u64, u64::saturating_add)
 }
 
+/// M6.1703: the GOPs of the black [`gap_black_bytes`] counts ([`black_gops`]).
+pub(crate) fn gap_black_gops(project: &Project, timeline: &Timeline) -> u64 {
+    if !timeline.has_video_gaps() {
+        return 0;
+    }
+    let marks = marks_in_gaps(project, timeline);
+    let standard = project.settings.standard;
+    (0..timeline.videos().len())
+        .map(|index| (timeline.video_gap(index), marks.get(index)))
+        .filter(|(gap, _)| *gap > 0)
+        .map(|(gap, marks)| black_gops((gap, marks.map_or(&[][..], Vec::as_slice)), standard))
+        .fold(0_u64, u64::saturating_add)
+}
+
 /// M6.837: for each clip of `timeline`, the frames of the black in front of it ([`Timeline::video_gap`]) where a cell
 /// starts: a chapter there fell on the nearest of the black's GOPs, up to a quarter of a second away. None past a clip
 /// whose length cannot be read.
@@ -7207,13 +7634,9 @@ fn clip_frames(project: &Project, path: &Path, trim: disccraft_project::ClipTrim
 
 /// The aspect a video asset is transcoded with: the first timeline that plays it (else the disc's).
 fn asset_wide(project: &Project, path: &Path) -> bool {
-    project
-        .timelines
-        .values()
-        .find(|timeline| plays(project, timeline, path))
-        .map_or(project.settings.widescreen, |timeline| {
-            timeline.wide(&project.settings)
-        })
+    (timelines_playing(project, path).first()).map_or(project.settings.widescreen, |timeline| {
+        timeline.wide(&project.settings)
+    })
 }
 
 /// Compute a 16 hex digit cache key for an audio transcode.
@@ -8283,7 +8706,7 @@ mod tests {
     /// M6.1647: the black the estimate counts is the black made, byte for byte: of either standard and shape, a picture, a
     /// GOP and a picture short of and past one, chapters on GOPs and between them, at the start and past the end, and a
     /// minute. On a DVD, in whole packs: no fewer than its bytes fill, and no more than each GOP's bytes in packs of the
-    /// least a pack carries.
+    /// least a pack carries. M6.1703: and its VOBUs, one for each of its GOPs.
     #[test]
     fn the_black_counted_is_the_black_made() -> Result<(), Box<dyn Error>> {
         use super::BlackAs::{File, Packed};
@@ -8331,6 +8754,12 @@ mod tests {
                     let gops = gops_of(&stream);
                     let most: u64 = gops.iter().map(|gop| gop.div_ceil(2015) * 2016).sum();
                     assert!(packed <= most, "{packed} for {gops:?}");
+                    let counted = super::black_gops((frames, starts), standard);
+                    assert_eq!(
+                        counted,
+                        u64::try_from(gops.len())?,
+                        "{standard:?} {frames} {starts:?}"
+                    );
                 }
             }
         }
@@ -8582,16 +9011,415 @@ mod tests {
         let as_is = project.add_timeline(compliant, None)?;
         let transcoded = project.add_timeline(movie, None)?;
 
-        let estimate = estimate_with_probe(&project, &|_path: &Path| Ok::<f64, DvdError>(60.0))?;
+        let probe = |_path: &Path| Ok::<f64, DvdError>(60.0);
+        let estimate = estimate_with_probe(&project, &probe)?;
 
         let sizes: Vec<_> = estimate.timelines.clone();
-        // M6.498: each with what multiplexing adds to it.
-        let muxed = |bytes: u64| bytes + super::mux_bytes(bytes, 60.0);
-        assert_eq!(sizes.first(), Some(&(as_is, muxed(size))));
-        // 60 seconds at the video bitrate plus its AC-3 soundtrack.
-        let expected =
-            (60 * (u64::from(estimate.video_bitrate) + u64::from(AC3_STEREO_BITRATE))) / 8;
-        assert_eq!(sizes.get(1), Some(&(transcoded, muxed(expected))));
+        // M6.498: each with what multiplexing adds to it (M6.1703: its sound's packs apart, and in each of its VOBUs; of a
+        // video whose GOPs cannot be read, as of this one, as many as there may be).
+        let vobus = |id| {
+            let timeline = project.timelines.get(&id);
+            timeline.map_or((0, 0), |timeline| {
+                super::timeline_vobus(&project, timeline, &probe)
+            })
+        };
+        let muxed = |bytes: u64, sound: u64, id| {
+            let sound = sound as f64 * 8.0;
+            bytes + super::dvd_mux(bytes, (sound, 0.0), (60.0, vobus(id)), VideoStandard::Ntsc)
+        };
+        assert_eq!(sizes.first(), Some(&(as_is, muxed(size, 0, as_is))));
+        // 60 seconds at the video bitrate plus its AC-3 soundtrack, in 150 VOBUs and one more for its chapter's cell and for a
+        // layer break.
+        assert_eq!((vobus(as_is), vobus(transcoded)), ((152, 0), (152, 0)));
+        let sound = 60 * u64::from(AC3_STEREO_BITRATE) / 8;
+        let expected = (60 * u64::from(estimate.video_bitrate)) / 8 + sound;
+        assert_eq!(
+            sizes.get(1),
+            Some(&(transcoded, muxed(expected, sound, transcoded)))
+        );
+        Ok(())
+    }
+
+    /// M6.1703: a DVD's title of `stream_bytes`, `sound_bytes` of them sound, of one chapter playing `seconds` (NTSC), with
+    /// what its multiplexing adds.
+    fn muxed_title(stream_bytes: u64, sound_bytes: u64, seconds: f64) -> u64 {
+        let vobus = super::most_vobus(seconds, 2);
+        let sound = sound_bytes as f64 * 8.0;
+        let standard = VideoStandard::Ntsc;
+        stream_bytes + super::dvd_mux(stream_bytes, (sound, 0.0), (seconds, (vobus, 0)), standard)
+    }
+
+    /// M6.1712: a disc whose sound takes more than it leaves the converted video (of a small capacity of its own) says so
+    /// without a rate below 0, and with the least that is needed: a DVD, and a Blu-ray Disc in SD as MPEG-2 (as H.264, its
+    /// video is counted as HD video is, which said 0). It said "3600 s at -171 kbit/s" (alpha.31 too).
+    #[test]
+    fn a_disc_whose_sound_takes_it_all_tells_no_rate_below_nothing() -> Result<(), Box<dyn Error>> {
+        let probe = |_path: &Path| Ok::<f64, DvdError>(3600.0);
+        for kind in [DiscKind::Dvd, DiscKind::BluRay] {
+            let mut project = Project::default();
+            project.settings.kind = kind;
+            project.settings.bd_video = disccraft_project::BdVideo::Sd;
+            project.settings.bd_codec = disccraft_project::BdCodec::Mpeg2;
+            project.settings.capacity = Capacity::Custom { bytes: 10_000_000 };
+            let video = project.add_asset(Path::new("movie.mp4"))?;
+            project.add_timeline(video, None)?;
+            let told = estimate_with_probe(&project, &probe).err();
+            assert_eq!(
+                told.map(|error| error.to_string()).as_deref(),
+                Some(
+                    "invalid: the timelines are too long for the disc capacity (3600 s at 0 kbit/s; at least 1000 \
+                     kbit/s is needed)"
+                ),
+                "{kind:?}"
+            );
+        }
+        Ok(())
+    }
+
+    /// M6.1712: the estimate of an SD Blu-ray counts the titles it makes in another format (HD, or the other TV system's
+    /// SD: [`crate::hd_on_sd`]) among what is converted, their seconds as they are and at the rates they are encoded at: a
+    /// PAL disc of NTSC video, of which the build converts all at 8 Mbit/s, was said to convert nothing, and with SD titles
+    /// beside them their seconds were left out. (The HD budget counts such a title as the part of a second of HD it takes.)
+    #[test]
+    fn an_sd_blu_rays_titles_of_another_format_are_counted_as_converted()
+    -> Result<(), Box<dyn Error>> {
+        let dir = disccraft_test_support::TempDir::new("prepare-other-format")?;
+        let (ntsc, sd) = (dir.join("ntsc.m2v"), dir.join("sd.m2v"));
+        disccraft_test_support::made::video(&ntsc)?;
+        // (Its 180 pictures of 30000/1001.)
+        let seconds = f64::from(disccraft_test_support::made::VIDEO_FRAMES) * 1001.0 / 30000.0;
+        let probe = |_path: &Path| Ok::<f64, DvdError>(seconds);
+        let mut project = Project::default();
+        project.settings.kind = DiscKind::BluRay;
+        project.settings.standard = VideoStandard::Pal;
+        project.settings.bd_video = disccraft_project::BdVideo::Sd;
+        project.settings.bd_codec = disccraft_project::BdCodec::Mpeg2;
+        // (NTSC video on a PAL disc: the build encodes it as it does HD, at the share of an SD title.)
+        let other = project.add_asset(&ntsc)?;
+        let id = project.add_timeline(other, None)?;
+        let timeline = project.timelines.get(&id).ok_or("no timeline")?;
+        assert!(crate::hd_on_sd(&project, timeline));
+        let hd = super::hd_budget::hd_budget_with_probe(&project, &probe)?.ok_or("no HD budget")?;
+        let hd_rate = hd.target_kbps * 1000;
+        let own_rate = super::hd_on_sd_title_bitrate(&project, timeline, hd_rate);
+        assert_eq!((hd_rate, own_rate), (25_000_000, 8_000_000));
+        let estimate = estimate_with_probe(&project, &probe)?;
+        let of = |estimate: &super::Estimate| {
+            (
+                (estimate.transcode_seconds * 1000.0).round() / 1000.0,
+                estimate.video_bitrate,
+                estimate.hd_on_sd_bitrate,
+            )
+        };
+        assert_eq!(of(&estimate), (6.006, own_rate, hd_rate));
+        // With an SD title beside it: the seconds of both, the SD titles' rate.
+        let sd = project.add_asset(&sd)?;
+        project.add_timeline(sd, None)?;
+        let budget = budget_with_probe(&project, &probe)?;
+        let hd = super::hd_budget::hd_budget_with_probe(&project, &probe)?.ok_or("no HD budget")?;
+        let estimate = estimate_with_probe(&project, &probe)?;
+        assert_eq!(
+            of(&estimate),
+            (12.012, budget.video_bitrate, hd.target_kbps * 1000)
+        );
+        Ok(())
+    }
+
+    /// M6.1703: a disc whose estimate fits at the rate fitted to 96 % of it keeps that rate, and so the videos made at it (a
+    /// DVD-5 of two to four hours, one of two with PCM sound, a DVD-9 of six and of eight); one whose VOBUs, as many as a title
+    /// may have, and what their last packs leave empty take more than the 4 % left them (a DVD-5 of five to eight hours, one
+    /// of three with PCM sound, a DVD-9 of ten) has the highest rate at which its estimate fits, within 64 kB of the disc, and
+    /// no more than 3 % lower. They kept the rate, and their estimates said up to 97 MB more than the disc.
+    #[test]
+    fn a_dvd_whose_estimate_does_not_fit_has_the_rate_at_which_it_does()
+    -> Result<(), Box<dyn Error>> {
+        let probe = |_path: &Path| Ok::<f64, DvdError>(3600.0);
+        let rates = |capacity: Capacity, hours: usize, pcm: bool| -> Result<_, Box<dyn Error>> {
+            let mut project = Project::default();
+            project.settings.capacity = capacity;
+            let video = project.add_asset(Path::new("movie.mp4"))?;
+            if pcm {
+                let asset = project.assets.get_mut(&video).ok_or("no asset")?;
+                asset.transcode_audio = disccraft_project::TranscodeAudio::Pcm;
+            }
+            for _ in 0..hours {
+                project.add_timeline(video, None)?;
+            }
+            // The rate fitted to 96 % of the disc (and to what the packs of PCM leave empty, M6.1038).
+            let extras = super::Extras::of(&project, &probe);
+            let room = super::sd_room_bits(&project, &probe, extras)?;
+            let scan = super::scan_with_hd_on_sd(&project, &probe)?;
+            let most = max_bitrate_for_audio_bitrate(scan.largest_audio_bitrate, DiscKind::Dvd)?;
+            let fitted = super::allocate_video_bitrate(room, &scan, most)?;
+            let fitted =
+                super::beside_empty_packs(&project, &probe, extras, (&scan, room, fitted))?;
+            let budget = budget_with_probe(&project, &probe)?;
+            let estimate = estimate_with_probe(&project, &probe)?;
+            assert_eq!(estimate.video_bitrate, budget.video_bitrate);
+            Ok((fitted, budget.video_bitrate, estimate.estimated_bytes))
+        };
+        for (capacity, hours, pcm) in [
+            (Capacity::Dvd5, 2, false),
+            (Capacity::Dvd5, 3, false),
+            (Capacity::Dvd5, 4, false),
+            (Capacity::Dvd5, 2, true),
+            (Capacity::Dvd9, 6, false),
+            (Capacity::Dvd9, 8, false),
+        ] {
+            let (fitted, rate, estimated) = rates(capacity, hours, pcm)?;
+            assert_eq!(rate, fitted, "{capacity:?} {hours} {pcm}");
+            assert!(estimated <= capacity.bytes(), "{capacity:?} {hours} {pcm}");
+        }
+        for (capacity, hours, pcm) in [
+            (Capacity::Dvd5, 5, false),
+            (Capacity::Dvd5, 6, false),
+            (Capacity::Dvd5, 8, false),
+            (Capacity::Dvd5, 3, true),
+            (Capacity::Dvd9, 10, false),
+        ] {
+            let (fitted, rate, estimated) = rates(capacity, hours, pcm)?;
+            assert!(rate < fitted, "{capacity:?} {hours} {pcm}: {rate}");
+            // (No more than 3 % lower.)
+            assert!(
+                u64::from(rate) * 100 > u64::from(fitted) * 97,
+                "{capacity:?} {hours} {pcm}: {rate} of {fitted}"
+            );
+            let room = capacity.bytes().checked_sub(estimated);
+            assert!(
+                room.is_some_and(|room| room < 65_536),
+                "{capacity:?} {hours} {pcm}: {estimated}"
+            );
+        }
+        Ok(())
+    }
+
+    /// M6.1703: a title whose video goes on as it is has as many VOBUs as the GOPs it plays (a VOBU is one GOP or more, M6.914),
+    /// and the multiplexing is counted of them: of 40 GOPs of 15 pictures 43 (for its chapter's cell and a layer break, and a
+    /// part of one), of the 20 GOPs of half a second it is trimmed to 23. As of 2.5 VOBUs a second, the most there may be, they
+    /// would be 53 and 28, and a DVD-5 of 75 minutes of video of 1.67 VOBUs a second counted 11.5 MB more than it takes (its
+    /// estimate is 0.9 MB more than its image).
+    #[test]
+    fn a_kept_videos_vobus_are_its_gops() -> Result<(), Box<dyn Error>> {
+        let dir = TempDir::new("prepare-kept-vobus")?;
+        let m2v = dir.join("kept.m2v");
+        fs::write(
+            &m2v,
+            super::gops::tests::video(VideoStandard::Ntsc, &[15; 40], false)?,
+        )?;
+        let mut project = Project::default();
+        let asset = project.add_asset(&m2v)?;
+        let id = project.add_timeline(asset, None)?;
+        let probe = |_path: &Path| Ok::<f64, DvdError>(600.0 * 1001.0 / 30_000.0);
+        assert!(passes_through(&project, &m2v));
+        let vobus = |project: &Project| -> Result<(u64, u64), Box<dyn Error>> {
+            let timeline = project.timelines.get(&id).ok_or("no timeline")?;
+            Ok(super::timeline_vobus(project, timeline, &probe))
+        };
+        assert_eq!(vobus(&project)?, (43, 0));
+        let timeline = project.timeline_mut(id).ok_or("no timeline")?;
+        timeline.video_trims = vec![disccraft_project::ClipTrim {
+            start: 150,
+            end: Some(450),
+        }];
+        assert_eq!(vobus(&project)?, (23, 0));
+        Ok(())
+    }
+
+    /// M6.1717: the transcode status and the room a build asks for in the cache of many videos, each in a title of its own
+    /// and each converted, go through the clips of the project a few times, not once for each video: the conversions of
+    /// each (M6.1713) went through all the timelines (3,000 videos took 166 s to tell, in a test build).
+    #[test]
+    fn the_status_of_many_videos_goes_through_the_clips_a_few_times() -> Result<(), Box<dyn Error>>
+    {
+        let dir = TempDir::new("prepare-status-many")?;
+        let first = dir.join("v0.m2v");
+        disccraft_test_support::made::video(&first)?;
+        let cache = dir.join("cache");
+        fs::create_dir_all(&cache)?;
+        let told = |videos: usize| -> Result<(u64, usize, u64), Box<dyn Error>> {
+            let mut project = Project::default();
+            for at in 0..videos {
+                let path = dir.join(format!("v{at}.m2v"));
+                if !path.is_file() {
+                    fs::copy(&first, &path)?;
+                }
+                let asset = project.add_asset(&path)?;
+                project.set_asset_transcode(asset, Some(4_000))?;
+                let _ = project.add_timeline(asset, Some(format!("T{at}")))?;
+            }
+            let before = crate::clip_walks();
+            let status = transcode_status(&project, Some(&cache));
+            let room = super::cache_room::converted_video_bytes(&project, &cache);
+            let walks = crate::clip_walks() - before;
+            let unmade = status.values();
+            let unmade = unmade.filter(|status| **status == TranscodeStatus::Untranscoded);
+            Ok((walks, unmade.count(), room))
+        };
+        let (few, few_unmade, few_room) = told(3)?;
+        let (many, many_unmade, many_room) = told(30)?;
+        assert_eq!(
+            (few_unmade, many_unmade, many_room),
+            (3, 30, few_room * 10),
+            "the room of 3 videos {few_room}"
+        );
+        assert!(
+            many <= few,
+            "{few} walks through the clips for 3 videos, {many} for 30"
+        );
+        Ok(())
+    }
+
+    /// M6.1722: the status of the videos that an HD Blu-ray's build encodes itself makes no key of a DVD's conversion of
+    /// them, which that build does not make: it made one of each (its groups of pictures found, its settings worked out,
+    /// its file asked what it is), and then the Blu-ray's status was asked in its place.
+    #[test]
+    fn the_status_of_an_hd_blu_rays_videos_makes_no_key_of_a_dvds_conversion()
+    -> Result<(), Box<dyn Error>> {
+        let dir = TempDir::new("prepare-status-hd-keys")?;
+        let cache = dir.join("cache");
+        fs::create_dir_all(&cache)?;
+        let mut project = Project::default();
+        project.settings.kind = DiscKind::BluRay;
+        project.settings.bd_video = disccraft_project::BdVideo::Hd720p23;
+        for at in 0..3 {
+            let path = dir.join(format!("v{at}.m2v"));
+            disccraft_test_support::made::video(&path)?;
+            let asset = project.add_asset(&path)?;
+            // (Encoded by the build itself: a Blu-ray preset of its own.)
+            let found = project.assets.get_mut(&asset).ok_or("no asset")?;
+            found.bluray_transcode = Some(disccraft_project::BlurayTranscode {
+                kbps: 8_000,
+                max_kbps: 12_000,
+                preset: String::new(),
+                quality: disccraft_project::BEST_QUALITY,
+                mode: disccraft_project::TranscodeMode::Vbr,
+            });
+            let _ = project.add_timeline(asset, Some(format!("T{at}")))?;
+        }
+        let before = super::SEEDS.get();
+        let status = transcode_status(&project, Some(&cache));
+        let keys = super::SEEDS.get() - before;
+        let unmade = status.values();
+        let unmade = unmade.filter(|status| **status == TranscodeStatus::Untranscoded);
+        assert_eq!((keys, unmade.count()), (0, 3));
+        Ok(())
+    }
+
+    /// M6.1722: the keys of the conversions of many videos find the asset of each file among the assets of each file, found
+    /// once ([`crate::project_look::first_asset_of`]): each of some ten settings of each key went through all the assets
+    /// for it (of 1,000 videos, some ten times a million paths compared).
+    #[test]
+    fn the_keys_of_many_videos_go_through_the_assets_a_few_times() -> Result<(), Box<dyn Error>> {
+        let dir = TempDir::new("prepare-status-asset-walks")?;
+        let first = dir.join("v0.m2v");
+        disccraft_test_support::made::video(&first)?;
+        let cache = dir.join("cache");
+        fs::create_dir_all(&cache)?;
+        let told = |videos: usize| -> Result<(u64, usize), Box<dyn Error>> {
+            let mut project = Project::default();
+            for at in 0..videos {
+                let path = dir.join(format!("v{at}.m2v"));
+                if !path.is_file() {
+                    fs::copy(&first, &path)?;
+                }
+                let asset = project.add_asset(&path)?;
+                project.set_asset_transcode(asset, Some(4_000))?;
+                let _ = project.add_timeline(asset, Some(format!("T{at}")))?;
+            }
+            let before = crate::project_look::asset_walks();
+            let status = transcode_status(&project, Some(&cache));
+            let _ = super::cache_room::converted_video_bytes(&project, &cache);
+            let walks = crate::project_look::asset_walks() - before;
+            let unmade = status.values();
+            let unmade = unmade.filter(|status| **status == TranscodeStatus::Untranscoded);
+            Ok((walks, unmade.count()))
+        };
+        let (few, few_unmade) = told(3)?;
+        let (many, many_unmade) = told(30)?;
+        assert_eq!((few_unmade, many_unmade), (3, 30));
+        assert!(
+            many <= few,
+            "{few} walks through the assets for 3 videos, {many} for 30"
+        );
+        Ok(())
+    }
+
+    /// M6.1722: whether a title of another shape plays each of many videos finds the titles of each from the clips of each
+    /// file, found once ([`super::timelines_playing`]): each video asked each timeline whether it plays it (of 1,000 videos
+    /// in a title each, a million questions, half the time of a DVD's transcode status).
+    #[test]
+    fn the_shapes_of_many_videos_titles_are_found_without_asking_each_timeline()
+    -> Result<(), Box<dyn Error>> {
+        let dir = TempDir::new("prepare-status-shapes")?;
+        let first = dir.join("v0.m2v");
+        disccraft_test_support::made::video(&first)?;
+        let told = |videos: usize| -> Result<(u64, usize), Box<dyn Error>> {
+            let mut project = Project::default();
+            for at in 0..videos {
+                let path = dir.join(format!("v{at}.m2v"));
+                if !path.is_file() {
+                    fs::copy(&first, &path)?;
+                }
+                let asset = project.add_asset(&path)?;
+                let _ = project.add_timeline(asset, Some(format!("T{at}")))?;
+            }
+            let before = super::TIMELINES_ASKED.get();
+            let status = transcode_status(&project, None);
+            let asked = super::TIMELINES_ASKED.get() - before;
+            let unneeded = status.values();
+            let unneeded = unneeded.filter(|status| **status == TranscodeStatus::Unneeded);
+            Ok((asked, unneeded.count()))
+        };
+        let (few, few_unneeded) = told(3)?;
+        let (many, many_unneeded) = told(30)?;
+        assert_eq!((few_unneeded, many_unneeded), (3, 30));
+        assert!(
+            many <= few * 10,
+            "{few} timelines asked for 3 videos, {many} for 30"
+        );
+        Ok(())
+    }
+
+    /// M6.1722: the keys of a file's conversions (and of their scans) are the same while the project is looked at (the
+    /// settings of the file found among the assets of each file, found once) as they were (found by going through all the
+    /// assets), of a file that two assets are, the first without settings of its own and the second at a rate of its own,
+    /// and of a file of one: what was made before is used as it is.
+    #[test]
+    fn the_keys_of_a_files_conversions_are_as_they_were_while_the_project_is_looked_at()
+    -> Result<(), Box<dyn Error>> {
+        let dir = TempDir::new("prepare-keys-looked")?;
+        let (twice, once) = (dir.join("twice.m2v"), dir.join("once.m2v"));
+        disccraft_test_support::made::video(&twice)?;
+        fs::copy(&twice, &once)?;
+        let mut project = Project::default();
+        for path in [&twice, &twice, &once] {
+            let asset = project.add_asset(path)?;
+            let _ = project.add_timeline(asset, None)?;
+        }
+        let rated = project.assets.keys().nth(1).copied().ok_or("no asset")?;
+        project.set_asset_transcode(rated, Some(3_000))?;
+        let budget = super::budget(&project)?;
+        let keys = |project: &Project| -> Result<(Vec<String>, u64), DvdError> {
+            let before = crate::project_look::asset_walks();
+            let mut keys = Vec::new();
+            for path in [&twice, &once] {
+                for wide in [false, true] {
+                    keys.push(super::cache_key(project, path, &budget, (wide, &[]))?);
+                    keys.push(super::scan_key(project, path, (wide, &[]))?);
+                }
+            }
+            Ok((keys, crate::project_look::asset_walks() - before))
+        };
+        let (were, walks) = keys(&project)?;
+        let (are, looked_walks) = {
+            let _look = crate::project_look::ProjectLook::new(&project);
+            keys(&project)?
+        };
+        assert_eq!(
+            (are, walks > 0, looked_walks),
+            (were.clone(), true, 0),
+            "the keys as they were {were:?}"
+        );
         Ok(())
     }
 
@@ -8772,7 +9600,7 @@ mod tests {
         };
         // 80 minutes at 2 Mbit/s and 192 kbit/s of sound, multiplexed (M6.498).
         let expected = 4800 * (2_000_000 + u64::from(AC3_STEREO_BITRATE)) / 8;
-        let expected = expected + super::mux_bytes(expected, 4800.0);
+        let expected = muxed_title(expected, 4800 * u64::from(AC3_STEREO_BITRATE) / 8, 4800.0);
         assert!(bytes(&estimate, one).abs_diff(expected) < 1_000);
         assert!(bytes(&estimate, one) < bytes(&even, one));
         assert!(bytes(&estimate, two) > bytes(&even, two));
@@ -8819,7 +9647,7 @@ mod tests {
         project.set_asset_transcode(second, Some(3_000))?;
         let estimate = estimate_with_probe(&project, &probe)?;
         let expected = (4800 * (2_000_000 + 3_000_000) + 9600 * u64::from(AC3_STEREO_BITRATE)) / 8;
-        let expected = expected + super::mux_bytes(expected, 9600.0);
+        let expected = muxed_title(expected, 9600 * u64::from(AC3_STEREO_BITRATE) / 8, 9600.0);
         let bytes = estimate.timelines.first().map_or(0, |(_, bytes)| *bytes);
         assert!(
             bytes.abs_diff(expected) < expected / 50,
@@ -8836,7 +9664,7 @@ mod tests {
         project.set_asset_transcode(second, None)?;
         let estimate = estimate_with_probe(&project, &probe)?;
         let expected = (9600 * (2_000_000 + u64::from(AC3_STEREO_BITRATE))) / 8;
-        let expected = expected + super::mux_bytes(expected, 9600.0);
+        let expected = muxed_title(expected, 9600 * u64::from(AC3_STEREO_BITRATE) / 8, 9600.0);
         let bytes = estimate.timelines.first().map_or(0, |(_, bytes)| *bytes);
         assert!(
             bytes.abs_diff(expected) < expected / 50,
@@ -8874,7 +9702,8 @@ mod tests {
         // Up to the break: 80 min at 2 Mbit/s and 20 at 4, and 100 min of sound, of the whole.
         let share = (2e6 * 4800.0 + 4e6 * 1200.0 + 192e3 * 6000.0)
             / (2e6 * 4800.0 + 4e6 * 4800.0 + 192e3 * 9600.0);
-        let expected = (whole as f64 * share) as u64;
+        // (M6.1694: and the file system and the navigation files, at the disc's start.)
+        let expected = (whole as f64 * share) as u64 + estimate.file_system_bytes;
         assert!(layers.layer0_bytes.abs_diff(expected) < 1_000, "{layers:?}");
         assert_eq!(
             layers.layer0_bytes + layers.layer1_bytes,
@@ -9693,6 +10522,60 @@ mod tests {
         Ok(())
     }
 
+    /// M6.1727: a title whose video has no sound, of one clip or of clips joined, counts none of it on the disc, where its
+    /// sound was counted as a converted one's (192 kbit/s of Dolby Digital, 1.536 Mbit/s of LPCM where the video asks for
+    /// PCM); what its video leaves free while it plays stays as it was. One whose file cannot be read counts it still.
+    #[test]
+    fn a_title_whose_video_has_no_sound_counts_none_on_the_disc() -> Result<(), Box<dyn Error>> {
+        use disccraft_project::TranscodeAudio;
+        let dir = TempDir::new("prepare-no-sound")?;
+        let silent = dir.join("silent.m2v");
+        disccraft_test_support::made::video(&silent)?;
+        let unread = dir.join("unread.mp4");
+        fs::write(&unread, b"video")?;
+        let mut project = Project::default();
+        let video = project.add_asset(&silent)?;
+        let other = project.add_asset(&unread)?;
+        let alone = project.add_timeline(video, None)?;
+        let joined = project.add_timeline(video, None)?;
+        if let Some(timeline) = project.timeline_mut(joined) {
+            timeline.more_video = vec![video; 3];
+        }
+        let mixed = project.add_timeline(video, None)?;
+        if let Some(timeline) = project.timeline_mut(mixed) {
+            timeline.more_video = vec![other];
+        }
+        let not_read = project.add_timeline(other, None)?;
+        let sound = |project: &Project, id| -> Result<(u32, u32, u32), Box<dyn Error>> {
+            let timeline = project.timeline(id).ok_or("no timeline")?;
+            let sound = super::title_sound(project, timeline, 60.0)?;
+            let sounds = super::title_sounds(project, timeline, 60.0)?;
+            assert_eq!(sounds, vec![sound]);
+            Ok((sound.playing, sound.average, sound.empty))
+        };
+        let told = |project: &Project| -> Result<Vec<(u32, u32, u32)>, Box<dyn Error>> {
+            [alone, joined, mixed, not_read]
+                .into_iter()
+                .map(|id| sound(project, id))
+                .collect()
+        };
+        let ac3 = AC3_STEREO_BITRATE;
+        assert_eq!(
+            told(&project)?,
+            [(ac3, 0, 0), (ac3, 0, 0), (ac3, ac3, 0), (ac3, ac3, 0)]
+        );
+        if let Some(asset) = project.assets.get_mut(&video) {
+            asset.transcode_audio = TranscodeAudio::Pcm;
+        }
+        let pcm = LPCM_STEREO_BITRATE;
+        let (alone_pcm, joined_pcm) = (sound(&project, alone)?, sound(&project, joined)?);
+        assert_eq!(
+            (alone_pcm.0, alone_pcm.1, joined_pcm.0, joined_pcm.1),
+            (pcm, 0, pcm, 0)
+        );
+        Ok(())
+    }
+
     /// M6.346: a track of WAV clips stays LPCM and counts so; one that mixes a WAV with a Dolby Digital clip is
     /// joined as Dolby Digital and counts as that.
     #[test]
@@ -10098,10 +10981,15 @@ mod tests {
         };
         let joined =
             super::ac3_clip_sequence(&project, &track, &dir.join("cache"))?.ok_or("not joined")?;
-        let data = fs::read(&joined)?;
+        let super::PreparedAudio::DelayedAc3 { path, delay } = joined else {
+            return Err("not as it is".into());
+        };
+        let data = fs::read(&path)?;
         let stream = disccraft_psmux::es::parse_ac3(&data, 0).map_err(|err| err.to_string())?;
-        // 2.002 s = 62.56 frames of 1536 samples: 63 frames before the second clip.
-        let gap = 63usize.saturating_sub(source_frames);
+        // 2.002 s = 62.56 frames of 1536 samples. M6.1781: both clips are a quarter of a frame from their places, 9 ms (the
+        // second one was 14 ms late).
+        assert!((8_990..=9_010).contains(&(delay / 27)), "{delay}");
+        let gap = 62usize.saturating_sub(source_frames);
         assert_eq!(stream.frames.len(), source_frames * 2 + gap);
         // The clips' frames are the file's own bytes.
         assert_eq!(data.get(..source.len()), Some(source.as_slice()));
@@ -10156,35 +11044,41 @@ mod tests {
             trim_end: Some(trim_start + LENGTH),
             end_gap: 0,
         };
-        let joined = |first: AudioClip, more: Vec<AudioClip>| -> Result<Vec<u8>, Box<dyn Error>> {
-            let track = AudioTrack {
-                trim_start: first.trim_start,
-                trim_end: first.trim_end,
-                more,
-                ..AudioTrack::of(sound)
+        let joined =
+            |first: AudioClip, more: Vec<AudioClip>| -> Result<(i64, Vec<u8>), Box<dyn Error>> {
+                let track = AudioTrack {
+                    start: first.start,
+                    trim_start: first.trim_start,
+                    trim_end: first.trim_end,
+                    more,
+                    ..AudioTrack::of(sound)
+                };
+                let joined = super::ac3_clip_sequence(&project, &track, &dir.join("cache"))?
+                    .ok_or("not joined")?;
+                let super::PreparedAudio::DelayedAc3 { path, delay } = joined else {
+                    return Err("not as it is".into());
+                };
+                let numbers = fs::read(path)?
+                    .chunks(silent.len())
+                    .map(|frame| frame.iter().rev().nth(20).copied().unwrap_or(255))
+                    .collect();
+                Ok((delay, numbers))
             };
-            let joined = super::ac3_clip_sequence(&project, &track, &dir.join("cache"))?
-                .ok_or("not joined")?;
-            let data = fs::read(joined)?;
-            Ok(data
-                .chunks(silent.len())
-                .map(|frame| frame.iter().rev().nth(20).copied().unwrap_or(255))
-                .collect())
-        };
-        // Every clip the same part of the file, or from 2 frames (just behind the start of one of its own) in.
+        // Every clip the same part of the file, or from 2 frames (just behind the start of one of its own, which is in it with
+        // the most of it: M6.1781) in.
         for from in [0, 2] {
             let more = (1..CLIPS).map(|index| clip(index, from)).collect();
-            let heard = joined(clip(0, from), more)?;
-            let first = u8::try_from((from * 1602).div_ceil(1536))?;
-            let late = u64::from(first) * 1536 - u64::from(from) * 8008 / 5;
-            let starts: Vec<u64> = (0_u64..)
+            let (delay, heard) = joined(clip(0, from), more)?;
+            let first = u8::try_from(from)?;
+            let late = i64::from(first) * 1536 - i64::from(from) * 8008 / 5;
+            let starts: Vec<i64> = (0_i64..)
                 .zip(&heard)
                 .filter(|(_, number)| **number == first)
-                .map(|(place, _)| place * 1536)
+                .map(|(place, _)| place * 1536 + delay * 48 / 27_000)
                 .collect();
             assert_eq!(starts.len(), CLIPS as usize, "{heard:?}");
             for (index, start) in (0..CLIPS).zip(starts) {
-                let wanted = u64::from(index * LENGTH) * 8008 / 5 + late;
+                let wanted = i64::from(index * LENGTH) * 8008 / 5 + late;
                 assert!(
                     start.abs_diff(wanted) <= 769,
                     "{index}: {start}, not {wanted}"
@@ -10193,7 +11087,40 @@ mod tests {
         }
         // A file cut in two and left where it was is the file.
         let heard = joined(clip(0, 0), vec![clip(1, LENGTH)])?;
-        assert_eq!(heard, (0..28).collect::<Vec<u8>>());
+        assert_eq!(heard, (0, (0..27).collect::<Vec<u8>>()));
+        // M6.1781: one clip alone is at its very time, a frame that has its middle in it whole: moved, trimmed and where it
+        // was, and trimmed and put at the start of the title, where the frame it starts in is heard from the title's start on
+        // (at most half a frame late). Each: its start, in and out points, its first frame and how many there are.
+        for (start, trim_start, trim_end, first, count) in [
+            (51, 0, None, 0, 32),
+            (7, 7, None, 7, 25),
+            (14, 14, Some(21), 15, 7),
+            (0, 14, None, 15, 17),
+            (0, 7, None, 7, 25),
+            (0, 0, Some(7), 0, 7),
+        ] {
+            let one = AudioClip {
+                start,
+                trim_end,
+                ..clip(0, trim_start)
+            };
+            let (delay, heard) = joined(one, Vec::new())?;
+            let silent = heard.iter().take_while(|number| **number == 0).count();
+            let silent = if first == 0 {
+                heard.len() - count
+            } else {
+                silent
+            };
+            let own: Vec<u8> = heard.iter().skip(silent).copied().collect();
+            let wanted: Vec<u8> = (first..).take(count).collect();
+            assert_eq!(own, wanted, "{start} {trim_start}: {heard:?}");
+            let begins = i64::from(start) * 900_900 + i64::from(first) * 864_000
+                - i64::from(trim_start) * 900_900;
+            let placed = delay + i64::try_from(silent)? * 864_000;
+            let off = placed - begins.max(0);
+            assert!((-300..=0).contains(&off), "{start} {trim_start}: {off}");
+            assert!((0..864_000).contains(&delay), "{delay}");
+        }
         Ok(())
     }
 
@@ -10335,14 +11262,22 @@ mod tests {
 pub struct Estimate {
     /// Disc capacity in bytes.
     pub capacity_bytes: u64,
-    /// Bytes of material that is used as is (passthrough video and explicit audio files).
+    /// Bytes of material that is used as is (passthrough video and explicit audio files). M6.1712: with that of an SD
+    /// Blu-ray's titles of another format ([`crate::hd_on_sd`]).
     pub passthrough_bytes: u64,
-    /// Seconds of material that will be transcoded.
+    /// Seconds of material that will be transcoded. M6.1712: with those of an SD Blu-ray's titles of another format.
     pub transcode_seconds: f64,
-    /// Video bitrate the transcoder will use (0 when nothing is transcoded).
+    /// Video bitrate the transcoder will use (0 when nothing is transcoded). M6.1712: of an SD Blu-ray whose SD titles
+    /// convert nothing, that of its titles of another format ([`crate::hd_on_sd_title_bitrate`]; of their seconds on the
+    /// average where they have several).
     pub video_bitrate: u32,
+    /// M6.1712: the video bitrate an SD Blu-ray's titles of another format (HD, or the other TV system's SD:
+    /// [`crate::hd_on_sd`]) are encoded at in HD, 0 where none is; one in the other TV system's SD is encoded at less
+    /// ([`crate::hd_on_sd_title_bitrate`]). They were left out of the seconds, the rate and the bytes kept as they are: a PAL
+    /// disc of NTSC video was said to convert nothing.
+    pub hd_on_sd_bitrate: u32,
     /// Estimated bytes of the finished disc: the title VOBs (their streams and what multiplexing adds), the menus, the
-    /// subtitles and the ROM content.
+    /// subtitles, the ROM content and (M6.1694) the file system and the navigation files.
     pub estimated_bytes: u64,
     /// M6.930: what the menus take of it (moving ones at their rate, still ones about what a photo takes).
     pub menu_bytes: u64,
@@ -10353,6 +11288,9 @@ pub struct Estimate {
     pub mux_bytes: u64,
     /// Bytes of the ROM content (the files beside the video; 0 without any).
     pub rom_bytes: u64,
+    /// M6.1694: what the disc's file system and its navigation files take of `estimated_bytes`, at most (UDF and a DVD's
+    /// ISO 9660; a DVD's `.IFO` and `.BUP` files, a Blu-ray's index, movie objects, playlists and clip information).
+    pub file_system_bytes: u64,
     /// Estimated bytes of each timeline (video, audio and multiplexing), in timeline order.
     pub timelines: Vec<(TimelineId, u64)>,
     /// M6.498: on a DVD9 with a manual layer break, how the estimate falls on the two layers.
@@ -10378,11 +11316,154 @@ pub struct LayerEstimate {
 /// Sectors of the largest layer 0 of a DVD+R DL / DVD-R DL.
 pub const LAYER0_MAX_SECTORS: u64 = 2_086_912;
 
-/// What a DVD's multiplexing adds to `stream_bytes` of streams playing `seconds` (M6.498): each 2048-byte pack carries
-/// about 2016 bytes of a stream after its pack header and PES header, and each VOBU of about half a second begins with
-/// a NAV pack. A 3-hour DVD-9 build measured 2.25 % over its streams; this gives 2.27 % for it.
+/// What a DVD's multiplexing adds to `stream_bytes` of streams, `sound_bytes` of them sound, in `vobus` VOBUs of `pictures`
+/// pictures (M6.498; M6.1703): the pack header (14 bytes) and the PES packet's header (9) of each video pack
+/// ([`VIDEO_PACK_SHARE`]), and of a sound's ([`SOUND_PACK_SHARE`]), the times of each picture ([`PICTURE_TIMES`]), and in
+/// each VOBU its NAV pack and what its last packs leave empty ([`VOBU_BYTES`]). M6.498 counted every stream as sound, and a
+/// NAV pack every half a second: at a low rate a VOBU presents 0.4 s, and the 1 kB its last packs leave empty was not counted
+/// (10 minutes of noise at 1.15 Mbit/s came out 1.77 MB larger than that, at 2.05 Mbit/s 1.51 MB, at 4.03 Mbit/s 0.91 MB),
+/// at 8 Mbit/s it counted 0.44 MB more (a DVD-5 of 75 minutes 14 MB more), and the 1.6 % of a sound's packs for the video's
+/// 1.1 %. Of those 10 minutes this counts 0.1 to 0.2 MB more than came out where a VOBU presents 0.4 s, 1.6 MB where it
+/// presents 0.6 s (a GOP of 18 pictures, as of video whose scenes seldom change).
 #[must_use]
-pub fn mux_bytes(stream_bytes: u64, seconds: f64) -> u64 {
+pub fn mux_bytes(stream_bytes: u64, sound_bytes: u64, (vobus, pictures): (u64, f64)) -> u64 {
+    let sound = sound_bytes.min(stream_bytes);
+    let video = stream_bytes.saturating_sub(sound);
+    // (Bytes.)
+    let packs = video as f64 * VIDEO_PACK_SHARE
+        + sound as f64 * SOUND_PACK_SHARE
+        + pictures.max(0.0) * PICTURE_TIMES;
+    // `as` saturates; bytes of a disc.
+    (packs.ceil() as u64).saturating_add(vobus.saturating_mul(VOBU_BYTES))
+}
+
+/// M6.1703: what a DVD's video packs take beside the video they carry, as a share of it: a pack header (14 bytes) and a PES
+/// packet's header (9) of each 2,048 bytes, with the packs that end a VOBU (10 minutes of noise: 1.147 % at 1.15 Mbit/s,
+/// 1.139 % at 8).
+const VIDEO_PACK_SHARE: f64 = 0.0115;
+
+/// M6.1703: what a DVD's sound packs take beside what they carry: 32 bytes of 2,048 (the pack header, the PES packet's, its
+/// time and the private stream's), of the 2,016 bytes a pack of Dolby Digital or DTS carries; of LPCM and MPEG audio, of
+/// what their packs would carry filled ([`SoundRate::packed`], with what they leave empty).
+const SOUND_PACK_SHARE: f64 = 32.0 / 2016.0;
+
+/// M6.1703: what each picture's times (PTS and DTS) take of its first pack: 6.65 bytes a picture in NTSC, 6.96 in PAL, of
+/// 10 minutes of noise at any rate.
+const PICTURE_TIMES: f64 = 7.0;
+
+/// M6.1703: what a VOBU takes beside its streams' packs: its NAV pack, and what its last packs leave empty (on average 897 to
+/// 1,027 bytes of 10 minutes of noise at 1.1 to 8 Mbit/s in NTSC and PAL, 1,172 of a minute: the last pack of its video,
+/// whose sound runs on into the next).
+const VOBU_BYTES: u64 = 2048 + 1032;
+
+/// M6.1703: what a VOBU of the black a build makes ([`sound_only::built_black_gops`]) takes beside its streams' packs: its
+/// NAV pack. (What its last video pack leaves empty is counted with its video: [`BlackAs::Packed`].)
+const BLACK_VOBU_BYTES: u64 = 2048;
+
+/// M6.1703: the most VOBUs a second of a DVD's title has: in its cell, each presents 0.4 s or more (M6.914).
+const VOBUS_A_SECOND: f64 = 2.5;
+
+/// M6.1703: the most VOBUs a title playing `seconds` in `cells` cells has: [`VOBUS_A_SECOND`], and one more in each cell,
+/// whose last one may present less.
+fn most_vobus(seconds: f64, cells: u64) -> u64 {
+    // `as` saturates; VOBUs of a disc.
+    ((seconds.max(0.0) * VOBUS_A_SECOND).ceil() as u64).saturating_add(cells)
+}
+
+/// M6.1703: [`mux_bytes`] of DVD titles of `stream_bytes`, with `sound_bits` and `empty_bits` of their sounds (M6.1037: what
+/// the packs of a sound leave empty is on the disc beside them), playing `seconds` in `vobus` VOBUs, and in `black` VOBUs
+/// of the black their build makes ([`BLACK_VOBU_BYTES`]).
+fn dvd_mux(
+    stream_bytes: u64,
+    (sound_bits, empty_bits): (f64, f64),
+    (seconds, (vobus, black)): (f64, (u64, u64)),
+    standard: VideoStandard,
+) -> u64 {
+    // `as` saturates; bytes of a disc.
+    let empty = (empty_bits / 8.0) as u64;
+    let sound = (sound_bits / 8.0) as u64;
+    let frame = frame_ticks(standard) as f64 / 254_016_000_000.0;
+    let pictures = seconds.max(0.0) / frame;
+    let packs = mux_bytes(
+        stream_bytes.saturating_add(empty),
+        sound.saturating_add(empty),
+        (vobus, pictures),
+    );
+    packs
+        .saturating_add(black.saturating_mul(BLACK_VOBU_BYTES))
+        .saturating_add(empty)
+}
+
+/// M6.1703: the most VOBUs the title of `timeline` has on a DVD ([`most_vobus`]: of its clips as they play, its alternatives
+/// of parental chapters with them, in a cell for each chapter and one for a layer break); of a clip whose video goes on as
+/// it is, the GOPs it plays where they are fewer (a VOBU is one GOP or more, M6.914), but where some of them are converted.
+/// Apart, the VOBUs of the black its build makes (of sound alone, after its video, in the gaps in front of its clips): its
+/// GOPs ([`sound_only::built_black_gops`]), as many before it is made as once it is (in the project as the build makes it,
+/// [`as_built`]: clips of it, [`is_built_black`]), each with no more than its NAV pack ([`BLACK_VOBU_BYTES`]). Counted as
+/// VOBUs of the time it plays, 2.5 a second with what their last packs leave empty, a minute of sound alone was estimated at
+/// 3.41 MB of titles of 3.18.
+fn timeline_vobus(
+    project: &Project,
+    timeline: &Timeline,
+    probe: &dyn Fn(&Path) -> Result<f64, DvdError>,
+) -> (u64, u64) {
+    let mut black = sound_only::built_black_gops(project, timeline);
+    let extended = crate::parental::with_alternatives(project, timeline);
+    let timeline = extended.as_ref().unwrap_or(timeline);
+    let cells = u64::try_from(timeline.chapters.len())
+        .unwrap_or(u64::MAX)
+        .saturating_add(1);
+    let Some(spans) = clip_spans(project, timeline, probe) else {
+        return (most_vobus(0.0, cells), black);
+    };
+    let standard = project.settings.standard;
+    let (mut seconds, mut fewer) = (0.0_f64, 0_u64);
+    for (index, (video, _, length)) in spans.iter().enumerate() {
+        let path = asset_path(project, *video).ok();
+        let trim = timeline.video_trim(index);
+        let gops = |path: &Path| gops::played_gops(path, standard, trim);
+        let built = path.as_deref().filter(|path| is_built_black(path));
+        if let Some(gops) = built.and_then(gops) {
+            black = black.saturating_add(gops);
+            continue;
+        }
+        seconds += length.max(0.0);
+        let Some(path) = path else {
+            continue;
+        };
+        if !passes_through(project, &path) || anew::few(project, &path).is_some() {
+            continue;
+        }
+        if let Some(gops) = gops(&path) {
+            // `as` saturates; VOBUs of a clip. (Whole ones, as [`most_vobus`] counts more.)
+            let counted = (length.max(0.0) * VOBUS_A_SECOND).floor() as u64;
+            fewer = fewer.saturating_add(counted.saturating_sub(gops));
+        }
+    }
+    (most_vobus(seconds, cells).saturating_sub(fewer), black)
+}
+
+/// M6.1703: the most VOBUs the titles of a DVD have: its timelines' ([`timeline_vobus`]) and its slideshows' (a cell for
+/// each slide).
+fn dvd_vobus(project: &Project, probe: &dyn Fn(&Path) -> Result<f64, DvdError>) -> (u64, u64) {
+    let timelines = project.timelines.values();
+    let timelines = timelines.map(|timeline| timeline_vobus(project, timeline, probe));
+    let shows = project.slideshows.values().filter_map(|show| {
+        let cells = u64::try_from(show.slides.len()).unwrap_or(u64::MAX);
+        let seconds = slideshow_seconds(project, show).ok()?;
+        Some((most_vobus(seconds, cells.saturating_add(1)), 0))
+    });
+    timelines
+        .chain(shows)
+        .fold((0, 0), |(vobus, black), (more, more_black)| {
+            (vobus.saturating_add(more), black.saturating_add(more_black))
+        })
+}
+
+/// M6.498's count of what a DVD's multiplexing adds to `stream_bytes` of streams playing `seconds`, which
+/// [`beside_empty_packs`] keeps (M6.1703): each 2048-byte pack carries 2016 bytes of a stream, and a VOBU of half a second
+/// begins with a NAV pack.
+fn packs_and_navs(stream_bytes: u64, seconds: f64) -> u64 {
     let packs = stream_bytes.saturating_mul(32) / 2016;
     // `as` saturates; seconds of a disc.
     let navs = (seconds.max(0.0) * 2.0 * 2048.0) as u64;
@@ -10507,6 +11588,24 @@ fn files_to_read(project: &Project) -> Vec<(PathBuf, AssetId)> {
     files
 }
 
+/// M6.1720: what the moment of black and silence that a build makes of `timeline`, which has nothing on it (M6.1358:
+/// 1.28 s of Dolby Digital at 128 kbit/s on each of its tracks, on one when it has none, over black), takes of the disc
+/// besides its navigation files, bytes, at most: of a title with one track, measured, a DVD's 51.9 kB (NTSC) and 56.0 (PAL),
+/// a Blu-ray Disc's in SD 36.2 kB, in HD 116 to 122 kB of MPEG-2's black (1080i) and 5.5 to 11.6 kB of H.264's; each other
+/// track its 20,480 bytes of silence, multiplexed. They were counted as nothing: a DVD with four such timelines came out
+/// 172 kB larger than its estimate, a Blu-ray Disc in SD 125 kB.
+fn empty_title_bytes(project: &Project, timeline: &disccraft_project::Timeline) -> u64 {
+    let settings = &project.settings;
+    let first = match settings.kind {
+        DiscKind::Dvd => 64 << 10,
+        DiscKind::BluRay if settings.bd_video.is_sd() => 40 << 10,
+        DiscKind::BluRay if settings.bd_codec.mpeg2(settings.bd_video) => 128 << 10,
+        DiscKind::BluRay => 16 << 10,
+    };
+    let others = u64::try_from(timeline.audio.len().saturating_sub(1)).unwrap_or(u64::MAX);
+    others.saturating_mul(24 << 10).saturating_add(first)
+}
+
 /// [`estimate`], once its files are read ([`files_to_read`]).
 fn estimate_now(project: &Project) -> Result<Estimate, DvdError> {
     let _look = OneLook::new();
@@ -10525,6 +11624,19 @@ fn estimate_now(project: &Project) -> Result<Estimate, DvdError> {
     // M6.1616: and what its rates take off for a disc that came out too large.
     let watch = fit::Watch::new();
     let mut estimate = estimate_with_probe(&counted, &held_probe(&counted, &probe))?;
+    // (M6.1694: the navigation of the empty timelines' titles too. M6.1720: and the moment each is built as.)
+    if counted.timelines.len() < project.timelines.len() {
+        let all = image_room::image_bytes(project, &held_probe(project, &probe));
+        let moments = (project.timelines.values())
+            .filter(|timeline| timeline.plays_nothing())
+            .map(|timeline| empty_title_bytes(project, timeline))
+            .fold(0, u64::saturating_add);
+        estimate.estimated_bytes = (estimate.estimated_bytes)
+            .saturating_sub(estimate.file_system_bytes)
+            .saturating_add(all)
+            .saturating_add(moments);
+        estimate.file_system_bytes = all;
+    }
     estimate.fitted_bytes = fit::Watch::taken_off();
     drop(watch);
     Ok(estimate)
@@ -10538,8 +11650,14 @@ fn estimate_now(project: &Project) -> Result<Estimate, DvdError> {
 /// does one with black after its video, joined with it ([`black_after_video`]). M6.1040: so does
 /// one whose own sound is DTS, which goes on the disc as a track does, and (M6.1107) Dolby Digital that does. Titles whose
 /// files cannot be read are left as they are.
+///
+/// M6.1726: with each of its files looked at once ([`OneLook`]): a file was asked about for each clip of it, and the Project
+/// Preview asks for the project so at each join of a title's clips, on the window's thread (at a join of a title of 1,000
+/// clips of one file, 63 to 198 ms before and 13 to 33 ms after, release builds; 0.6 to 1.0 s and 0.04 to 0.1 s on a busy
+/// computer).
 #[must_use]
 pub fn with_clip_sounds(project: &Project) -> Project {
+    let _look = OneLook::new();
     let mut out = project.clone();
     let rate = project.settings.frame_rate();
     for timeline in out.timelines.values_mut() {
@@ -10618,62 +11736,168 @@ pub(crate) fn plays_its_dts(project: &Project, asset: AssetId) -> bool {
     })
 }
 
+/// M6.1703: what the estimate counts of the SD titles of `project` (all of a DVD's) whose videos are converted at `budget`'s
+/// rate: their streams, and what multiplexing adds to them.
+fn sd_count(
+    project: &Project,
+    probe: &dyn Fn(&Path) -> Result<f64, DvdError>,
+    scan: &Scan,
+    budget: &Budget,
+) -> (u64, u64) {
+    let audio_bps = if scan.transcode_seconds > 0.0 {
+        scan.audio_bits / scan.transcode_seconds
+    } else {
+        0.0
+    };
+    // (M6.1658: the slideshows as much as their pictures take. M6.1712: with what video at a constant rate makes more.)
+    let transcode_bytes = ((scan.transcode_seconds * (f64::from(budget.video_bitrate) + audio_bps)
+        + scan.constant_more(budget))
+        / 8.0) as u64;
+    let transcode_bytes =
+        show_room::less_by(transcode_bytes, show_room::sd_shows_less(project, budget));
+    let streams = (scan.passthrough_bits / 8).saturating_add(transcode_bytes);
+    let seconds = sd_played_seconds(project, probe);
+    let mux = match project.settings.kind {
+        DiscKind::BluRay => {
+            bd_mux_bytes(streams, seconds).saturating_add(sd_sounds_more(project, probe))
+        }
+        // M6.1037: with what the packs of a DVD's sound leave empty.
+        DiscKind::Dvd => dvd_mux(
+            streams,
+            (scan.sound_bits, scan.empty_bits),
+            (seconds, dvd_vobus(project, probe)),
+            project.settings.standard,
+        ),
+    };
+    (streams, mux)
+}
+
+/// M6.1694: what the transport streams of an SD Blu-ray's SD titles take besides what [`bd_mux_bytes`] counts: what their
+/// sounds leave of their packets more than its tables count, and their clips' ends (the slideshows' too).
+fn sd_sounds_more(project: &Project, probe: &dyn Fn(&Path) -> Result<f64, DvdError>) -> u64 {
+    let timelines = project.timelines.values();
+    let titles = timelines
+        .filter(|timeline| !crate::hd_on_sd(project, timeline))
+        .map(|timeline| {
+            let seconds = timeline_play_seconds(project, timeline, probe).unwrap_or(0.0);
+            hd_budget::sd_title_more(project, timeline, seconds)
+        });
+    let shows = u64::try_from(project.slideshows.len()).unwrap_or(u64::MAX);
+    titles.fold(
+        shows.saturating_mul(hd_budget::SD_CLIP_BYTES),
+        u64::saturating_add,
+    )
+}
+
+/// M6.1703: `budget`'s rate of the titles of a DVD, or of an SD Blu-ray without HD titles (M6.1321: those have a rate of
+/// their own), or the highest below it at which the disc fits as the estimate counts it ([`sd_count`], with `extras` and the
+/// file system and navigation files, M6.1694), never below [`LOWEST_FITTED`] (where even that is too much, the Project Check
+/// says how much). The rate is fitted to 96 % of the disc with the 4 % left for what multiplexing adds ([`capacity_bits`]),
+/// and more was added: of a DVD, at a low rate, its VOBUs of 0.4 s with what their last packs leave empty (four and a half
+/// hours or more on a DVD-5 that changes as often as noise); of an SD Blu-ray, the packets of its sounds (ten hours of LPCM on
+/// a BD-25, 900 MB) and its clips' ends. What fits keeps its rate, and the videos made at it.
+fn within_estimate(
+    project: &Project,
+    probe: &dyn Fn(&Path) -> Result<f64, DvdError>,
+    extras: Extras,
+    (scan, budget): (&Scan, Budget),
+) -> Result<u32, DvdError> {
+    let hd_titles = project.settings.kind == DiscKind::BluRay
+        && project
+            .timelines
+            .values()
+            .any(|timeline| crate::hd_on_sd(project, timeline));
+    if hd_titles || scan.transcode_seconds <= 0.0 {
+        return Ok(budget.video_bitrate);
+    }
+    let capacity = project.settings.capacity.bytes();
+    let others = [
+        extras.menu_bytes,
+        extras.subtitle_bytes,
+        rom_bytes(project)?,
+    ]
+    .into_iter()
+    .chain([extras.fit_bytes, image_room::image_bytes(project, probe)])
+    .fold(0, u64::saturating_add);
+    let disc = |rate: u32| {
+        let at = Budget {
+            video_bitrate: rate,
+            ..budget
+        };
+        let (streams, mux) = sd_count(project, probe, scan, &at);
+        streams.saturating_add(mux).saturating_add(others)
+    };
+    // What a bit a second of the video takes of the disc, bytes.
+    let share = match project.settings.kind {
+        DiscKind::Dvd => VIDEO_PACK_SHARE,
+        DiscKind::BluRay => 8.0 / 184.0,
+    };
+    let per = scan.transcode_seconds / 8.0 * (1.0 + share);
+    // (1 Mbit/s.)
+    let lowest = LOWEST_FITTED as u32;
+    let mut rate = budget.video_bitrate;
+    let mut bytes = disc(rate);
+    for _ in 0..FITTING_STEPS {
+        if bytes <= capacity || rate <= lowest {
+            break;
+        }
+        // `as` saturates; bits a second.
+        let less = ((bytes.saturating_sub(capacity) as f64 / per).ceil() as u32).max(1);
+        rate = rate.saturating_sub(less).max(lowest);
+        bytes = disc(rate);
+    }
+    Ok(rate)
+}
+
+/// M6.1703: the most times [`within_estimate`] lowers the rate by what the disc is over (what the slideshows take does not go
+/// with the rate alone: once is nearly always enough).
+const FITTING_STEPS: usize = 8;
+
 /// [`estimate`] with the media durations from `probe`.
 fn estimate_with_probe(
     project: &Project,
     probe: &dyn Fn(&Path) -> Result<f64, DvdError>,
 ) -> Result<Estimate, DvdError> {
     let rom_bytes = rom_bytes(project)?;
+    // M6.1694: with the file system and the navigation files.
+    let file_system_bytes = image_room::image_bytes(project, probe);
     let hd = hd_budget::hd_budget_with_probe(project, probe)?;
     // A Blu-ray in HD encodes every title's video at the HD bitrate, whatever the sources are.
     if let Some(hd) = hd.as_ref().filter(|_| project.settings.bd_encodes_titles()) {
         // M6.1658: the slideshows as much as their pictures take (M6.1662: the packets of what they take more too).
         let less = show_room::hd_shows_less(project, hd);
         let packets = i64::try_from(hd_budget::packets_of(less.unsigned_abs())).unwrap_or(i64::MAX);
-        let shows_less = if less < 0 { -packets } else { packets };
+        // (M6.1694: and their transport streams' tables and pictures as they come out.)
+        let shows_less = if less < 0 { -packets } else { packets }.saturating_sub(hd.titles_more());
         return Ok(Estimate {
             capacity_bytes: project.settings.capacity.bytes(),
             passthrough_bytes: (hd.passthrough_bits / 8.0) as u64,
             transcode_seconds: hd.video_seconds,
             video_bitrate: hd.target_kbps.saturating_mul(1000),
             estimated_bytes: show_room::less_by(hd.estimated_bytes(), shows_less)
-                .saturating_add(rom_bytes),
+                .saturating_add(rom_bytes)
+                .saturating_add(file_system_bytes),
             menu_bytes: hd.extras.menu_bytes,
             subtitle_bytes: hd.extras.subtitle_bytes,
             mux_bytes: 0,
             rom_bytes,
+            file_system_bytes,
             timelines: hd
                 .timelines
                 .iter()
                 .map(|(id, seconds, other_bits, wrap)| {
-                    (*id, hd.timeline_bytes(*seconds, *other_bits, *wrap))
+                    let bytes = hd.timeline_bytes(*seconds, *other_bits, *wrap);
+                    (*id, show_room::less_by(bytes, -hd.timeline_more(*id)))
                 })
                 .collect(),
             layers: None,
             fitted_bytes: 0,
+            hd_on_sd_bitrate: 0,
         });
     }
     let scan = scan_project(project, probe)?;
     let budget = budget_with_probe(project, probe)?;
-    let audio_bps = if scan.transcode_seconds > 0.0 {
-        scan.audio_bits / scan.transcode_seconds
-    } else {
-        0.0
-    };
-    // (M6.1658: the slideshows as much as their pictures take.)
-    let transcode_bytes =
-        (scan.transcode_seconds * (f64::from(budget.video_bitrate) + audio_bps) / 8.0) as u64;
-    let transcode_bytes =
-        show_room::less_by(transcode_bytes, show_room::sd_shows_less(project, &budget));
-    // M6.1037: with what the packs of a DVD's sound leave empty.
-    let mux = |streams: u64, seconds: f64, empty_bits: f64| match project.settings.kind {
-        DiscKind::BluRay => bd_mux_bytes(streams, seconds),
-        DiscKind::Dvd => {
-            // `as` saturates; bytes of a disc.
-            let empty = (empty_bits / 8.0) as u64;
-            mux_bytes(streams.saturating_add(empty), seconds).saturating_add(empty)
-        }
-    };
+    let (streams, mux) = sd_count(project, probe, &scan, &budget);
     // M6.1321: and the HD titles of an SD Blu-ray, at their HD rate.
     let mut timelines = Vec::with_capacity(project.timelines.len());
     for timeline in project.timelines.values() {
@@ -10681,47 +11905,91 @@ fn estimate_with_probe(
             let found = hd.timelines.iter().find(|(id, ..)| *id == timeline.id);
             found.map(|found| (hd, found))
         }) {
-            timelines.push((timeline.id, hd.timeline_bytes(*seconds, *other_bits, *wrap)));
+            let bytes = hd.timeline_bytes(*seconds, *other_bits, *wrap);
+            timelines.push((
+                timeline.id,
+                show_room::less_by(bytes, -hd.timeline_more(timeline.id)),
+            ));
             continue;
         }
         let mut one = Scan::default();
         scan_timeline(project, timeline, probe, &mut one)?;
-        let transcoded =
-            (one.transcode_seconds * f64::from(budget.video_bitrate) + one.audio_bits) / 8.0;
+        // (M6.1720: the video at a rate of its own at what the disc's sound leaves it.)
+        one.own_at_most(budget.max_average);
+        // (M6.1712: with what video at a constant rate makes more.)
+        let transcoded = (one.transcode_seconds * f64::from(budget.video_bitrate)
+            + one.constant_more(&budget)
+            + one.audio_bits)
+            / 8.0;
         let streams = (one.passthrough_bits / 8).saturating_add(transcoded as u64);
-        // M6.498: with what multiplexing adds to them.
+        // M6.498: with what multiplexing adds to them (as [`sd_count`] counts it).
         let seconds = timeline_play_seconds(project, timeline, probe).unwrap_or(0.0);
-        let mux = mux(streams, seconds, one.empty_bits);
+        let mux = match project.settings.kind {
+            DiscKind::BluRay => bd_mux_bytes(streams, seconds)
+                .saturating_add(hd_budget::sd_title_more(project, timeline, seconds)),
+            DiscKind::Dvd => dvd_mux(
+                streams,
+                (one.sound_bits, one.empty_bits),
+                (seconds, timeline_vobus(project, timeline, probe)),
+                project.settings.standard,
+            ),
+        };
         timelines.push((timeline.id, streams.saturating_add(mux)));
     }
-    let streams = (scan.passthrough_bits / 8).saturating_add(transcode_bytes);
-    let mux = mux(streams, sd_played_seconds(project, probe), scan.empty_bits);
     let extras = Extras::of(project, probe);
-    let hd_titles = hd.as_ref().map_or(0, hd_budget::HdBudget::titles_bytes);
+    let hd_titles = hd.as_ref().map_or(0, |hd| {
+        show_room::less_by(hd.titles_bytes(), -hd.titles_more())
+    });
     let estimated_bytes = [
         mux,
         extras.menu_bytes,
         extras.subtitle_bytes,
         rom_bytes,
         hd_titles,
+        file_system_bytes,
     ]
     .into_iter()
     .fold(streams, u64::saturating_add);
+    // (M6.1694: the file system and the navigation files on layer 0, with the menus: they are at the disc's start, and each
+    // title set's before it.)
     let layers = layer_estimate(
         (project, &budget, probe),
         &timelines,
-        (extras.menu_bytes, estimated_bytes),
+        (
+            extras.menu_bytes.saturating_add(file_system_bytes),
+            estimated_bytes,
+        ),
     );
+    // M6.1712: and the titles of an SD Blu-ray in another format, at the rates they are encoded at.
+    let ((hd_seconds, hd_bits), hd_kept) = hd.as_ref().map_or(((0.0, 0.0), 0), |hd| {
+        // `as` saturates; bytes of a disc.
+        (
+            hd.encoded_seconds_and_bits(project),
+            (hd.passthrough_bits / 8.0) as u64,
+        )
+    });
+    let hd_on_sd_bitrate = hd
+        .as_ref()
+        .filter(|_| hd_seconds > 0.0)
+        .map_or(0, |hd| hd.target_kbps.saturating_mul(1000));
+    // (Their rate on the average, of the seconds of each: one rate where they have one. `as` saturates.)
+    let hd_rate = (hd_bits / hd_seconds.max(f64::MIN_POSITIVE)).round() as u32;
     Ok(Estimate {
         capacity_bytes: project.settings.capacity.bytes(),
-        passthrough_bytes: scan.passthrough_bits / 8,
-        transcode_seconds: scan.transcode_seconds,
-        video_bitrate: budget.video_bitrate,
+        passthrough_bytes: (scan.passthrough_bits / 8).saturating_add(hd_kept),
+        transcode_seconds: scan.transcode_seconds + hd_seconds,
+        video_bitrate: if scan.transcode_seconds > 0.0 || hd_on_sd_bitrate == 0 {
+            budget.video_bitrate
+        } else {
+            hd_rate
+        },
+        hd_on_sd_bitrate,
         estimated_bytes,
         menu_bytes: extras.menu_bytes,
         subtitle_bytes: extras.subtitle_bytes,
         mux_bytes: mux,
         rom_bytes,
+        file_system_bytes,
         timelines,
         layers,
         fitted_bytes: 0,
@@ -10803,8 +12071,17 @@ pub fn transcode_status(
     cache_dir: Option<&Path>,
 ) -> std::collections::BTreeMap<AssetId, TranscodeStatus> {
     let _look = OneLook::new();
+    // M6.1717: what is found of the clips that play each file found once for all the assets (each went through all the
+    // timelines: the status of 3,000 videos, each in a title of its own, took 166 s in a test build).
+    let _same = ProjectLook::new(project);
     // The video cache key depends on the bitrate budget of the whole project; without it nothing is "cached".
-    let budget = cache_dir.and_then(|_| budget(project).ok());
+    // (M6.1722: worked out when a status asks for it.)
+    let rates = std::cell::OnceCell::new();
+    let budget = || {
+        rates
+            .get_or_init(|| cache_dir.and_then(|_| budget(project).ok()))
+            .as_ref()
+    };
     project
         .assets
         .values()
@@ -10812,7 +12089,10 @@ pub fn transcode_status(
             let media = asset.media_file();
             let path: &Path = &media;
             let status = match asset.kind {
-                AssetKind::Video => video_status(project, path, cache_dir, budget.as_ref()),
+                AssetKind::Video => {
+                    let encoded = crate::encodes_asset(project, asset.id);
+                    video_status(project, (path, encoded), cache_dir, &budget)
+                }
                 // 24-bit / 96 kHz PCM is a DVD's LPCM as it is.
                 AssetKind::Audio
                     if wav_is_fine_lpcm(path, project.settings.kind).is_some()
@@ -10823,7 +12103,7 @@ pub fn transcode_status(
                 AssetKind::Audio => match audio_status(project, path, cache_dir) {
                     // M6.1658: a sound that only slideshows play is made into each show's own.
                     TranscodeStatus::Untranscoded => {
-                        shows_sound_status(project, asset.id, cache_dir, budget.as_ref())
+                        shows_sound_status(project, asset.id, cache_dir, budget())
                             .unwrap_or(TranscodeStatus::Untranscoded)
                     }
                     status => status,
@@ -10887,12 +12167,16 @@ fn taken_out(path: &Path, standard: VideoStandard, cache_dir: &Path) -> bool {
         || (closed && crate::open_start::closed_copy_in_cache(path, cache_dir))
 }
 
-/// Status of a video asset: passthrough, or the cached `<key>.m2v` with its `.ok` marker.
-fn video_status(
+/// Status of a video asset: passthrough, or the cached `<key>.m2v` with its `.ok` marker (M6.1713: of each conversion the
+/// build makes of it, [`conversions_of`]). M6.1722: of one whose titles a Blu-ray encodes itself (`encoded`,
+/// [`crate::encodes_asset`]), whether it goes on the disc as it is, else [`TranscodeStatus::Untranscoded`]: that build makes
+/// no MPEG-2 of it, and what its cache has of the titles is looked for by the Blu-ray's own status
+/// (`disccraft_build::transcode_states`). The key of its MPEG-2 was made all the same, of each video.
+fn video_status<'a>(
     project: &Project,
-    path: &Path,
+    (path, encoded): (&Path, bool),
     cache_dir: Option<&Path>,
-    budget: Option<&Budget>,
+    budget: &dyn Fn() -> Option<&'a Budget>,
 ) -> TranscodeStatus {
     if passes_through(project, path) {
         return TranscodeStatus::Unneeded;
@@ -10906,14 +12190,120 @@ fn video_status(
     if fits && !transcode_forced(project, path) {
         return TranscodeStatus::Unneeded;
     }
-    let cached = cache_dir
-        .zip(budget)
-        .and_then(|(dir, budget)| cached_m2v(project, path, dir, budget))
-        .is_some();
+    if encoded {
+        return TranscodeStatus::Untranscoded;
+    }
+    // M6.1713: every conversion the build makes of it, as each timeline converts it (a video in no title as before).
+    let cached = cache_dir.zip(budget()).is_some_and(|(dir, budget)| {
+        let made = conversions_of(project, path, budget);
+        match made.is_empty() {
+            true => cached_m2v(project, path, dir, budget).is_some(),
+            false => made.iter().all(|made| cached(dir, &made.key, "m2v")),
+        }
+    });
     if cached {
         TranscodeStatus::Transcoded
     } else {
         TranscodeStatus::Untranscoded
+    }
+}
+
+/// M6.1713: one conversion a DVD's build (or an SD Blu-ray's of its titles in MPEG-2) makes of a video ([`conversions_of`]).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct Conversion {
+    /// Its cache key ([`cache_key`]): its `<key>.m2v`.
+    pub(crate) key: String,
+    /// Its 16:9 (else 4:3), as its timeline's.
+    pub(crate) wide: bool,
+    /// The bit rate it is made at, bit/s.
+    pub(crate) rate: u32,
+}
+
+/// M6.1713: the conversions a DVD's build (or an SD Blu-ray's of its titles in MPEG-2) makes of the video at `path` with the
+/// rates of `budget`, each once, as each timeline that plays it converts it ([`prepare_title_video`]): at its 16:9 or 4:3,
+/// and a clip of a timeline of several at its own transcode setting's rate, else the timeline's first video's
+/// ([`joined_clips`]); of a DVD's timeline with parental chapters, also as it is converted with the videos in their place
+/// ([`crate::parental::extended_timeline`]). None of a video that goes on the disc as it is. The transcode status, the
+/// room a build asks for and Revert to Original took the first timeline's 16:9 or 4:3 alone, at the disc's rate: of a video
+/// that two titles play at 4:3 and 16:9, it was "Transcoded" with the one conversion in the cache, and the room was asked
+/// for one; of a clip of a timeline of several whose first video has a rate of its own, it stayed "Untranscoded" after the
+/// build, and its room was asked for at each build.
+pub(crate) fn conversions_of(project: &Project, path: &Path, budget: &Budget) -> Vec<Conversion> {
+    let mut made = std::collections::BTreeSet::new();
+    if passes_through(project, path) {
+        return Vec::new();
+    }
+    let gop_starts = asset_gop_starts(project, path);
+    let mut add = |timeline: &Timeline, budget: &Budget| {
+        let wide = timeline.wide(&project.settings);
+        if let Ok(key) = cache_key(project, path, budget, (wide, &gop_starts)) {
+            let _ = made.insert(Conversion {
+                key,
+                wide,
+                rate: budget.video_bitrate,
+            });
+        }
+    };
+    // M6.1717: of the timelines that play it, while the project is looked at as a whole (each asset's status went through
+    // every timeline: 1,000 videos of a title each took 15 s of the 30 the status took, in a test build).
+    let playing = crate::project_look::plays_of(project).map(|plays| plays.timelines(path));
+    if playing.is_none() {
+        crate::project_look::walked();
+    }
+    let timelines = project.timelines.values();
+    for timeline in timelines.filter(|timeline| {
+        playing
+            .as_ref()
+            .is_none_or(|playing| playing.contains(&timeline.id))
+    }) {
+        if crate::encodes_title(project, timeline) {
+            continue;
+        }
+        conversions_in(project, timeline, (path, budget), &mut add);
+        let Some(extended) = crate::parental::with_alternatives(project, timeline) else {
+            continue;
+        };
+        // (Each alternative as a title of its own, then with the title's video, as the build makes them.)
+        for parental in &timeline.parental_chapters {
+            conversions_in(
+                project,
+                &alone_of(timeline, parental.alternative),
+                (path, budget),
+                &mut add,
+            );
+        }
+        conversions_in(project, &extended, (path, budget), &mut add);
+    }
+    made.into_iter().collect()
+}
+
+/// `timeline` with `video` alone in it, as [`joined_clips`] converts a clip of several.
+fn alone_of(timeline: &Timeline, video: AssetId) -> Timeline {
+    let mut one = timeline.clone();
+    one.video = video;
+    one.more_video.clear();
+    one.video_trims.clear();
+    one.video_gaps.clear();
+    one
+}
+
+/// [`conversions_of`] `path` that [`prepare_title_video`] makes of `timeline` with `budget` (`outer`), each given to `add`
+/// with its timeline and rates.
+fn conversions_in(
+    project: &Project,
+    timeline: &Timeline,
+    (path, outer): (&Path, &Budget),
+    add: &mut dyn FnMut(&Timeline, &Budget),
+) {
+    let budget = timeline_budget(project, timeline, outer);
+    if is_joined(timeline) {
+        for video in timeline.videos() {
+            if asset_path(project, video).is_ok_and(|source| source.as_ref() == path) {
+                conversions_in(project, &alone_of(timeline, video), (path, &budget), add);
+            }
+        }
+    } else if asset_path(project, timeline.video).is_ok_and(|source| source.as_ref() == path) {
+        add(timeline, &budget);
     }
 }
 
@@ -10931,18 +12321,37 @@ fn cached_m2v(project: &Project, path: &Path, dir: &Path, budget: &Budget) -> Op
     cached(dir, &key, "m2v").then(|| dir.join(format!("{key}.m2v")))
 }
 
-/// M6.572: the disc's SD video of video asset `asset` (the whole file, from its start, as the disc encodes it) in the
-/// build's transcode cache `cache_dir`, for the Project Preview to show the disc's picture: `None` when it is not
-/// transcoded yet, or goes on the disc as it is (then its own file is the disc's picture).
+/// M6.572: the disc's SD video of clip `clip` of timeline `timeline` (the whole of its file, from its start, as the disc
+/// encodes it) in the build's transcode cache `cache_dir`, for the Project Preview to show the disc's picture: `None` when
+/// it is not transcoded yet, or goes on the disc as it is (then its own file is the disc's picture).
+/// M6.1716: the conversion that the build makes of it for that title ([`prepare_title_video`]): at the timeline's 16:9 or
+/// 4:3, and a clip of a timeline of several at the rate of its own transcode setting, else of the timeline's first video's
+/// ([`joined_clips`]). It was the one of the first timeline's 16:9 or 4:3 at the disc's rate: a 16:9 title of a video that
+/// a 4:3 title plays too showed the 4:3 conversion, and a clip converted at its timeline's rate showed the footage, or the
+/// conversion another title plays.
 #[must_use]
-pub fn transcoded_video(project: &Project, cache_dir: &Path, asset: AssetId) -> Option<PathBuf> {
+pub fn transcoded_video(
+    project: &Project,
+    cache_dir: &Path,
+    (timeline, clip): (TimelineId, usize),
+) -> Option<PathBuf> {
+    let timeline = project.timeline(timeline)?;
+    let asset = *timeline.videos().get(clip)?;
     let media = project.assets.get(&asset)?.media_file();
     let path: &Path = &media;
     if passes_through(project, path) {
         return None;
     }
     let budget = budget(project).ok()?;
-    cached_m2v(project, path, cache_dir, &budget)
+    let rates = timeline_budget(project, timeline, &budget);
+    let rates = match is_joined(timeline) {
+        true => timeline_budget(project, &alone_of(timeline, asset), &rates),
+        false => rates,
+    };
+    let gop_starts = asset_gop_starts(project, path);
+    let wide = timeline.wide(&project.settings);
+    let key = cache_key(project, path, &rates, (wide, &gop_starts)).ok()?;
+    cached(cache_dir, &key, "m2v").then(|| cache_dir.join(format!("{key}.m2v")))
 }
 
 /// The video assets the build would convert whose pictures are known not to decode (a codec form the decoder does
@@ -10962,7 +12371,7 @@ pub fn undecodable_videos(project: &Project) -> Vec<(AssetId, String)> {
         }
         let media = asset.media_file();
         let path: &Path = &media;
-        if video_status(project, path, None, None) == TranscodeStatus::Untranscoded
+        if video_status(project, (path, false), None, &|| None) == TranscodeStatus::Untranscoded
             && disccraft_transcode::picture_decodes(path) == Some(false)
         {
             found.push((asset.id, asset.name.clone()));
@@ -10983,30 +12392,46 @@ pub fn revert_transcodes(
     cache_dir: &Path,
     asset: AssetId,
 ) -> Result<usize, DvdError> {
-    let Some(found) = project.assets.get(&asset) else {
-        return Err(DvdError::Invalid("asset does not exist".to_string()));
-    };
-    let media = found.media_file();
-    let path: &Path = &media;
+    revert_transcodes_of(project, cache_dir, &[asset])
+}
+
+/// M6.1722: [`revert_transcodes`] of each of `assets`, with the project's rates worked out once (Encore's Revert to Original
+/// of the assets chosen): each went through the whole project for them.
+///
+/// # Errors
+///
+/// When an asset does not exist or the cache folder cannot be read.
+pub fn revert_transcodes_of(
+    project: &Project,
+    cache_dir: &Path,
+    assets: &[AssetId],
+) -> Result<usize, DvdError> {
+    let mut all = Vec::new();
+    for asset in assets {
+        let Some(found) = project.assets.get(asset) else {
+            return Err(DvdError::Invalid("asset does not exist".to_string()));
+        };
+        all.push(found);
+    }
     if !cache_dir.is_dir() {
         return Ok(0);
     }
+    let _look = OneLook::new();
+    let _same = ProjectLook::new(project);
+    let rates = std::cell::OnceCell::new();
     // The names of its cache files start with its keys: the sound's, and the video's for the project's budget.
     let mut keys = Vec::new();
-    if let Ok(key) = audio_cache_key(path) {
-        keys.push(key);
-    }
-    if found.kind == AssetKind::Video
-        && let Ok(budget) = budget(project)
-    {
-        let gop_starts = asset_gop_starts(project, path);
-        let wide = asset_wide(project, path);
-        if let Ok(key) = cache_key(project, path, &budget, (wide, &gop_starts)) {
+    for found in all {
+        let media = found.media_file();
+        let path: &Path = &media;
+        if let Ok(key) = audio_cache_key(path) {
             keys.push(key);
         }
-        // M6.756: and one-pass VBR's scan of it (made again with the transcode).
-        if let Ok(key) = scan_key(project, path, (wide, &gop_starts)) {
-            keys.push(key);
+        if found.kind != AssetKind::Video {
+            continue;
+        }
+        if let Some(budget) = rates.get_or_init(|| budget(project).ok()).as_ref() {
+            video_keys(project, path, budget, &mut keys);
         }
     }
     let mut removed = 0usize;
@@ -11024,6 +12449,32 @@ pub fn revert_transcodes(
         }
     }
     Ok(removed)
+}
+
+/// The keys of what [`revert_transcodes`] takes out of the cache of the video at `path`, at the rates of `budget`: its
+/// conversion and its scan, each title's.
+fn video_keys(project: &Project, path: &Path, budget: &Budget, keys: &mut Vec<String>) {
+    let gop_starts = asset_gop_starts(project, path);
+    let wide = asset_wide(project, path);
+    if let Ok(key) = cache_key(project, path, budget, (wide, &gop_starts)) {
+        keys.push(key);
+    }
+    // M6.1713: and each conversion the build makes of it (another title's 16:9 or 4:3, a clip's at its timeline's
+    // rate): those of the first timeline alone went, and the others' stayed.
+    let made = conversions_of(project, path, budget);
+    let mut wides = vec![wide];
+    for made in made {
+        wides.push(made.wide);
+        keys.push(made.key);
+    }
+    wides.sort_unstable();
+    wides.dedup();
+    // M6.756: and one-pass VBR's scan of it (made again with the transcode).
+    for wide in wides {
+        if let Ok(key) = scan_key(project, path, (wide, &gop_starts)) {
+            keys.push(key);
+        }
+    }
 }
 
 /// Status of an audio asset: AC-3 and DTS (M6.1107: inside an MKV, an MP4 or a WAV too) and WAV are used as is, anything else

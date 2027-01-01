@@ -4515,6 +4515,7 @@ version = "0.1.0"
 dependencies = [
  "disccraft-bd",
  "disccraft-bdmv",
+ "disccraft-check",
  "disccraft-ddp",
  "disccraft-dvd",
  "disccraft-ifo",

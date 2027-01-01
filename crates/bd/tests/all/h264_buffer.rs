@@ -400,7 +400,7 @@ fn clips_encoded_differently_have_one_buffer() {
 
 /// M6.1028: an encode in the cache from before M6.1027 with pictures a player gets late (here, they were made larger with
 /// zeros) is put right when the disc is built, and says its buffer then: only the groups of pictures that were too large
-/// are encoded again.
+/// are encoded again. (M6.1709: of one within its rate; one over it is encoded again from its start.)
 #[test]
 fn a_late_encode_in_the_cache_is_put_right() {
     let Some(ffmpeg) = ffmpeg() else {
@@ -456,6 +456,10 @@ fn a_late_encode_in_the_cache_is_put_right() {
     }
     std::fs::write(&es, &late).unwrap();
     write_h264_index(&index, &places).unwrap();
+    // (M6.1709: marked as this version marks its own that came out over its rate all the same, as the zeros make it: an
+    // earlier version's over its rate is encoded again from its start.)
+    std::fs::write(es.with_extension("made-over"), b"").unwrap();
+    let before = files();
 
     let again = build("again");
     assert_eq!(again.len(), FRAMES);

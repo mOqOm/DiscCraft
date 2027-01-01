@@ -167,10 +167,10 @@ impl BuildJob {
 /// updated, and one that reached 1 taken off. (M6.1671: a step encoded again to keep to its bit rate is the same step,
 /// told as being encoded again.)
 fn note_step(steps: &mut Vec<(String, f32, Instant)>, step: &str, fraction: f32, now: Instant) {
-    let (name, _) = step_again(step);
+    let (name, _) = step_of(step);
     let found = steps
         .iter()
-        .position(|(known, _, _)| step_again(known).0 == name);
+        .position(|(known, _, _)| step_of(known).0 == name);
     match (found, fraction >= 1.0) {
         (Some(index), true) => {
             let _ = steps.remove(index);
@@ -202,6 +202,8 @@ pub(crate) struct Usage {
     pub(crate) subtitle_bytes: u64,
     /// M6.498: what multiplexing adds to the streams (part of `estimated_bytes`).
     pub(crate) mux_bytes: u64,
+    /// M6.1694: what the file system and the navigation files take (part of `estimated_bytes`).
+    pub(crate) file_system_bytes: u64,
     /// M6.498: a DVD9's layers at a manual layer break: (layer 0, the most layer 0 holds, layer 1), in bytes.
     pub(crate) layers: Option<(u64, u64, u64)>,
     /// M6.1357: about what each clip of each timeline takes, by the timeline's id (the Encoded of a clip's sheet).
@@ -369,6 +371,7 @@ pub(crate) fn parse_usage(value: &Value) -> Option<Usage> {
         menu_bytes: get_u64(object, &["menuBytes"]).unwrap_or(0),
         subtitle_bytes: get_u64(object, &["subtitleBytes"]).unwrap_or(0),
         mux_bytes: get_u64(object, &["muxBytes"]).unwrap_or(0),
+        file_system_bytes: get_u64(object, &["fileSystemBytes"]).unwrap_or(0),
         layers,
         clips,
         fitted_bytes: get_u64(object, &["fittedBytes"]).unwrap_or(0),
@@ -444,29 +447,44 @@ pub(crate) fn percent_text(fraction: f32) -> String {
 }
 
 /// The words for a step a build reports: writing the image, or transcoding a medium (its name), or (M6.1671)
-/// transcoding it again because it came out over its bit rate.
+/// transcoding it again because it came out over its bit rate, or (M6.1739) reading it.
 pub(crate) fn step_text(step: &str) -> String {
     if step == STEP_IMAGE {
         tl!("Writing the disc image").to_owned()
     } else if step == disccraft_build::STEP_FILES {
         tl!("Taking out the disc image's files").to_owned()
     } else {
-        match step_again(step) {
-            (name, true) => tlf!(
+        match step_of(step) {
+            (name, StepIs::Again) => tlf!(
                 "Transcoding {name} again to keep to its bit rate",
                 name = name
             ),
-            (name, false) => tlf!("Transcoding {name}", name = name),
+            (name, StepIs::Read) => tlf!("Reading {name}…", name = name),
+            (name, StepIs::Transcoded) => tlf!("Transcoding {name}", name = name),
         }
     }
 }
 
-/// M6.1671: `step`'s name, and whether it says it is transcoded again to keep to its bit rate
-/// ([`disccraft_build::STEP_AGAIN`] after the name).
-fn step_again(step: &str) -> (&str, bool) {
-    match step.strip_suffix(disccraft_build::STEP_AGAIN) {
-        Some(name) => (name, true),
-        None => (step, false),
+/// What a step a build reports is of the medium it names ([`step_of`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StepIs {
+    /// Transcoded.
+    Transcoded,
+    /// M6.1671: transcoded again to keep to its bit rate ([`disccraft_build::STEP_AGAIN`] after the name).
+    Again,
+    /// M6.1739: read (H.264 that goes on a Blu-ray as it is, for its HRD messages: [`disccraft_build::STEP_READ`] after the
+    /// name). The progress stood still while it was, a minute or more for a long recording on a hard disk.
+    Read,
+}
+
+/// `step`'s name, and what it says is done with it ([`StepIs`]): one step whatever it is.
+fn step_of(step: &str) -> (&str, StepIs) {
+    if let Some(name) = step.strip_suffix(disccraft_build::STEP_AGAIN) {
+        (name, StepIs::Again)
+    } else if let Some(name) = step.strip_suffix(disccraft_build::STEP_READ) {
+        (name, StepIs::Read)
+    } else {
+        (step, StepIs::Transcoded)
     }
 }
 
@@ -1153,12 +1171,18 @@ impl DiscCraftApp {
             self.status = tl!("The destination path is not valid.").to_string();
             return;
         };
-        self.status =
-            match disccraft_build::revert_to_original(&self.session.project, &options, asset) {
-                Ok(_) => tl!("Reverted to the original").to_string(),
-                Err(error) => error,
-            };
-        self.transcode_dirty = true;
+        // M6.1718: once what is worked out of the project's videos on threads of their own is known (the window goes on):
+        // the transcodes are found by the rates of the titles, which depend on it (a Matroska file's video, read through
+        // for its bytes and frames). Without it, the window's thread would take the rates as they are without it and look
+        // for the asset's transcodes under other names, leaving them in the cache.
+        self.after_looking(move |app| {
+            app.status =
+                match disccraft_build::revert_to_original(&app.session.project, &options, asset) {
+                    Ok(_) => tl!("Reverted to the original").to_string(),
+                    Err(error) => error,
+                };
+            app.transcode_dirty = true;
+        });
     }
 
     /// Whether `asset` is a video (what Locate Transcoded File applies to).
@@ -1280,15 +1304,17 @@ impl DiscCraftApp {
         }
         let time = elapsed_text(self.transcode_job.elapsed_seconds());
         self.status = match self.transcode_job.current_progress() {
-            Some((step, fraction)) => match step_again(&step) {
+            Some((step, fraction)) => match step_of(&step) {
                 // M6.1671: made again because it came out over its bit rate.
-                (name, true) => tlf!(
+                (name, StepIs::Again) => tlf!(
                     "Transcoding {step} again to keep to its bit rate: {percent}% ({time})",
                     step = name,
                     percent = (fraction * 100.0).round() as u32,
                     time = time
                 ),
-                (name, false) => tlf!(
+                // M6.1739: read for its HRD messages.
+                (name, StepIs::Read) => tlf!("Reading {name}…", name = name),
+                (name, StepIs::Transcoded) => tlf!(
                     "Transcoding {step}: {percent}% ({time})",
                     step = name,
                     percent = (fraction * 100.0).round() as u32,
@@ -1433,6 +1459,32 @@ mod step_tests {
         );
         note_step(&mut steps, "HD: movie", 1.0, now);
         assert_eq!(names(&steps), [("HD: other".to_owned(), 0.2)]);
+    }
+
+    /// M6.1739: a medium read for its HRD messages after it was taken out of its file (H.264 that goes on a Blu-ray as it is)
+    /// is a step that says so ("Reading …"), one bar with the step of its file, and goes when it reaches 1. The bar of its
+    /// file went at the end of its taking out, and nothing moved while it was read (a minute or more of a long recording on a
+    /// hard disk).
+    #[test]
+    fn a_step_read_is_one_step_that_says_so() {
+        let now = Instant::now();
+        let read = format!("HD: movie{}", disccraft_build::STEP_READ);
+        let mut steps = Vec::new();
+        note_step(&mut steps, "HD: movie", 0.5, now);
+        note_step(&mut steps, &read, 0.25, now);
+        let names = |steps: &Vec<(String, f32, Instant)>| -> Vec<(String, f32)> {
+            steps
+                .iter()
+                .map(|(name, fraction, _)| (name.clone(), *fraction))
+                .collect()
+        };
+        assert_eq!(names(&steps), [(read.clone(), 0.25)]);
+        assert_eq!(
+            step_text(&read),
+            tlf!("Reading {name}…", name = "HD: movie")
+        );
+        note_step(&mut steps, &read, 1.0, now);
+        assert_eq!(names(&steps), []);
     }
 
     /// M6.497: the steps that run side by side are kept in the order they began, updated as they go, and let go

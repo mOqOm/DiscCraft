@@ -37,6 +37,9 @@ thread_local! {
     /// M6.1635: nothing is made ready ahead in the preview on this thread (a test's): what comes after a title starts when the
     /// title has ended, as on a computer that did not get to it in time.
     pub(crate) static NOTHING_READY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// M6.1726: how many times the preview asked on this thread for the disc's video of a clip
+    /// ([`disccraft_build::disc_video`]).
+    pub(crate) static DISC_VIDEOS_ASKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// プレビューで再生しているタイトル。
@@ -88,6 +91,9 @@ pub(crate) struct PreviewPlayback {
     next: Option<NextUp>,
     /// The project's revision that `next` was made ready for.
     revision: u64,
+    /// M6.1726: how many times `next` was made ready again once what it was made from was known ([`NextUp::provisional`]);
+    /// M6.1733: up to [`MOST_MADE_AGAIN`].
+    made_again: u8,
     /// M6.1621: whether it was paused (its `player` let go, the picture kept): when it is not any more, it plays on from there.
     paused: bool,
     /// Whether it was made ready before it played.
@@ -119,9 +125,30 @@ pub(crate) struct NextUp {
     show: Option<(Player, PlayerAudio)>,
     /// A rendered motion menu.
     pub(crate) menu: Option<Box<MotionPlay>>,
+    /// M6.1726: it was made with an answer that was not waited for ([`disccraft_build::NoWait`]): of a file still being
+    /// read on a thread of its own, which the rates of the disc's titles depend on, and so which conversion plays.
+    provisional: bool,
+    /// M6.1733: when it is [`Self::provisional`], the files of the project that were still looked at on threads of their own
+    /// then ([`disccraft_build::file_still_looked_at`]): it is made ready again once they are known.
+    waits_on: Vec<PathBuf>,
+    /// M6.1726: the disc's video of the clip of a title it plays, as found when it was made ready: what starts it at the join
+    /// takes it as it is ([`DiscVideoFound`]).
+    found: Option<DiscVideoFound>,
 }
 
 impl NextUp {
+    /// M6.1733: whether what it was made from, when it was [`Self::provisional`], is known now: the files of the project that
+    /// were looked at then are not any more (or, when none of them were, nothing is: one of another file).
+    fn known_now(&self) -> bool {
+        if self.waits_on.is_empty() {
+            return !disccraft_build::any_still_looked_at();
+        }
+        !self
+            .waits_on
+            .iter()
+            .any(|path| disccraft_build::file_still_looked_at(path))
+    }
+
     /// A motion menu.
     pub(crate) fn of_menu(menu: MotionPlay) -> Self {
         Self {
@@ -157,6 +184,27 @@ pub(crate) struct Before {
 /// M6.1628: how long at most the output of what played is kept after that, for the end of its sound to be heard, when nothing comes
 /// after it: far longer than an output says it takes to play what it takes (a second at most), for one that stopped taking.
 pub(crate) const HEARD_OUT_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// M6.1733: how many times what comes next is made ready again for a stretch, once what it was made from is known
+/// ([`NextUp::provisional`]): enough for a file read again (changed meanwhile), not for an answer that is not waited for again and
+/// again.
+const MOST_MADE_AGAIN: u8 = 3;
+
+/// M6.1733: the media files of `project` still looked at on threads of their own ([`disccraft_build::file_still_looked_at`]), each
+/// once (none when nothing is: the system is not asked about the files then).
+fn looked_at_in(project: &Project) -> Vec<PathBuf> {
+    if !disccraft_build::any_still_looked_at() {
+        return Vec::new();
+    }
+    let _look = disccraft_engine::OneLook::new();
+    let mut seen = std::collections::HashSet::new();
+    project
+        .assets
+        .values()
+        .map(|asset| asset.media_file().into_owned())
+        .filter(|path| seen.insert(path.clone()) && disccraft_build::file_still_looked_at(path))
+        .collect()
+}
 
 impl Before {
     pub(crate) fn new(ended: Ended, next: NextUp) -> Self {
@@ -208,6 +256,17 @@ enum TitlePlay {
     Nothing,
 }
 
+/// M6.1726: the disc's video of a clip as the preview found it ([`disccraft_build::disc_video`]): of which clip (its timeline,
+/// and its place there), with which cache, at which edit of which document (the session's). What starts a clip that was made
+/// ready to come next takes the one found then: it was asked for again at the join, on the window's thread (13 to 33 ms for a
+/// title of 1,000 clips of one file, release builds, once [`disccraft_dvd::with_clip_sounds`] looked at a file once; 0.04 to
+/// 0.1 s on a busy computer). A conversion made in between (a few seconds) is played from the clip after.
+#[derive(Clone, Debug, PartialEq)]
+struct DiscVideoFound {
+    of: (TimelineId, usize, Option<PathBuf>, (u64, u64)),
+    video: Option<(PathBuf, disccraft_build::DiscVideoStart)>,
+}
+
 /// A stretch of the timeline of a title, or of a chapter playlist.
 struct TimelinePlay {
     id: TimelineId,
@@ -222,6 +281,8 @@ struct TimelinePlay {
     disc_picture: DiscPicture,
     wide: bool,
     subtitle: Option<usize>,
+    /// M6.1726: the disc's video of its clip, when it was asked for.
+    found: Option<DiscVideoFound>,
 }
 
 impl PreviewPlayback {
@@ -1924,6 +1985,26 @@ impl DiscCraftApp {
         {
             self.forget_preview_next();
         }
+        // M6.1726: what was made ready while what it is made from was not known (a Matroska file read through on a thread of
+        // its own: the rates of the titles, and so which conversion plays, depend on it) is made ready again once it is (it
+        // showed the footage of a converted clip, as not converted yet, until the title was begun again). M6.1733: once the
+        // files of the project that were looked at then are known ([`NextUp::known_now`]), whatever else the program looks
+        // at; up to [`MOST_MADE_AGAIN`] times for each stretch: made again with an answer still not waited for (of a file
+        // that is read again, changed meanwhile), it is made ready again once that is known (an answer not waited for that
+        // nothing is read for is not looked for again and again). It waited for every file looked at (a test's alongside, or
+        // another project's), and one made again so stayed as it was made.
+        if self.preview_playback.as_ref().is_some_and(|playback| {
+            playback.made_again < MOST_MADE_AGAIN
+                && playback
+                    .next
+                    .as_ref()
+                    .is_some_and(|next| next.provisional && next.known_now())
+        }) {
+            self.forget_preview_next();
+            if let Some(playback) = self.preview_playback.as_mut() {
+                playback.made_again = playback.made_again.saturating_add(1);
+            }
+        }
         let Some(playback) = self.preview_playback.as_ref() else {
             return;
         };
@@ -1942,7 +2023,19 @@ impl DiscCraftApp {
             }
         }
         let rate = player.and_then(Player::audio).map(|feed| feed.rate());
+        self.make_preview_next_now(ctx, rate, length);
+    }
+
+    /// M6.1528: makes what comes after the stretch that plays (`length` seconds on its clock) ready now, for an output of
+    /// `rate`.
+    fn make_preview_next_now(&mut self, ctx: &egui::Context, rate: Option<u32>, length: f64) {
+        let revision = self.session.revision;
+        let asked = disccraft_build::not_waited();
         let mut next = self.preview_next(ctx, rate);
+        next.provisional = disccraft_build::not_waited() != asked;
+        if next.provisional {
+            next.waits_on = looked_at_in(&self.session.project);
+        }
         if let Some(playback) = self.preview_playback.as_mut() {
             let given = next
                 .player()
@@ -1992,19 +2085,23 @@ impl DiscCraftApp {
         };
         let (title, chapter) = playback.at;
         let streams = (playback.streams.0, playback.streams.1, self.preview.variant);
+        // (M6.1726: with the disc's video of its clip as it was found.)
         let clip = |app: &Self, play| match play {
             TitlePlay::Timeline(play) => {
+                let play = *play;
                 let still = app.preview_still(play.id, &play.stretch);
-                ready_clip(play.stretch, rate, still)
+                (ready_clip(play.stretch, rate, still), play.found)
             }
-            _ => None,
+            _ => (None, None),
         };
         let goes_on = match playback.follows {
             Follows::Clip(next) => {
                 let kept = Some(playback.entries.clone());
                 let play = self.title_play((title, chapter), Some(next), streams, kept);
+                let (clip, found) = clip(self, play);
                 return NextUp {
-                    clip: clip(self, play),
+                    clip,
+                    found,
                     ..NextUp::default()
                 };
             }
@@ -2015,8 +2112,10 @@ impl DiscCraftApp {
                     return NextUp::default();
                 };
                 let play = self.title_play((title, entry), None, streams, Some(order));
+                let (clip, found) = clip(self, play);
                 return NextUp {
-                    clip: clip(self, play),
+                    clip,
+                    found,
                     ..NextUp::default()
                 };
             }
@@ -2058,11 +2157,12 @@ impl DiscCraftApp {
         let streams = (state.audio, state.subtitle, state.variant);
         match self.title_play(at, None, streams, None) {
             TitlePlay::Timeline(play) => {
-                let order = play.order.clone();
+                let play = *play;
                 let still = self.preview_still(play.id, &play.stretch);
                 NextUp {
                     clip: ready_clip(play.stretch, rate, still),
-                    order,
+                    order: play.order,
+                    found: play.found,
                     ..NextUp::default()
                 }
             }
@@ -2155,6 +2255,7 @@ impl DiscCraftApp {
             follows: Follows::End,
             next: None,
             revision: self.session.revision,
+            made_again: 0,
             paused: false,
             #[cfg(test)]
             was_ready: false,
@@ -2173,7 +2274,9 @@ impl DiscCraftApp {
             self.preview.subtitle,
             self.preview.variant,
         );
-        let play = match self.title_play((title, chapter), resume, streams, kept) {
+        // M6.1726: the disc's video of the clip as it was found when what plays now was made ready.
+        let found = before.as_mut().and_then(|before| before.next.found.take());
+        let play = match self.title_play_with((title, chapter), resume, (streams, kept), found) {
             TitlePlay::Timeline(play) => *play,
             // M13.19: the player's version of the title plays this chapter's parental alternative.
             TitlePlay::Alternative(id, asset) => {
@@ -2295,10 +2398,22 @@ impl DiscCraftApp {
     /// the parental version `streams`. `kept`: the entries of a chapter playlist still to play, the first one first.
     fn title_play(
         &mut self,
-        (title, chapter): (u8, u16),
+        at: (u8, u16),
         resume: Option<f64>,
         streams: (Option<u8>, Option<u8>, Option<usize>),
         kept: Option<Vec<u16>>,
+    ) -> TitlePlay {
+        self.title_play_with(at, resume, (streams, kept), None)
+    }
+
+    /// [`Self::title_play`], with the disc's video of a clip `found` before (M6.1726): taken as it is when it is of the clip
+    /// that plays, with the same cache, at the same edit.
+    fn title_play_with(
+        &mut self,
+        (title, chapter): (u8, u16),
+        resume: Option<f64>,
+        (streams, kept): ((Option<u8>, Option<u8>, Option<usize>), Option<Vec<u16>>),
+        found: Option<DiscVideoFound>,
     ) -> TitlePlay {
         let (id, segments, entries, order) = match title_kind(self.previewed(), title) {
             Some(TitleKind::Timeline(id)) => {
@@ -2439,13 +2554,27 @@ impl DiscCraftApp {
             })
             .unwrap_or(0);
         let clip_asset = clip.map_or(timeline.video, |(span, _)| span.asset);
-        let disc = self.cache_options().and_then(|options| {
-            disccraft_build::disc_video(
-                project,
-                &disccraft_build::cache_dir(&options),
-                id,
-                clip_index,
-            )
+        // (M6.1726: as it was found, when it is of this clip, with this cache, at this edit.)
+        let cache = self
+            .cache_options()
+            .map(|options| disccraft_build::cache_dir(&options));
+        let of = (
+            id,
+            clip_index,
+            cache,
+            (self.session.document(), self.session.revision),
+        );
+        let disc = match found.filter(|found| found.of == of) {
+            Some(found) => found.video,
+            None => of.2.as_ref().and_then(|cache| {
+                #[cfg(test)]
+                DISC_VIDEOS_ASKED.with(|asked| asked.set(asked.get().saturating_add(1)));
+                disccraft_build::disc_video(project, cache, id, clip_index)
+            }),
+        };
+        let found = Some(DiscVideoFound {
+            of,
+            video: disc.clone(),
         });
         let (video, in_point, disc_picture) = match disc {
             Some((path, disccraft_build::DiscVideoStart::File)) => {
@@ -2595,6 +2724,7 @@ impl DiscCraftApp {
             disc_picture,
             wide,
             subtitle: subtitle_shown,
+            found,
         }))
     }
 
@@ -4250,3 +4380,11 @@ fn a_slideshow_goes_on_in_black_to_the_end_of_its_sound() {
     let _ = window.pass(Vec::new());
     assert_eq!(window.middle_of(&shown.texture), [0, 0, 0]);
 }
+
+#[cfg(test)]
+#[path = "title_conversion_tests.rs"]
+mod title_conversion_tests;
+
+#[cfg(test)]
+#[path = "matroska_read_tests.rs"]
+mod matroska_read_tests;

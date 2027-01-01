@@ -359,6 +359,11 @@ pub fn is_idr(unit: &[u8]) -> bool {
     false
 }
 
+/// M6.1778: the sequence parameter sets DiscCraft's HRD parameters and messages are written into where a recording's own
+/// changes on the way ([`crate::h264_mended`]), after its first part's: each with the unit of the stream its part starts at
+/// ([`Passthrough::stream_unit`]), in order.
+pub(crate) type LaterSets = std::sync::Arc<[(usize, std::sync::Arc<[u8]>)]>;
+
 impl Passthrough {
     /// The access units of the stream, in decoding order.
     ///
@@ -376,6 +381,17 @@ impl Passthrough {
         }
     }
 
+    /// M6.1734: the sequence parameter set whose HRD parameters and messages DiscCraft writes in place of the stream's own
+    /// ([`Self::with_told`]); `None`: they go on the disc as they are.
+    #[must_use]
+    pub fn told(&self) -> Option<&[u8]> {
+        match self {
+            Self::Samples(samples) => samples.told(),
+            Self::Transport(ts) => ts.told(),
+            _ => None,
+        }
+    }
+
     /// M6.1349: the same stream, H.264 left in its file, with the sequence parameter set whose HRD parameters and messages
     /// DiscCraft writes in place of its own (`told`, [`crate::hrd_rewritten`]).
     pub(crate) fn with_told(self, told: Option<std::sync::Arc<[u8]>>) -> Self {
@@ -383,6 +399,29 @@ impl Passthrough {
             Self::Samples(samples) => Self::Samples(samples.with_told(told)),
             Self::Transport(ts) => Self::Transport(ts.with_told(told)),
             other => other,
+        }
+    }
+
+    /// M6.1778: [`Self::with_told`], and `later` the sets of the parts after the first, where the recording's own changes on
+    /// the way (a transport stream's alone: each from a unit of the stream on, [`Self::stream_unit`]).
+    pub(crate) fn with_told_parts(
+        self,
+        told: Option<std::sync::Arc<[u8]>>,
+        later: LaterSets,
+    ) -> Self {
+        match self {
+            Self::Transport(ts) => Self::Transport(ts.with_told_parts(told, later)),
+            other if later.is_empty() => other.with_told(told),
+            other => other,
+        }
+    }
+
+    /// M6.1778: of a transport stream's H.264 left in its file, the unit of the stream its access unit `unit` is from
+    /// ([`crate::TsUnits::told_parts`]); `None` for others, and a picture made anew.
+    pub(crate) fn stream_unit(&self, unit: usize) -> Option<usize> {
+        match self {
+            Self::Transport(ts) => ts.stream_unit(unit),
+            _ => None,
         }
     }
 

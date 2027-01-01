@@ -327,6 +327,7 @@ const NO_FILES: &[&str] = &[
     "menu.setPopup",
     "menu.setPopupBackground",
     "menu.setPsdLayerHidden",
+    "menu.setPsdLayerLocked",
     "menu.setRichHighlights",
     "menu.setShadow",
     "menu.setText",

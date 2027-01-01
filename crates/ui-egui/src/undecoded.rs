@@ -60,6 +60,10 @@ pub(crate) fn error_words(message: &str) -> String {
     if let Some(words) = limit_words(message) {
         return words;
     }
+    // M6.1712: the estimate after an edit, of a disc that leaves the video it converts too little room or none.
+    if let Some(words) = crate::check_window::too_long_words(message) {
+        return words;
+    }
     match message {
         "nothing to undo" => tl!("Nothing to undo").to_owned(),
         "nothing to redo" => tl!("Nothing to redo").to_owned(),

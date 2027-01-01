@@ -44,6 +44,8 @@ pub fn preview_project(
         .unwrap_or(project)
         // (M6.1656: a slideshow of sound alone plays all its sound files, as the build's title does.)
         .with_faults_as_built_sounded(&|asset| crate::sound_file_frames(project, asset))
+        // M6.1746: a Blu-ray's links to a list with nothing in it go where its disc goes.
+        .without_empty_lists()
         .with_transitions_expanded()?;
     Ok((disc, left))
 }

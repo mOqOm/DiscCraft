@@ -21,6 +21,10 @@ When you launch the application, the welcome screen opens.
 - **Open Project…**: Select a `.dcproj` file
 - **Exit**: Quit the application
 
+When DiscCraft ended unexpectedly before and a copy of unsaved work is left, **Recover Unsaved Work** asks about it first
+([18.1](18-preferences.md#181-general)). **Recover** opens that project; after **Discard**, or when the question is closed,
+the welcome screen opens.
+
 After closing the welcome screen, you can do the same things with **File ▸ New ▸ Project** (Ctrl+N) and **File ▸ Open
 Project…** (Ctrl+O).
 
@@ -167,6 +171,11 @@ them:
   text at its old width (1 on 4:3, 3/4 on 16:9)
 - a guide above or left of a menu's picture ([9.3](09-menus.md#93-text-and-shapes)). alpha.30 would put it on the
   picture's edge
+
+A project in which the lock of a layer of a menu made from a PSD was changed in the Layers panel
+([9](09-menus.md#menu-pages)) is saved as one for 0.1.0-alpha.32 and later, so alpha.31 and earlier do not open it
+(alpha.31 does not read the locks, and would let every layer be chosen and moved). A project without such a change is
+saved for the versions it was before.
 
 0.1.0-alpha.28 also opens projects saved by alpha.29 and later, but loses these parts of them without a word:
 

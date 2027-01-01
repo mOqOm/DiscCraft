@@ -16,14 +16,19 @@ use std::sync::{Arc, Mutex};
 
 use crate::near_units::{NearUnits, read_unit};
 use crate::placed_sound::{FrameLength, PlacedSound, Run, SampleRuns, runs, strict_runs};
+use crate::raw_ac3::RateRuns;
 use craft_media::mpegts::{Codec, File, Kind, Stream, Unit};
 use filmcraft_media::MediaSource;
+use filmcraft_time::Tick;
 
 /// The most bytes of sound taken out of one file (about 2 hours of 8-channel 24-bit 48 kHz LPCM).
 const MAX_BYTES: u64 = 8 << 30;
 
 /// The remembered fact whether a file has a sound stream that [`is_misplayed`]. ("misplayed stream" was told before M6.991,
 /// without MPEG audio that goes from mono to stereo; "misplayed stream 2" before M6.1130, without LPCM that has gaps.)
+/// M6.1776: it tells of Dolby Digital whose sampling frequency changes too, by the frames looked at; as it was remembered of
+/// recordings without that, and the forms of all the frames are found on a thread of their own, later than this may be
+/// asked, the forms are looked at apart from it ([`changes_rate`]), and it is not read again.
 const MISPLAYED: &str = "misplayed stream 3";
 
 /// How many frames over a file are looked at to tell whether the channels of its sounds change, and how many of each
@@ -42,14 +47,89 @@ struct Extracted {
     runs: Vec<Run>,
     /// How many frames it has (M6.1130: LPCM's are its samples).
     frames: u64,
+    /// M6.1776: of Dolby Digital whose sampling frequency changes, where it does in the file's samples.
+    rates: Option<RateRuns>,
 }
 
 impl Extracted {
     /// Its sound counted from the time `first` (90 kHz).
     fn placed(self, first: i64) -> Option<PlacedSound> {
         let media = crate::source::Source::open_audio(&self.path).ok()?.media();
-        PlacedSound::new(media, &self.runs, self.frames, first)
+        let Some(rates) = &self.rates else {
+            return PlacedSound::new(media, &self.runs, self.frames, first);
+        };
+        // (Each frame where the samples of those before it end, at their own rates.)
+        let length = i128::from(media.info().duration.0.max(0));
+        let place = |frame: u64| {
+            let at = rates
+                .ticks_at(frame.saturating_mul(AC3_SAMPLES))
+                .clamp(0, length);
+            Tick(i64::try_from(at).unwrap_or(i64::MAX))
+        };
+        PlacedSound::placed_at(media, &self.runs, place, first)
     }
+}
+
+/// The samples of a Dolby Digital (AC-3) frame (A/52 5.4: six audio blocks of 256).
+pub(crate) const AC3_SAMPLES: u64 = 1536;
+
+/// M6.1776: whether the Dolby Digital of stream `stream` of the index `file` of `path` changes its sampling frequency on the
+/// way (a recording's that goes to 44.1 kHz and back), by the forms of all its frames (M6.1769, [`crate::ac3_runs`]): the
+/// media reader plays the frames at another rate than the first one's as if they were at that one (measured: a 44.1 kHz
+/// part of a 48 kHz stream 8.8 % high, each frame at its time and 2.8 ms of silence after it), so it is taken out and
+/// placed. `None` when those forms are not known without reading the file (and [`has_other_channels`] looks at the rates of
+/// frames over the whole of it).
+fn changes_rate(path: &Path, file: &File, stream: usize) -> Option<bool> {
+    if file.streams.get(stream)?.codec != Codec::Ac3 {
+        return Some(false);
+    }
+    let runs = crate::ac3_runs::remembered(path, stream)?;
+    let first = runs.first().map(|(_, form)| form.sample_rate);
+    Some(runs.iter().any(|(_, form)| Some(form.sample_rate) != first))
+}
+
+/// M6.1776: the runs of the frames of Dolby Digital whose sampling frequency changes (`rates`, in the samples of the file it is
+/// taken out into), heard from frame `ahead` of that file on at the times `stated` (`None`: after the one before) and `filled`
+/// in ([`filled_in`]): [`runs`] of each stretch of one rate, with its own frame length. The times filled in between two that
+/// are stated are counted as if the frames between were all of one length: those of a stretch after the first are left
+/// out (measured: a recording whose packets each hold three frames had its first frame at 44.1 kHz 1.9 ms late), as a run
+/// goes on over a frame without a time.
+pub(crate) fn rate_runs(
+    (filled, stated): (&[Option<i64>], &[Option<i64>]),
+    ahead: u64,
+    rates: &RateRuns,
+) -> Vec<Run> {
+    let frame_of = |run: usize| {
+        let sample = rates.run(run).map(|(from, _)| from);
+        sample.map(|sample| (sample / AC3_SAMPLES).saturating_sub(ahead))
+    };
+    let mut all = Vec::new();
+    for run in 0..rates.len() {
+        let (Some(from), Some((_, rate))) = (frame_of(run), rates.run(run)) else {
+            continue;
+        };
+        let to = frame_of(run + 1).unwrap_or(u64::MAX);
+        let times = if run == 0 { filled } else { stated };
+        let (from, to) = (
+            usize::try_from(from).unwrap_or(usize::MAX).min(times.len()),
+            usize::try_from(to).unwrap_or(usize::MAX).min(times.len()),
+        );
+        let Some(part) = times.get(from..to).filter(|part| !part.is_empty()) else {
+            continue;
+        };
+        let length = FrameLength {
+            samples: i64::try_from(AC3_SAMPLES).unwrap_or(1),
+            rate: i64::from(rate),
+        };
+        let before = u64::try_from(from)
+            .unwrap_or(u64::MAX)
+            .saturating_add(ahead);
+        all.extend(runs(part, length).into_iter().map(|found| Run {
+            frame: found.frame.saturating_add(before),
+            ..found
+        }));
+    }
+    all
 }
 
 /// Whether the sound of this stream can be taken out.
@@ -203,7 +283,9 @@ pub(crate) fn misplayed(
     file: &File,
     first: Option<i64>,
 ) -> Vec<Option<PlacedSound>> {
-    if crate::media_cache::fact(MISPLAYED, path).as_deref() == Some("0") {
+    // (M6.1776: and Dolby Digital whose sampling frequency changes, whatever is remembered of the rest.)
+    let known_right = crate::media_cache::fact(MISPLAYED, path).as_deref() == Some("0");
+    if known_right && crate::ac3_runs::rate_changes(path) != Some(true) {
         return Vec::new();
     }
     let source = crate::read_trouble::open_file(path).ok();
@@ -216,10 +298,12 @@ pub(crate) fn misplayed(
         .into_iter()
         .enumerate()
         .map(|(number, stream)| {
-            if !is_misplayed(&source, file, stream) {
+            let changes_rate = changes_rate(path, file, stream) == Some(true);
+            let wrong = !known_right && is_misplayed(&source, file, stream);
+            are_right &= !wrong;
+            if !changes_rate && !wrong {
                 return None;
             }
-            are_right = false;
             if let Some(lpcm) = dvd_runs(&source, file, stream) {
                 let first = first.or_else(|| lpcm.runs.first().map(|run| run.at))?;
                 return PlacedSound::of_samples(Arc::clone(media), number, &lpcm, first);
@@ -232,7 +316,7 @@ pub(crate) fn misplayed(
             sound.placed(first)
         })
         .collect();
-    if are_right {
+    if are_right && !known_right {
         crate::media_cache::remember(MISPLAYED, path, "0");
     }
     sounds
@@ -327,8 +411,8 @@ enum Said {
     /// The number of AAC's layout; 0 for a program config element in its place (M6.855: a broadcast's with two programmes,
     /// one a side, for one).
     Aac(u8),
-    /// The channels of Dolby Digital, and whether it has an LFE.
-    Dolby(u8, bool),
+    /// The channels of Dolby Digital, whether it has an LFE, and (M6.1776) its sampling frequency.
+    Dolby(u8, bool, u32),
     /// Whether MPEG audio has one channel (M6.991).
     Mpeg(bool),
 }
@@ -360,7 +444,7 @@ fn has_other_channels(source: &crate::read_trouble::ReadFile, file: &File, strea
         } else {
             let header = craft_audio::ac3::parse_header(&frame).ok()?;
             let heard = header.is_primary();
-            heard.then_some(Said::Dolby(header.acmod, header.lfeon))
+            heard.then_some(Said::Dolby(header.acmod, header.lfeon, header.sample_rate))
         }
     };
     if !matches!(
@@ -407,7 +491,7 @@ pub(crate) fn dolby_digital_of(path: &Path, streams: usize) -> Vec<PathBuf> {
 
 /// The file the sound number `number` of `path` is taken out into.
 fn taken_out(path: &Path, number: usize, extension: &str) -> Option<PathBuf> {
-    file_for(path, "ts-audio", number, extension)
+    file_for(path, TS_AUDIO, number, extension)
 }
 
 /// How the file a stream is taken out into is named.
@@ -515,6 +599,10 @@ pub fn stream_was_misplayed(path: &Path) -> bool {
             || crate::raw_mpa::file_has_both(path)
             || crate::changing_sound::has_changing_sound(path);
     }
+    // M6.1776: and Dolby Digital whose sampling frequency changes on the way, when that is known (not read for it).
+    if crate::ac3_runs::rate_changes(path) == Some(true) {
+        return true;
+    }
     if let Some(known) = crate::media_cache::fact(MISPLAYED, path) {
         return known == "1";
     }
@@ -541,6 +629,8 @@ fn extract(
     let mut out = taken_out(path, number, extension)?;
     if ahead > 0 {
         out = out.with_extension(format!("{ahead}.{extension}"));
+        // M6.1766: this one is the file used again ([`file_for`] makes the one without the frames ahead used).
+        crate::temp_cache::used(&out);
     }
     let extracted = |path: PathBuf| {
         // (M6.1130: LPCM's packets are not all of one length, and their times were counted as if they were.)
@@ -549,19 +639,38 @@ fn extract(
                 path,
                 runs: lpcm.runs,
                 frames: lpcm.samples,
+                rates: None,
             };
         }
         let length = frame_length(source, file, stream);
-        Extracted {
-            path,
-            runs: runs(&kept, length)
+        // M6.1776: Dolby Digital at 48 kHz and at 44.1 kHz, each stretch of frames by its own length.
+        let rates = (audio.codec == Codec::Ac3)
+            .then(|| crate::raw_ac3::told(&path))
+            .flatten()
+            .and_then(|told| RateRuns::new(&told.rates, told.samples));
+        let runs = match &rates {
+            Some(rates) => {
+                let stated: Vec<Option<i64>> = audio
+                    .units
+                    .iter()
+                    .skip(heard)
+                    .map(|unit| unit.pts)
+                    .collect();
+                rate_runs((&kept, &stated), ahead, rates)
+            }
+            None => runs(&kept, length)
                 .into_iter()
                 .map(|run| Run {
                     frame: run.frame.saturating_add(ahead),
                     ..run
                 })
                 .collect(),
+        };
+        Extracted {
+            path,
+            runs,
             frames: u64::try_from(audio.units.len().saturating_sub(first)).unwrap_or(u64::MAX),
+            rates,
         }
     };
     let _held = EXTRACTING
@@ -707,6 +816,27 @@ fn cache_dir() -> Option<PathBuf> {
     });
     fs::create_dir_all(&dir).ok()?;
     Some(dir)
+}
+
+/// M6.1766: what the files of sound taken out are named for ([`file_for`]): the sound of a transport or program stream
+/// ([`placed`], [`misplayed`]), the Dolby Digital beside a TrueHD stream (`crate::true_hd_ac3`), and the Dolby Digital of a
+/// WAV file (`crate::coded_words`).
+pub(crate) const TS_AUDIO: &str = "ts-audio";
+pub(crate) const TRUE_HD: &str = "true-hd";
+pub(crate) const WAVE: &str = "wave";
+
+/// M6.1766: whether `name` is that of a file of sound taken out ([`file_for`]: `<what>-<16 hex digits>.<extension>`, or
+/// `….<frames ahead>.<extension>`), not of a part of one, nor of a blob of the media cache (`<kind>-<16 hex digits>.bin`).
+pub(crate) fn is_taken_out_file(name: &str) -> bool {
+    let hex = |key: &str| key.len() == 16 && key.chars().all(|c| c.is_ascii_hexdigit());
+    let other = name.ends_with(".part") || name.ends_with(".bin");
+    !other
+        && [TS_AUDIO, TRUE_HD, WAVE].iter().any(|what| {
+            name.strip_prefix(what)
+                .and_then(|rest| rest.strip_prefix('-'))
+                .and_then(|rest| rest.split_once('.'))
+                .is_some_and(|(key, extension)| hex(key) && !extension.is_empty())
+        })
 }
 
 /// The file something is taken out of the sound number `number` of `path` into, named `what` and what they are.

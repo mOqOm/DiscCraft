@@ -1120,9 +1120,9 @@ impl Project {
         }
     }
 
-    /// Adds a button preset to `menu`, centered horizontally ((frame_w - w) / 2), its top 16 px below the lowest
-    /// bottom edge of the existing buttons (or at (frame_h - h) / 2 when the menu has none), clamped inside the
-    /// frame. Label: `label` when Some and non-empty, else the preset label. Returns the new button index.
+    /// Adds a button preset to `menu` where [`Self::free_button_spot`] finds room for it from the title-safe area's
+    /// corner (M6.1692, as Encore places and pastes a library button; before, it was centred across, 16 px below the
+    /// lowest button). Label: `label` when Some and non-empty, else the preset label. Returns the new button index.
     /// Errors for unknown id, wrong kind, or a missing menu.
     pub fn place_preset_button(
         &mut self,
@@ -1143,7 +1143,9 @@ impl Project {
         self.place_button_spec(menu, &spec, label)
     }
 
-    /// Adds a button spec (a user's library button) to `menu`, placed like [`Self::place_preset_button`].
+    /// Adds a button spec (a user's library button) to `menu`, placed like [`Self::place_preset_button`]; M6.1692: from
+    /// its own place when it has one (not the top-left corner, as the presets'), as Encore starts from its library
+    /// item's.
     pub fn place_button_spec(
         &mut self,
         menu: MenuId,
@@ -1158,11 +1160,9 @@ impl Project {
 
         let w = u32::from(base.w);
         let h = u32::from(base.h);
-        let x = frame_w.saturating_sub(w) / 2;
-        // Below the last button, but never past the bottom of the frame (keep the full height).
-        let y = self
-            .next_button_y(menu, frame_h, h)?
-            .min(frame_h.saturating_sub(h));
+        let start =
+            (button.x != 0 || button.y != 0).then(|| (u32::from(base.x), u32::from(base.y)));
+        let (x, y) = self.free_button_spot(menu, (w, h), start)?;
         let rect = clamp_rect(x, y, w, h, frame_w, frame_h);
 
         let label = match label {
@@ -1201,25 +1201,70 @@ impl Project {
         Ok(())
     }
 
-    /// Computes the next button top edge for a menu.
-    fn next_button_y(&self, menu: MenuId, frame_h: u32, h: u32) -> Result<u32, ProjectError> {
+    /// M6.1692 (Encore CS6, docs/encore-behavior.md 9.158): the top-left corner of a button `size` (w, h) placed or
+    /// pasted on `menu` without a point, as Encore's: from `start` (the title-safe area's corner when `None`) down a
+    /// column of places a button high, then the next column a button wide, the first whose button stays inside the frame
+    /// inset on each side as far as the start is from the nearer edge and overlaps none of the menu's buttons (touching
+    /// is no overlap; texts and pictures do not count); the middle of the frame when there is none. (Encore steps by
+    /// each library item's own spacing; DiscCraft by the button's size.)
+    ///
+    /// # Errors
+    ///
+    /// When `menu` does not exist.
+    pub fn free_button_spot(
+        &self,
+        menu: MenuId,
+        (w, h): (u32, u32),
+        start: Option<(u32, u32)>,
+    ) -> Result<(u32, u32), ProjectError> {
         let menu = self
             .menu(menu)
             .ok_or_else(|| invalid("menu does not exist"))?;
-
-        if menu.buttons.is_empty() {
-            return Ok(frame_h.saturating_sub(h) / 2);
-        }
-
-        let mut max_bottom = 0u32;
-        for button in &menu.buttons {
-            let bottom = u32::from(button.rect.y).saturating_add(u32::from(button.rect.h));
-            if bottom > max_bottom {
-                max_bottom = bottom;
+        let (frame_w, frame_h) = frame_size(&self.settings);
+        let (frame_w, frame_h) = (u32::from(frame_w).max(1), u32::from(frame_h).max(1));
+        let (w, h) = (w.clamp(1, frame_w), h.clamp(1, frame_h));
+        let (x0, y0) = start.unwrap_or((frame_w / 10, frame_h / 10));
+        let (x0, y0) = (x0.min(frame_w - w), y0.min(frame_h - h));
+        // The frame inset as far as the start is from the nearer edge (Encore's: right of the start by its left).
+        let right = frame_w - x0.min(frame_w - x0 - w);
+        let bottom = frame_h - y0.min(frame_h - y0 - h);
+        let buttons: Vec<[u32; 4]> = menu
+            .buttons
+            .iter()
+            .map(|button| {
+                let (x, y) = (u32::from(button.rect.x), u32::from(button.rect.y));
+                [
+                    x,
+                    y,
+                    x.saturating_add(u32::from(button.rect.w)),
+                    y.saturating_add(u32::from(button.rect.h)),
+                ]
+            })
+            .collect();
+        let mut x = x0;
+        while x.saturating_add(w) <= right {
+            let mut y = y0;
+            while y.saturating_add(h) <= bottom {
+                let spot = [x, y, x + w, y + h];
+                let below = buttons
+                    .iter()
+                    .filter(|button| {
+                        spot[0] < button[2]
+                            && button[0] < spot[2]
+                            && spot[1] < button[3]
+                            && button[1] < spot[3]
+                    })
+                    .map(|button| button[3])
+                    .max();
+                let Some(below) = below else {
+                    return Ok((x, y));
+                };
+                // The next place down that is clear of that button (all those before it overlap it too).
+                y = y0.saturating_add(below.saturating_sub(y0).div_ceil(h).saturating_mul(h));
             }
+            x = x.saturating_add(w);
         }
-
-        Ok(max_bottom.saturating_add(16))
+        Ok(((frame_w - w) / 2, (frame_h - h) / 2))
     }
 }
 
@@ -1407,45 +1452,126 @@ mod tests {
         Ok(())
     }
 
+    /// M6.1692 (Encore CS6, docs/encore-behavior.md 9.158): a library button placed or pasted without a point goes, as
+    /// Encore's, from the title-safe area's corner down a column a button high (past the buttons in the way, touching
+    /// them), then into the next column a button wide, inside the frame inset as far as the start is from the nearer
+    /// edge; when there is no room, to the middle. A user's button starts from its own place; an HD menu's start is its
+    /// own title-safe corner. Before: centred across, 16 px below the lowest button.
     #[test]
-    fn place_preset_button_centers_and_stacks() -> Result<(), Box<dyn Error>> {
+    fn a_placed_button_goes_down_then_across_from_the_title_safe_corner()
+    -> Result<(), Box<dyn Error>> {
+        let rects =
+            |project: &Project, menu| -> Result<Vec<(u16, u16, u16, u16)>, Box<dyn Error>> {
+                Ok(project
+                    .menu(menu)
+                    .ok_or_else(|| test_err("missing menu"))?
+                    .buttons
+                    .iter()
+                    .map(|button| (button.rect.x, button.rect.y, button.rect.w, button.rect.h))
+                    .collect())
+            };
+        // NTSC: 320 x 44 from (72, 48), 8 down to 356 (the next would end past 432), no second column (its right
+        // edge, 712, is past 648), then the middle.
         let mut project = Project::default();
-        let menu_id = project.add_menu(None)?;
-
-        let index = project.place_preset_button(menu_id, "button.wide", None)?;
-        assert_eq!(index, 0);
-        {
-            let menu = project
-                .menu(menu_id)
-                .ok_or_else(|| test_err("missing menu"))?;
-            let button = menu
-                .buttons
-                .first()
-                .ok_or_else(|| test_err("missing button"))?;
-
-            assert_eq!(button.rect.x, 200);
-            assert_eq!(button.rect.y, 218);
-            assert_eq!(button.rect.w, 320);
-            assert_eq!(button.rect.h, 44);
-            assert_eq!(button.label, "Button");
+        let menu = project.add_menu(None)?;
+        for _ in 0..10 {
+            project.place_preset_button(menu, "button.wide", None)?;
         }
-
-        let index =
-            project.place_preset_button(menu_id, "button.wide", Some("Second".to_owned()))?;
-        assert_eq!(index, 1);
-        {
-            let menu = project
-                .menu(menu_id)
-                .ok_or_else(|| test_err("missing menu"))?;
-            let button = menu
-                .buttons
-                .get(1)
-                .ok_or_else(|| test_err("missing button"))?;
-
-            assert_eq!(button.rect.y, 278);
-            assert_eq!(button.label, "Second");
+        let mut wanted: Vec<(u16, u16, u16, u16)> =
+            (0..8).map(|row| (72, 48 + 44 * row, 320, 44)).collect();
+        wanted.extend([(200, 218, 320, 44); 2]);
+        assert_eq!(rects(&project, menu)?, wanted, "a column then the middle");
+        // A button in the way: the places it overlaps are passed, a place touching it is taken; a second column.
+        let mut project = Project::default();
+        let menu = project.add_menu(None)?;
+        let small = crate::menu::Rect {
+            x: 100,
+            y: 60,
+            w: 40,
+            h: 60,
+        };
+        project.add_button(
+            menu,
+            "In the way".to_owned(),
+            Some(small),
+            crate::Link::NotSet,
+        )?;
+        for _ in 0..9 {
+            project.place_preset_button(menu, "button.small", None)?;
         }
-
+        let placed = rects(&project, menu)?;
+        let tops: Vec<(u16, u16)> = placed.iter().skip(1).map(|rect| (rect.0, rect.1)).collect();
+        // 180 x 36: 48 overlaps the button (60 to 120), 84 too; 120 touches it.
+        assert_eq!(
+            tops,
+            [
+                (72, 120),
+                (72, 156),
+                (72, 192),
+                (72, 228),
+                (72, 264),
+                (72, 300),
+                (72, 336),
+                (72, 372),
+                (252, 48)
+            ],
+            "past the button in the way"
+        );
+        // A user's button from its own place (30, 40 in the 720 x 480 design): the frame inset by 30 and 40.
+        let mut project = Project::default();
+        let menu = project.add_menu(None)?;
+        let spec = super::ButtonSpec {
+            label: "Mine".to_owned(),
+            x: 30,
+            y: 40,
+            w: 300,
+            h: 200,
+            thumbnail: None,
+            kind: crate::menu::ButtonKind::Normal,
+        };
+        for _ in 0..4 {
+            project.place_button_spec(menu, &spec, None)?;
+        }
+        assert_eq!(
+            rects(&project, menu)?,
+            [
+                (30, 40, 300, 200),
+                (30, 240, 300, 200),
+                (330, 40, 300, 200),
+                (330, 240, 300, 200)
+            ],
+            "a user's button"
+        );
+        project.place_button_spec(menu, &spec, None)?;
+        assert_eq!(
+            rects(&project, menu)?.last(),
+            Some(&(210, 140, 300, 200)),
+            "no room"
+        );
+        // An HD menu: from (192, 108).
+        let mut project = Project::default();
+        project.settings.kind = crate::model::DiscKind::BluRay;
+        project.settings.bd_video = crate::model::BdVideo::Hd1080p23;
+        let menu = project.add_menu(None)?;
+        project.place_preset_button(menu, "button.wide", None)?;
+        project.place_preset_button(menu, "button.wide", None)?;
+        let placed = rects(&project, menu)?;
+        assert_eq!(
+            placed
+                .iter()
+                .map(|rect| (rect.0, rect.1))
+                .collect::<Vec<_>>(),
+            [
+                (192, 108),
+                (192, 108 + placed.first().map_or(0, |rect| rect.3))
+            ],
+            "HD"
+        );
+        assert_eq!(
+            placed.first().map(|rect| (rect.2, rect.3)),
+            Some((640, 99)),
+            "HD: the 4:3 design, twice as wide"
+        );
         Ok(())
     }
 

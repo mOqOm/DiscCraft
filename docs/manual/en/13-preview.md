@@ -83,7 +83,9 @@ The control bar at the bottom contains the following items, from left to right.
   also for an SD Blu-ray's HD titles, SD for an HD one's SD titles: [16](16-bluray.md#the-format-of-each-title)). A clip converted by a build or
   a transcode (**Transcode Now**) plays from the converted video in the build's cache ([14.6](14-build.md#146-about-output); or from
   its located transcoded file), so it looks as it will on the disc (the MPEG-2 of a DVD, and the codec of the Blu-ray
-  title; the sound is the source's). A clip not converted yet shows its source footage, and the status
+  title; the sound is the source's). A video that the build converts more than once (for a 4:3 title and a 16:9 one, or as
+  a clip of a timeline at the bit rate of the timeline's first video) plays in each title as that title's conversion of
+  it. A clip not converted yet shows its source footage, and the status
   bar (and the box with the title's name and chapter, when the pointer is over it) says "Source footage (the build
   transcodes it)" (a converted clip, or one that goes on the disc as it is, says "The disc's picture"). Just after
   H.264 is imported for a Blu-ray, while DiscCraft is still reading the file to find out whether it can go on the disc

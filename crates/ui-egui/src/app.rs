@@ -67,6 +67,9 @@ pub struct DiscCraftApp {
     pub(crate) selection: Selection,
     /// The item copied in the Project panel (Copy in its right-click menu), for Paste to make a copy of.
     pub(crate) project_clipboard: Selection,
+    /// M6.1696: Copy put the name of [`Self::project_clipboard`] on the system's clipboard: buttons found there at a paste
+    /// were copied after it, in another DiscCraft ([`crate::context_menus`]' `copy_item`).
+    pub(crate) project_clipboard_told: bool,
     pub(crate) status: String,
     /// M6.1403: the status bar's words when they are of the item chosen (a delete it refused), which go when another item
     /// is chosen: they stayed under every item chosen after it.
@@ -166,10 +169,16 @@ pub struct DiscCraftApp {
     pub(crate) timeline_lengths: BTreeMap<u64, crate::timeline_view::DurationProbe>,
     /// アセットのサムネール（`asset.thumbnail` の結果。作れなかったものは `None`）。
     pub(crate) thumbnails: BTreeMap<u64, Option<egui::TextureHandle>>,
-    /// 映像アセットの最後のフレーム（タイムラインのビデオトラックの末尾に描く）。
-    pub(crate) last_frames: BTreeMap<u64, Option<egui::TextureHandle>>,
+    /// 映像アセットの最後のフレーム（タイムラインのビデオトラックの末尾に描く）。M6.1787: ファイルとその中の所ごと
+    /// （[`crate::timeline_view::LastFrameKey`]）。
+    pub(crate) last_frames:
+        BTreeMap<crate::timeline_view::LastFrameKey, Option<egui::TextureHandle>>,
     /// M6.1428: the one of them being made on a thread of its own.
     pub(crate) last_frame_making: Option<crate::timeline_view::LastFrameMaking>,
+    /// M6.1787, for tests: the picture the Timeline Viewer last chose for the end of its timeline's last clip (the clip's
+    /// last frame, or a still clip's picture).
+    #[cfg(test)]
+    pub(crate) end_picture: Option<egui::TextureHandle>,
     /// M6.1336: the pictures of still clips on the timelines, per picture asset and Scale with the frame's shape and
     /// standard (as the Monitor shows them).
     pub(crate) still_thumbs: BTreeMap<(u64, u8), Option<egui::TextureHandle>>,
@@ -477,10 +486,10 @@ pub struct DiscCraftApp {
     /// The first frame of each motion menu's video (asset, for a 16:9 menu: M6.406).
     pub(crate) first_frames:
         std::collections::HashMap<(u64, bool), Option<(std::sync::Arc<Vec<u8>>, usize, usize)>>,
-    /// Frames of videos at a time (asset, ticks, for a video thumbnail: what it asks for), for a pop-up menu's
-    /// background and the video thumbnails in the editor.
+    /// Frames of videos at a time (asset, ticks, what is asked of it), for a pop-up menu's background and the video
+    /// thumbnails in the editor.
     pub(crate) timed_frames: std::collections::HashMap<
-        (u64, i64, Option<crate::menu_editor::ThumbnailAsk>),
+        (u64, i64, crate::menu_editor::FrameAsk),
         Option<(std::sync::Arc<Vec<u8>>, usize, usize)>,
     >,
     /// モニターに出す字幕トラック（タイムライン → 決めたときのトラック数と、出すトラック）。Encore の字幕トラックの
@@ -513,6 +522,9 @@ pub struct DiscCraftApp {
     pub(crate) playback: Option<crate::playback::Playback>,
     /// M6.1437: a playback that goes on from the playhead when the mouse button is let go.
     pub(crate) play_on: Option<crate::playback::PlayOn>,
+    /// M6.1740: the Monitor whose playhead the user put somewhere while it played (`note_playhead_put`): the playback goes
+    /// on from there at the next pass, however near it is to where it played.
+    pub(crate) playhead_put: Option<crate::monitor_show::OnMonitor>,
     /// M6.1635: the output of a playback of the Monitor that ended at the end of its timeline or slideshow, until the end of its
     /// sound is heard.
     pub(crate) monitor_heard: Option<crate::playback::HeardOut>,
@@ -761,8 +773,14 @@ pub struct DiscCraftApp {
     /// room before a build. M6.1530: and all else it makes there but the titles a Blu-ray encodes itself
     /// (`disccraft_build::room::taken_out`).
     pub(crate) taken_out: u64,
+    /// M6.1711: the videos "Untranscoded" only as the build makes again in its place what its cache has of them
+    /// (`asset.transcodeStatus`'s "madeAgain"): the check of the room before a build counts none of it.
+    pub(crate) made_again: std::collections::BTreeSet<u64>,
     /// Why a video that is otherwise a DVD's is converted for one (`asset.transcodeStatus`'s "dvdReason", M6.1033).
     pub(crate) dvd_reasons: BTreeMap<u64, Value>,
+    /// M6.1769: why an asset's Dolby Digital is converted rather than going on as it is (`asset.transcodeStatus`'s
+    /// "soundReason": it changes its form where a title plays it).
+    pub(crate) sound_reasons: BTreeMap<u64, Value>,
     /// トランスコードステータスを問い合わせたときのビルドの出力先。変わったら問い合わせ直す。
     pub(crate) transcode_for: Option<(String, OutputKind)>,
     pub(crate) transcode_dirty: bool,
@@ -839,6 +857,7 @@ impl DiscCraftApp {
             session: Session::new(),
             selection: Selection::None,
             project_clipboard: Selection::None,
+            project_clipboard_told: false,
             status: tl!("DiscCraft started").to_string(),
             status_of_chosen: None,
             language,
@@ -885,6 +904,8 @@ impl DiscCraftApp {
             thumbnails: BTreeMap::new(),
             last_frames: BTreeMap::new(),
             last_frame_making: None,
+            #[cfg(test)]
+            end_picture: None,
             still_thumbs: BTreeMap::new(),
             waveforms: crate::waveforms::Waveforms::default(),
             asset_files: BTreeMap::new(),
@@ -951,6 +972,7 @@ impl DiscCraftApp {
             monitor_look_gap: 0.0,
             monitor_look_gap_at: None,
             play_on: None,
+            playhead_put: None,
             slide_to_show: None,
             playback_speed: 1.0,
             clip_cache: crate::playback::ClipCache::default(),
@@ -1161,7 +1183,9 @@ impl DiscCraftApp {
             transcode_queue_checked: None,
             transcode_fits: BTreeMap::new(),
             taken_out: 0,
+            made_again: std::collections::BTreeSet::new(),
             dvd_reasons: BTreeMap::new(),
+            sound_reasons: BTreeMap::new(),
             transcode_for: None,
             transcode_dirty: true,
             disc: crate::disc_writer::DiscWriter::default(),
@@ -1461,6 +1485,11 @@ impl DiscCraftApp {
 
     /// ようこそ画面と新規プロジェクトダイアログを描き、選ばれたことを実行する。
     fn show_welcome(&mut self, ui: &mut Ui) {
+        // M6.1768: the question about unsaved work an earlier run left comes first. The start screen was over it, and
+        // nothing told of the work until a project was made or opened there, or it was closed.
+        if self.recovery.asks() {
+            return;
+        }
         let Some(choice) = self.welcome.show(ui, &self.recent) else {
             return;
         };
@@ -2052,6 +2081,7 @@ impl DiscCraftApp {
         self.usage_dirty = true;
         self.check_dirty = true;
         self.transcode.clear();
+        self.made_again.clear();
         self.transcode_dirty = true;
         self.render_lines = crate::render_lines::RenderLines::default();
     }
@@ -2203,6 +2233,8 @@ impl DiscCraftApp {
                     // 取り消しなどでボタンが減ったら、なくなった番号を選択から外す。
                     let count = menu.buttons.len();
                     self.selected_buttons.retain(|index| *index < count);
+                    // M6.1707: and the layers of its PSD that are locked now.
+                    self.let_go_of_locked_psd_layers(id);
                 }
                 None => {
                     self.selection = Selection::None;
@@ -2417,8 +2449,15 @@ impl DiscCraftApp {
     /// M6.1652: `timeline.moveChapter` with `params`, from the drag of a chapter's marker and the In of its sheet, as
     /// [`Self::run_command`]. Where another chapter is on the GOP it would go to, it stays where it was and the status
     /// bar says nothing, as in Encore CS6 (docs/encore-behavior.md 9.150; it said the engine's English, "there is
-    /// already a chapter at this GOP").
+    /// already a chapter at this GOP"). M6.1757: nor where Encore CS6 keeps it ([`Self::chapter_moves_to`]: near the start,
+    /// the end and the other chapter points; docs/encore-behavior.md 9.163). (A time that cannot be read is the engine's
+    /// to refuse.)
     pub(crate) fn move_chapter(&mut self, params: Value) -> Option<Value> {
+        if let Some((id, index, seconds)) = self.chapter_move_asked(&params)
+            && !self.chapter_moves_to(id, index, seconds)
+        {
+            return None;
+        }
         let status = self.status.clone();
         match self.run_command_for("timeline.moveChapter", params) {
             Ok(value) => Some(value),
@@ -2429,6 +2468,41 @@ impl DiscCraftApp {
                 None
             }
         }
+    }
+
+    /// M6.1757: `timeline.addChapter` at `ticks` of timeline `id` from Add Chapter Point (the Monitor's button, the
+    /// Timeline menu and its *, the timeline's right-click menu), as [`Self::run_command`]: 0.4 seconds or more from the
+    /// other chapter points (`"apart"`), as Encore CS6 adds one (docs/encore-behavior.md 9.163); where none goes, nothing
+    /// is added and the status bar says nothing. It went where it was asked for (on a GOP, the one at or before it),
+    /// however near another one.
+    pub(crate) fn add_chapter_at(&mut self, id: TimelineId, ticks: i64) -> Option<Value> {
+        let status = self.status.clone();
+        let params = json!({ "timeline": id.0, "time": ticks, "apart": true });
+        match self.run_command_for("timeline.addChapter", params) {
+            Ok(value) => Some(value),
+            Err(error) => {
+                if error.ends_with(disccraft_engine::CHAPTER_TOO_NEAR) {
+                    self.status = status;
+                }
+                None
+            }
+        }
+    }
+
+    /// M6.1757: the timeline, the chapter point and the time (seconds) `timeline.moveChapter` `params` ask for: its
+    /// `"timecode"` on the frames of the timeline's timecode, or its `"time"` in ticks. `None` where they cannot be read.
+    fn chapter_move_asked(&self, params: &Value) -> Option<(TimelineId, usize, f64)> {
+        let id = TimelineId(params.get("timeline")?.as_u64()?);
+        let index = usize::try_from(params.get("chapter")?.as_u64()?).ok()?;
+        let ticks = match params.get("timecode").and_then(Value::as_str) {
+            Some(typed) => {
+                let (num, den) = crate::timeline_view::timecode_rate(&self.session.project, id);
+                let rate = disccraft_project::FrameRate::new(i64::from(num), i64::from(den));
+                disccraft_project::parse_time_at(typed, rate).ok()?.0
+            }
+            None => params.get("time")?.as_i64()?,
+        };
+        Some((id, index, crate::timeline_view::ticks_to_seconds(ticks)))
     }
 
     /// [`Self::run_command`], with the error's text (M9.74: the control channel passes it on). M6.1270: in a combined
@@ -2683,10 +2757,16 @@ impl DiscCraftApp {
         self.usage_dirty = false;
         // A query: through `run_command` it would mark the project edited and start the check, which started
         // this again, on every frame.
+        let asked = disccraft_build::not_waited();
         let Some(value) = self.run_query("disc.usage", json!({})) else {
             return false;
         };
         self.usage = parse_usage(&value);
+        // M6.1718: worked out without what is read on a thread of its own (a Matroska file's video, read through for its
+        // bytes and frames): worked out again off this thread, which waits for it. It stayed until the next edit.
+        if disccraft_build::not_waited() != asked {
+            self.usage_dirty = true;
+        }
         true
     }
 
@@ -3064,15 +3144,35 @@ impl DiscCraftApp {
     /// The file chosen to replace asset `id`'s. M6.1603: once the files it needs are read (the clips of a long MPEG-2 video
     /// stay where they are by its GOPs, which are read on a thread of their own, M6.1399), as an edit put off is; then what it
     /// did to the clips is said ([`Self::tell_of_replaced_file`]).
+    ///
+    /// M6.1725: and once what it asks of the new file is asked ahead, on a thread of its own, the file opened there as a
+    /// timeline's is ([`Self::still_asked_opening`]; the status bar says it is being read): it opened the file on the window's
+    /// thread, which read all of a program or transport stream for its index (30 to 66 MiB of files of 12 seconds), held
+    /// for a tenth of a second or more for each reading on a network drive. A small file on a local disk is asked in a
+    /// moment, and replaced at once, as before. Put off, it is one Edit ▸ Undo, and what is asked for meanwhile waits in
+    /// line behind it, as behind any edit put off.
     pub(crate) fn relink_asset_to(&mut self, id: AssetId, path: &Path) {
         let path = path.to_path_buf();
+        let kind = self.session.project.assets.get(&id).map(|asset| asset.kind);
+        let asking = match kind {
+            Some(kind) if !disccraft_build::waits_for_answers() => self.still_asked_opening(
+                [(kind, path.clone())],
+                disccraft_build::Ahead::Timeline,
+                true,
+            ),
+            _ => Vec::new(),
+        };
         if !self.put_off.is_empty() {
             if disccraft_build::waits_for_answers() {
                 self.make_put_off(true);
             } else {
-                self.put_off(Vec::new(), move |app| app.relink_asset_now(id, &path));
+                self.put_off(asking, move |app| app.relink_asset_now(id, &path));
                 return;
             }
+        }
+        if !asking.is_empty() {
+            self.put_off(asking, move |app| app.relink_asset_now(id, &path));
+            return;
         }
         if let Err(paths) = self.relink_asset_now(id, &path) {
             self.put_off(paths, move |app| app.relink_asset_now(id, &path));
@@ -3628,7 +3728,7 @@ impl DiscCraftApp {
     }
 
     /// M6.1586: whether what is typed is of what the Properties panel shows, so that its field can have the keyboard.
-    fn typed_is_shown(&self) -> bool {
+    pub(crate) fn typed_is_shown(&self) -> bool {
         match &self.pending_text {
             Some(PendingText::Name { item, .. }) => self.selection == *item,
             Some(PendingText::ButtonText { menu, button, .. }) => {

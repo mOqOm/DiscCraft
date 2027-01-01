@@ -261,7 +261,9 @@ fn pictures(path: &Path, standard: VideoStandard) -> Option<Arc<Vec<SizedPicture
     if let Some(found) = known.lock().ok()?.get(&key) {
         return Some(Arc::clone(found));
     }
-    let (video, _) = source::load_video(path).ok()?;
+    // (M6.1701: a file of the project's own, or its video taken out of its program or transport stream, as large as a file
+    // of the project may be.)
+    let (video, _) = source::load_video(path, source::max_input_bytes()).ok()?;
     let sized = video.pictures.iter().map(|picture| SizedPicture {
         bytes: picture.len as u64,
         fields: 2 + i64::from(picture.repeat_first_field),
@@ -540,7 +542,7 @@ mod tests {
         for file in std::fs::read_dir(&cache)? {
             let path = file?.path();
             if path.extension().is_some_and(|extension| extension == "m2v") {
-                let (video, _) = crate::source::load_video(&path)?;
+                let (video, _) = crate::source::load_video(&path, u64::MAX)?;
                 rates.push(video.sequence.bit_rate_400 * 400);
             }
         }

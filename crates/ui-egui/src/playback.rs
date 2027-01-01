@@ -13,6 +13,8 @@ use disccraft_engine::{Player, PlayerAudio, PlayerFrame, PlayerStatus};
 use disccraft_project::{AssetId, AudioTrack, TimelineId};
 
 /// 再生ヘッドを利用者が動かしたとみなすずれ（秒）。M6.1437: これより動いていたら、Encore と同じくそこから再生を続ける。
+/// M6.1740: the user's moves of the playhead (a clip moved, a click on the ruler, a step of a frame and so on) say so
+/// themselves ([`DiscCraftApp::note_playhead_put`]), however near they put it.
 const MOVED_BY_USER: f64 = 0.25;
 
 /// M6.1677: how long (seconds) a playhead dragged with the button held stays put before a playback goes on from there, as
@@ -454,6 +456,23 @@ impl DiscCraftApp {
             .map(|playback| playback.shown)
             .or_else(|| self.play_on.as_ref().map(|play_on| play_on.on));
         on == Some(OnMonitor::Timeline(id))
+    }
+
+    /// M6.1740: the user put the playhead of `on` somewhere while it plays (in the Timeline Viewer, on the Monitor, with
+    /// the keys, a subtitle step, a chapter opened, a slide clicked or moved): the playback goes on from there at the next
+    /// pass, however near that is to where it plays, as Encore CS6's goes on (docs/encore-behavior.md 9.105 and 9.155).
+    /// (It went on from where it played when the playhead was put within [`MOVED_BY_USER`] of it: a subtitle clip moved
+    /// to start 0.2 s before the playhead did not take the playback along, nor a frame stepped.)
+    pub(crate) fn note_playhead_put(&mut self, on: OnMonitor) {
+        if self.is_playing() {
+            self.playhead_put = Some(on);
+        }
+    }
+
+    /// M6.1740: where the Monitor's playback began (seconds), for the tests: from where it plays on.
+    #[cfg(test)]
+    pub(crate) fn playback_from(&self) -> Option<f64> {
+        self.playback.as_ref().map(|playback| playback.from)
     }
 
     /// What `on` plays now.
@@ -1274,6 +1293,8 @@ impl DiscCraftApp {
 
     /// 描くたびに呼ぶ: 新しいフレームをモニターに映して再生ヘッドを進め、終わりや失敗で止める。
     pub(crate) fn poll_playback(&mut self, ctx: &egui::Context) {
+        // (M6.1740: put since the last pass; with a playback waiting to go on, it goes on from the playhead anyway.)
+        let put = self.playhead_put.take();
         self.let_heard_out_go(ctx);
         if let Some((show, slide)) = self.slide_to_show.take() {
             self.stop_playback();
@@ -1318,7 +1339,10 @@ impl DiscCraftApp {
         // M6.1437: as in Encore, a playhead moved while it plays plays on from there (it stopped), and so does an edit that
         // leaves the clips and slides there are; one that adds or removes some stops it (it played on what was there when it
         // began).
-        let mut again = (here - playback.last).abs() > MOVED_BY_USER;
+        // M6.1740: and one that the user put somewhere, however near (`note_playhead_put`); not where the playback put it
+        // last (as Preview from Here does as it starts it), which is where it plays.
+        let moved = (here - playback.last).abs();
+        let mut again = moved > MOVED_BY_USER || (put == Some(on) && moved > 0.0);
         if playback.revision != self.session.revision {
             let now = self.played(on);
             let Some(playback) = self.playback.as_mut() else {
@@ -1502,6 +1526,18 @@ impl DiscCraftApp {
     }
 }
 
+/// M6.1749: how near a timeline's start and its end Add Chapter Point adds none, in seconds: Encore CS6 greys it before
+/// 12 frames of NTSC (0.4004 s) and 10 of PAL (0.4 s) and on the last 11 and 10 (docs/encore-behavior.md 9.162).
+const CHAPTER_MARGIN: f64 = 0.4;
+
+/// M6.1749: whether a chapter point at `seconds` of a timeline of `fps` frames a second is [`CHAPTER_MARGIN`] or more after
+/// its start, and (given its `end`) more than that before its end, on the frames nearest them.
+fn chapter_clear_of_ends(seconds: f64, end: Option<f64>, fps: f64) -> bool {
+    let fps = if fps.is_finite() { fps.max(1.0) } else { 1.0 };
+    let (frame, margin) = ((seconds * fps).round(), CHAPTER_MARGIN * fps);
+    frame >= margin - 1e-6 && end.is_none_or(|end| (end * fps).round() - frame > margin + 1e-6)
+}
+
 /// One video clip of a timeline, in seconds.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct ClipSpan {
@@ -1540,6 +1576,19 @@ pub(crate) fn clip_at(spans: &[ClipSpan], seconds: f64) -> Option<(ClipSpan, f64
         .or_else(|| spans.first())?;
     let inside = (seconds - clip.start).clamp(0.0, clip.duration.max(0.0));
     Some((*clip, clip.source + inside))
+}
+
+/// M6.1743: whether `seconds` is at the end of the video clips `spans` or past it (from half a frame at `fps` before it),
+/// where the Monitor shows black, as Encore CS6's (docs/encore-behavior.md 9.161). Not while a clip's length is unknown.
+pub(crate) fn past_the_video(spans: &[ClipSpan], seconds: f64, fps: f64) -> bool {
+    if spans.is_empty() || spans.iter().any(|clip| clip.duration <= 0.0) {
+        return false;
+    }
+    let end = spans
+        .iter()
+        .map(|clip| clip.start + clip.duration)
+        .fold(f64::NEG_INFINITY, f64::max);
+    seconds >= end - 0.5 / fps.max(1.0)
 }
 
 /// Whether `seconds` falls in a gap: in front of a clip and not inside the clip before it. A gap plays black.
@@ -1770,18 +1819,56 @@ impl DiscCraftApp {
     /// M6.1348: whether a chapter point can go at `seconds` of timeline `id`: up to the end of its video, its sound and
     /// its subtitles, not in the black that a chapter an edit left past them goes on with (Encore CS6 greys Add Chapter
     /// Point there; the engine refuses it). M6.1590: nor on a timeline of 99 chapters ([`Self::chapters_full`]).
+    /// M6.1743: on a frame before that end, not on the end itself, where → and Page Down take the playhead (Encore CS6
+    /// greys Add Chapter there too, docs/encore-behavior.md 9.161). M6.1749: from [`CHAPTER_MARGIN`] after the start, and
+    /// more than that before the end, as Encore CS6 greys it in a DVD's and a Blu-ray Disc's timeline
+    /// (docs/encore-behavior.md 9.162: in the first 12 frames and the last 11 of NTSC, the first 10 and the last 10 of
+    /// PAL); before, from the first frame up to the last.
     pub(crate) fn chapter_fits(&mut self, id: TimelineId, seconds: f64) -> bool {
         if self.chapters_full(id) {
             return false;
         }
-        let clips = self.timeline_clips(id);
-        // (While a clip's length cannot be read, the engine decides.)
-        if clips.iter().any(|clip| clip.duration <= 0.0) {
-            return true;
+        // (In its frames, M6.1406.)
+        let (num, den) = crate::timeline_view::timecode_rate(&self.session.project, id);
+        let fps = f64::from(num) / f64::from(den.max(1));
+        if !chapter_clear_of_ends(seconds, None, fps) {
+            return false;
         }
-        let video = clips.last().map_or(0.0, |clip| clip.start + clip.duration);
-        let half = 0.5 / self.playback_fps().max(1.0);
-        seconds <= self.content_end_seconds(id, video) + half
+        // (While it cannot be read, the engine decides.)
+        let end = self.chapter_end_seconds(id);
+        end.is_none_or(|end| chapter_clear_of_ends(seconds, Some(end), fps))
+    }
+
+    /// M6.1757: where timeline `id` ends for the 0.4 seconds a chapter point keeps from it ([`Self::chapter_fits`],
+    /// [`Self::chapter_moves_to`]): the end of its video, its sound and its subtitles. `None` while the length of a clip
+    /// cannot be read, and on a timeline of no video that of a sound clip, or where it has neither sound nor subtitles.
+    /// (A timeline of no video, of sound or subtitles alone, was let have one up to its end: its clip of no video was
+    /// taken for one whose length could not be read; Encore CS6 keeps the 0.4 seconds there too, docs/encore-behavior.md
+    /// 9.162.)
+    fn chapter_end_seconds(&mut self, id: TimelineId) -> Option<f64> {
+        let found = self.session.project.timeline(id)?;
+        let video = if found.is_empty() {
+            let sounds: Vec<AssetId> = (found.audio.iter())
+                .flat_map(|track| track.clips().into_iter().map(|(_, clip)| clip.asset))
+                .collect();
+            if sounds.is_empty() && found.subtitles.is_empty() {
+                return None;
+            }
+            if sounds
+                .into_iter()
+                .any(|sound| self.asset_sound_seconds(sound).is_none())
+            {
+                return None;
+            }
+            0.0
+        } else {
+            let clips = self.timeline_clips(id);
+            if clips.iter().any(|clip| clip.duration <= 0.0) {
+                return None;
+            }
+            clips.last().map_or(0.0, |clip| clip.start + clip.duration)
+        };
+        Some(self.content_end_seconds(id, video))
     }
 
     /// M6.1598: whether Add Chapter Point adds a chapter point at `seconds` of timeline `id`: where one fits
@@ -1796,6 +1883,40 @@ impl DiscCraftApp {
                 .any(|chapter| (chapter.time.seconds() - seconds).abs() < half)
         });
         !on_point && self.chapter_fits(id, seconds)
+    }
+
+    /// M6.1757: whether chapter point `index` of timeline `id` goes to `seconds` when its marker is dragged there or its
+    /// In is typed, as in Encore CS6 (docs/encore-behavior.md 9.163): more than [`CHAPTER_MARGIN`] after the start (M6.1777,
+    /// 9.164: it went to just that, the 10th frame of PAL, where one is added), more than that before the end
+    /// ([`Self::chapter_fits`]'s), and that or more from every other chapter point, on the frames of its timecode;
+    /// elsewhere it stays. (Where it goes is the engine's: on a GOP's head, M6.1652.) Before, it went anywhere from the
+    /// second frame to the end.
+    pub(crate) fn chapter_moves_to(&mut self, id: TimelineId, index: usize, seconds: f64) -> bool {
+        if !seconds.is_finite() {
+            return false;
+        }
+        let (num, den) = crate::timeline_view::timecode_rate(&self.session.project, id);
+        let fps = f64::from(num) / f64::from(den.max(1));
+        let fps = if fps.is_finite() { fps.max(1.0) } else { 1.0 };
+        let (frame, margin) = ((seconds * fps).round(), CHAPTER_MARGIN * fps);
+        // M6.1777: more than 0.4 seconds after the start, as before the end: Encore CS6 moves none to the 10th frame of
+        // PAL (docs/encore-behavior.md 9.164), where it adds one; 12 of NTSC and 10 of 23.976 are more.
+        if frame <= margin + 1e-6 {
+            return false;
+        }
+        let near_another = self.session.project.timeline(id).is_some_and(|timeline| {
+            (timeline.chapters.iter().enumerate())
+                .filter(|(other, _)| *other != index)
+                .any(|(_, chapter)| {
+                    ((chapter.time.seconds() * fps).round() - frame).abs() < margin - 1e-6
+                })
+        });
+        if near_another {
+            return false;
+        }
+        // (While it cannot be read, the engine decides.)
+        let end = self.chapter_end_seconds(id);
+        end.is_none_or(|end| chapter_clear_of_ends(seconds, Some(end), fps))
     }
 
     /// Notes whether Add Chapter Point adds a chapter point at the playhead of timeline `id` (`adds`), for the row of the
@@ -1881,6 +2002,38 @@ impl DiscCraftApp {
         let (num, den) = crate::timeline_view::frame_rate(self.session.project.settings.standard);
         let frames = f64::from(disccraft_build::sound_frames_at(end, num, den));
         Some(frames / fps)
+    }
+
+    /// M6.1743: where the audio clips of timeline `id` start and end, in seconds, for Page Up and Page Down: an end with
+    /// the black the clip keeps after its sound, in the frames Encore counts for its sound (as [`Self::sound_end_seconds`]:
+    /// 20 s of sound ends at 19;29 of NTSC, where Encore CS6 stops). A file whose length is not known yet has its start
+    /// alone.
+    pub(crate) fn sound_clip_edges(&mut self, id: TimelineId) -> Vec<f64> {
+        let Some(tracks) = self
+            .session
+            .project
+            .timeline(id)
+            .map(|timeline| timeline.audio.clone())
+        else {
+            return Vec::new();
+        };
+        let (num, den) = crate::timeline_view::frame_rate(self.session.project.settings.standard);
+        let frame = f64::from(den.max(1)) / f64::from(num.max(1));
+        let mut edges = Vec::new();
+        for track in &tracks {
+            for (_, clip) in track.clips() {
+                let start = f64::from(clip.start) * frame;
+                edges.push(start);
+                let file = self.asset_sound_seconds(clip.asset);
+                if let (Some(length), _) =
+                    crate::timeline_view::audio_clip_extent(file, &clip, (num, den))
+                {
+                    let frames = disccraft_build::sound_frames_at(start + length, num, den);
+                    edges.push(f64::from(frames) * frame);
+                }
+            }
+        }
+        edges
     }
 }
 
@@ -3230,6 +3383,31 @@ mod gap_tests {
     /// chapter goes on any frame of it, and the playback goes on from the video's end over black to the sound's.
     /// M6.1348: a chapter left past the sound by its trim makes the timeline go on in black to 12 frames after it,
     /// where Add Chapter Point is grey.
+    /// M6.1749: Add Chapter Point is grey on the first 0.4 s of a timeline and the last 0.4 s and less, as Encore CS6's in
+    /// a DVD's and a Blu-ray Disc's (docs/encore-behavior.md 9.162): 12 frames of NTSC and 11 before the end, 10 of PAL
+    /// and 10 before the end. (It was grey only on the first frame and the end.)
+    #[test]
+    fn add_chapter_point_keeps_off_the_start_and_the_end() {
+        let ntsc = 30_000.0 / 1_001.0;
+        let fits = |frame: f64, end: f64, fps: f64| {
+            (
+                super::chapter_clear_of_ends(frame / fps, None, fps),
+                super::chapter_clear_of_ends(frame / fps, Some(end / fps), fps),
+            )
+        };
+        // A timeline of 9 s of NTSC (270 frames).
+        assert_eq!(fits(11.0, 270.0, ntsc), (false, false));
+        assert_eq!(fits(12.0, 270.0, ntsc), (true, true));
+        assert_eq!(fits(258.0, 270.0, ntsc), (true, true));
+        assert_eq!(fits(259.0, 270.0, ntsc), (true, false));
+        assert_eq!(fits(270.0, 270.0, ntsc), (true, false));
+        // Of 8 s of PAL (200 frames).
+        assert_eq!(fits(9.0, 200.0, 25.0), (false, false));
+        assert_eq!(fits(10.0, 200.0, 25.0), (true, true));
+        assert_eq!(fits(189.0, 200.0, 25.0), (true, true));
+        assert_eq!(fits(190.0, 200.0, 25.0), (true, false));
+    }
+
     #[test]
     fn sound_past_the_video_plays_black_after_it() {
         let dir = disccraft_test_support::TempDir::new("monitor-sound-past-video").unwrap();
@@ -3293,7 +3471,8 @@ mod gap_tests {
         let playback = window.app.playback.as_ref().unwrap();
         assert!((playback.clip_end - seconds).abs() < 1e-9);
         window.app.stop_playback();
-        assert!(window.app.chapter_fits(id, 58.0 / fps));
+        // (M6.1749: 12 frames or more before the end.)
+        assert!(window.app.chapter_fits(id, 48.0 / fps));
         // M6.1348: the sound trimmed to frame 40, the chapter at 47 stays past its end, as in Encore CS6; the timeline
         // goes on in black to 12 frames after it (the disc's title), where no chapter point can be added.
         let _ = window.run(
@@ -3308,12 +3487,15 @@ mod gap_tests {
             window.app.black_until(id, &clips, 50.0 / fps),
             Some(seconds)
         );
-        assert!(window.app.chapter_fits(id, 40.0 / fps));
+        assert!(window.app.chapter_fits(id, 28.0 / fps));
+        // (M6.1749: not on the last 11 frames, M6.1743: nor on the end, frame 40.)
+        assert!(!window.app.chapter_fits(id, 29.0 / fps));
+        assert!(!window.app.chapter_fits(id, 40.0 / fps));
         assert!(!window.app.chapter_fits(id, 50.0 / fps));
         crate::timeline_view::set_playhead_seconds(&ctx, id, 50.0 / fps);
         let _ = window.settle();
         assert_eq!(window.app.no_chapter_at_playhead, Some(id));
-        crate::timeline_view::set_playhead_seconds(&ctx, id, 35.0 / fps);
+        crate::timeline_view::set_playhead_seconds(&ctx, id, 25.0 / fps);
         let _ = window.settle();
         assert_eq!(window.app.no_chapter_at_playhead, None);
         // Without the chapter, the timeline ends with the sound.
@@ -3459,7 +3641,9 @@ mod gap_tests {
         assert!(!window.app.is_playing());
         // Another sound, then without the sounds. (From a frame's start: it shows the frame a time is in, and a busy computer
         // can stop it before the next one, M6.1472.)
-        crate::timeline_view::set_playhead_seconds(&ctx, id, 150.0 * 1001.0 / 30_000.0);
+        let from = 150.0 * 1001.0 / 30_000.0;
+        crate::timeline_view::set_playhead_seconds(&ctx, id, from);
+        let began = std::time::Instant::now();
         window.app.toggle_playback(&ctx);
         let two = window.run("asset.import", json!({ "path": wav("two.wav") }))["asset"].clone();
         let _ = window.pass(Vec::new());
@@ -3470,7 +3654,13 @@ mod gap_tests {
         );
         let _ = window.pass(Vec::new());
         assert!(!window.app.is_playing());
-        assert!((5.0..10.0).contains(&at(&ctx)), "{}", at(&ctx));
+        // M6.1738: where it was then, as far on from where it began as the time since at the most (it was to be under 10 s,
+        // whatever the time).
+        let (here, since) = (at(&ctx), began.elapsed().as_secs_f64());
+        assert!(
+            here >= 5.0 && here < from + since + 0.1,
+            "{here}, {since:.3} s after it began at {from}"
+        );
         for _ in 0..2 {
             let _ = window.run(
                 "timeline.removeAudioTrack",

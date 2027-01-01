@@ -39,6 +39,12 @@ been made (as in Encore). If you made the timeline first, set the First Play to 
 > - Each set also has a default button, the same one for NTSC and PAL: what is dragged from the Project panel onto a menu
 >   makes that button, linked to it ([17.7](17-advanced.md#177-five-ways-to-link-buttons)). Right-click a button in the Library and
 >   choose **Set as Default Button**. In the **General** set it is **Wide Button** until you choose another.
+> - A button the Library's **Place** puts on a menu, and one pasted on it, goes where Encore puts it: from the top-left
+>   corner of the title-safe area (a button you added from a menu: from where it was on that menu) down a column, a button high
+>   each time, past the buttons in the way (it may touch them), then into the next column a button wide. It stays as far
+>   inside the right and bottom edges as it starts from the left and top. When there is no room, it goes to the middle,
+>   over what is there. (Encore steps by each library button's own spacing.) A button dragged onto the menu is centred
+>   where it is dropped and kept inside the frame (Encore lets it hang over the edge).
 > - **New Set…** starts with a copy of the default menu and the default button of the set shown. A menu or button you chose
 >   as a default cannot be deleted until you choose another, also when it is the default of the other television standard
 >   only.
@@ -160,6 +166,20 @@ the arrows below the viewer.
 >   also comes as it is: its eyes, and its layers where they are and as large, none moved or deleted with the **Direct
 >   Select Tool** (a picture or a video put under the PSD changes none of them). The eye of a `(=1)`–`(=3)` layer in a
 >   button set (its highlight) does not change, as in Encore
+> - A PSD layer or group locked in Photoshop (any of its locks: transparency, pixels, position, artboard or all) shows a
+>   lock in the Layers panel, as in Encore, a button set too; the layers in a locked group show none but are locked with
+>   it, and a `(=1)`–`(=3)` layer in a set has no lock. A locked layer, or one in a locked group, is not chosen in the
+>   Menu Viewer: the **Direct Select Tool** picks the layer under it and does not move, resize or delete it, and its row
+>   in the Layers panel chooses nothing (with the keys too). A chosen layer that is locked (also by **Undo** or **Redo**)
+>   is let go, with the button over its set; what is chosen with it stays. A button whose set is locked is not chosen
+>   by a click or a marquee of the **Selection Tool**, nor by **Edit ▸ Select All**; choose it in the Menus panel to
+>   set its links. A locked group around button sets, such as a page's `(#)` group, locks its other layers but not
+>   the sets nor their layers, as in Encore. Click the lock to unlock the layer or the group (the status bar says
+>   **Layer unlocked**) and again to lock it (**Layer locked**), one **Undo** a click (the step is named
+>   **Change Layer Lock**). The lock is this menu's: the PSD file stays as it is, the PSD that **Edit Menu in PhotoCraft**
+>   opens has it, and another PSD, **Replace Menu…** and a PSD taken in again bring their own locks, as in Encore. A
+>   menu made in 0.1.0-alpha.31 or earlier from a PSD with locks has those layers and buttons locked now (the locks were
+>   not read): unlock them here to move them as before. A lock changes nothing on the disc
 > - In the Links list, select a page via Menu Name ▸ **Page n**
 > - The **Color Set** (**Automatic**, **Menu Default**, a named set or **Custom**, with its colors from **Menu ▸ Edit Menu Color Set…** and the
 >   highlight colors of the menu sheet) and **Automatically Route Buttons** belong to the whole menu, as in Encore: set
@@ -186,6 +206,11 @@ the arrows below the viewer.
   frame with **Align Relative to Safe Area** on). Select two or more buttons (one is enough relative to the safe area)
 - **Object ▸ Distribute ▸** **Vertically** / **Horizontally**: makes the gaps between the selected buttons equal. With
   **Distribute Relative to Safe Area** on, they are spread over the whole safe area frame
+- As in Encore, the rows of the **Object** menu (in the menu bar and in the Menu Viewer's right-click menu) and their
+  keys (such as Ctrl+B and Ctrl+L) work with the Menu Viewer or the Layers panel in use. With the Project, Menus,
+  Timelines, Build, Properties, Character, Metadata, Library or Styles panel or the Timeline Viewer in use, they are grey
+  and their keys do nothing, whatever is chosen: after typing a value in Properties, say, **click the Menu Viewer to
+  use them**. With the Menus panel in use, the arrow keys do not move the buttons chosen there either
 - **Edit ▸ Deselect All** (Shift+Ctrl+A): deselects every button selected in the menu
 - **Cut / Copy / Paste / Duplicate** (Ctrl+X / Ctrl+C / Ctrl+V / Ctrl+D), **Clear** (Delete). A copy keeps the name, the
   link and the look (effects, text format, drop shadow, subpicture, video thumbnail, PSD button set), also when pasted
@@ -193,7 +218,8 @@ the arrows below the viewer.
   three quarters as wide on 16:9, four thirds on 4:3, across from the left edge of the top one pasted, which stays. Pasted
   into another project, it keeps the look; a link that leads to nothing of the same name there is unset. When a row of
   the Project panel was copied last, **Paste** in the Menu Viewer puts a button for it (or its sound or picture) on the
-  menu instead, and makes no copy of the item ([5.3](05-assets.md#53-about-assets))
+  menu instead, and makes no copy of the item ([5.3](05-assets.md#53-about-assets)). Buttons copied in another DiscCraft
+  window after the row are what it pastes then
 - **Link**: right-click a button and choose where it goes from **Link**, at the top of the menu (timelines and their
   chapters, slideshows, playlists, other menus and their buttons); it sets all the selected buttons. **Specify Link…**
   below it opens the dialog. Other ways: [17.7](17-advanced.md#177-five-ways-to-link-buttons)

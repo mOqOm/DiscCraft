@@ -132,6 +132,9 @@ the window's picture, `disccraft_screenshot`, is added.
 > - The input and DiscCraft methods are for scripts and tests that connect to the control channel themselves; the
 >   `--bridge` tools do not have them (what the tools do stays inside the folders of
 >   [21.1](#211-the-folders-the-tools-may-use)).
+> - For such a check, start DiscCraft with `DISCCRAFT_NO_SOUND=1` in its environment: it plays no sound. Playback plays
+>   on an output of DiscCraft's own that keeps the time of a sound device and that nobody hears, and no system sound is
+>   played when a build or a writing ends.
 > - `--bridge` accepts loopback addresses only (`127.0.0.1`, `localhost`, `[::1]`).
 > - Do not put the token on a command line: give it only to DiscCraft and the bridge, through the same environment
 >   variable.

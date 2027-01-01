@@ -421,7 +421,6 @@ impl<'a> Viewer<'a> {
 
     /// The remote's Title key.
     pub fn title_key(&mut self) {
-        let blu_ray = self.blu_ray();
         let remote = self.project.settings.title_remote.clone();
         let menu = match &remote {
             Link::Menu { id, button } => Some((*id, *button)),
@@ -442,11 +441,7 @@ impl<'a> Viewer<'a> {
             return;
         }
         let Some((menu, button)) = menu else {
-            // A Blu-ray without menus starts again.
-            if let Some(id) = self.project.timelines.keys().next().filter(|_| blu_ray) {
-                (self.queue, self.instead) = (None, None);
-                self.play(PlaylistItem::Timeline(*id), 1);
-            }
+            // M6.1744: nowhere to go, on a Blu-ray too (it started again).
             return;
         };
         if matches!(self.at, At::Title(..)) {

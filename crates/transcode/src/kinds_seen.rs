@@ -12,15 +12,26 @@
 //! beside the reading, and only the bytes that can be the code of such a header are looked at closely ([`next_header`]),
 //! so the index is not made more slowly. When the index is not made by reading the file (craft-media keeps it between
 //! runs), or does not read all of it in turn, nothing is seen, and the key pictures are looked at as before.
+//!
+//! M6.1769: and where its Dolby Digital changes its form ([`crate::ac3_runs`]), in the PES packets of private stream 1.
+//!
+//! M6.1772: both are seen also where the index store first looks at a few places of the file (each run that uses the media
+//! cache does: the window, the command line, MCP), before the index reads all of it in turn: what is read ahead of what was
+//! read in turn is passed over, and seen as it is read in turn. Such a reading was taken for one that does not read all of
+//! the file in turn, and nothing was seen: from M6.1410 on, the kinds of the pictures were seen in the tests alone, which
+//! have no media cache. When the index is kept from before, the file is read through for it once
+//! ([`crate::programmes::seen_by_reading`]).
 
 use std::collections::HashMap;
 use std::io;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::thread::JoinHandle;
 
 use craft_media::source::ByteSource;
 
+use crate::ac3_runs::{PRIVATE, SoundSeen, Walk};
 use crate::h264_sps;
 use crate::picture_kinds::{Kind, Mpeg2Kind};
 
@@ -40,11 +51,13 @@ const MOST_HELD: usize = 4 << 20;
 /// How many bytes of a file tell whether it is a transport or a program stream.
 const FORM_BYTES: usize = 4096;
 
-/// A stream of a file: a transport stream's PID, or a program stream's stream id.
+/// A stream of a file: a transport stream's PID, or a program stream's stream id (M6.1769: or the number of a substream of
+/// its private stream 1, a DVD's Dolby Digital).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum Of {
     Pid(u16),
     Ps(u8),
+    Sub(u8),
 }
 
 /// How a stream's pictures are coded, as its first PES packets show.
@@ -331,6 +344,11 @@ struct Watch {
     /// Which of them each PID's (one more than its place; 0: none), and each program stream's video stream id's.
     pids: Vec<u16>,
     ids: [u16; 16],
+    /// M6.1769: the streams of private stream 1, with their Dolby Digital ([`Walk`]); which of them each PID's, and each of a
+    /// program stream's substreams 0x80 to 0x87.
+    sounds: Vec<(Of, Walk)>,
+    sound_pids: Vec<u16>,
+    subs: [u16; 8],
 }
 
 impl Watch {
@@ -345,6 +363,9 @@ impl Watch {
             streams: Vec::new(),
             pids: Vec::new(),
             ids: [0; 16],
+            sounds: Vec::new(),
+            sound_pids: Vec::new(),
+            subs: [0; 8],
         }
     }
 
@@ -355,7 +376,8 @@ impl Watch {
         }
         let end = offset.saturating_add(bytes.len() as u64);
         if offset > self.frontier {
-            self.lose();
+            // M6.1772: read ahead (craft-media's index store looks at a few places of a file first): passed over, and seen
+            // when it is read in turn. (When the end is not reached in turn, nothing is seen.)
             return;
         }
         if end <= self.frontier {
@@ -393,6 +415,8 @@ impl Watch {
         self.held = Vec::new();
         self.streams = Vec::new();
         self.pids = Vec::new();
+        self.sounds = Vec::new();
+        self.sound_pids = Vec::new();
     }
 
     /// The stream `of`, which the table's `slot` finds; added when it is not there yet.
@@ -408,6 +432,17 @@ impl Watch {
         streams
             .get_mut(usize::from(*slot).checked_sub(1)?)
             .map(|(_, stream)| stream)
+    }
+
+    /// M6.1769: the stream of private stream 1 `of`, which the table's `slot` finds; added when it is not there yet.
+    fn sound<'a>(sounds: &'a mut Vec<(Of, Walk)>, slot: &mut u16, of: Of) -> Option<&'a mut Walk> {
+        if *slot == 0 {
+            sounds.push((of, Walk::default()));
+            *slot = u16::try_from(sounds.len()).ok()?;
+        }
+        sounds
+            .get_mut(usize::from(*slot).checked_sub(1)?)
+            .map(|(_, walk)| walk)
     }
 
     /// Looks at the transport packets held, `size` bytes apart.
@@ -497,6 +532,16 @@ impl Watch {
             {
                 let (pts, bytes) = pes_parts(packet);
                 stream.begin(pts, bytes, false);
+            } else if code == PRIVATE {
+                // M6.1769: a substream of Dolby Digital, behind its number, how many frames start in it and where the first
+                // one does (four bytes).
+                let (pts, bytes) = pes_parts(packet);
+                if let Some(&sub) = bytes.first()
+                    && let Some(slot) = self.subs.get_mut(usize::from(sub.wrapping_sub(0x80)))
+                    && let Some(walk) = Self::sound(&mut self.sounds, slot, Of::Sub(sub))
+                {
+                    walk.begin(pts, bytes.get(4..).unwrap_or_default());
+                }
             }
             at = at.saturating_add(length);
         }
@@ -522,6 +567,27 @@ impl Watch {
         };
         if self.pids.is_empty() {
             self.pids = vec![0; 1 << 13];
+            self.sound_pids = vec![0; 1 << 13];
+        }
+        // M6.1769: Dolby Digital in the PES packets of private stream 1.
+        if let Some(sound) = self.sound_pids.get_mut(usize::from(pid)) {
+            if flags & 0x40 != 0 {
+                if let [0, 0, 1, PRIVATE, ..] = payload
+                    && let Some(walk) = Self::sound(&mut self.sounds, sound, Of::Pid(pid))
+                {
+                    let (pts, bytes) = pes_parts(payload);
+                    walk.begin(pts, bytes);
+                    return;
+                }
+            } else if *sound != 0 {
+                if let Some((_, walk)) = usize::from(*sound)
+                    .checked_sub(1)
+                    .and_then(|place| self.sounds.get_mut(place))
+                {
+                    walk.take(payload);
+                }
+                return;
+            }
         }
         let Some(slot) = self.pids.get_mut(usize::from(pid)) else {
             return;
@@ -544,17 +610,21 @@ impl Watch {
         }
     }
 
-    /// What was seen, when all of the file was read in turn.
-    fn seen(self) -> Option<Seen> {
+    /// What was seen, when all of the file was read in turn: of its video streams, and (M6.1769) of its Dolby Digital.
+    fn seen(self) -> Option<(Seen, SoundSeen)> {
         let whole = !self.is_broken
             && self.frontier >= self.length
             && matches!(self.form, Form::Ts(_) | Form::Ps);
         whole.then(|| {
-            self.streams
-                .into_iter()
+            let kinds = (self.streams.into_iter())
                 .filter(|(_, stream)| stream.coding.is_some())
                 .map(|(of, stream)| (of, (!stream.is_lost).then_some(stream.changes)))
-                .collect()
+                .collect();
+            let sound = self.sounds.into_iter();
+            (
+                kinds,
+                sound.map(|(of, walk)| (of, walk.changes())).collect(),
+            )
         })
     }
 }
@@ -579,6 +649,8 @@ enum Watcher {
 pub(crate) struct Watched<'a, S> {
     inner: &'a S,
     watcher: Watcher,
+    /// M6.1772: how many bytes were read through it.
+    read: AtomicU64,
 }
 
 impl<'a, S: ByteSource> Watched<'a, S> {
@@ -593,6 +665,7 @@ impl<'a, S: ByteSource> Watched<'a, S> {
             return Self {
                 inner,
                 watcher: Watcher::Here(Mutex::new(Watch::new(length))),
+                read: AtomicU64::new(0),
             };
         }
         let (to, from) = sync_channel::<(u64, Vec<u8>)>(WAITING);
@@ -615,11 +688,37 @@ impl<'a, S: ByteSource> Watched<'a, S> {
             },
             Err(_) => Watcher::Here(Mutex::new(Watch::new(length))),
         };
-        Self { inner, watcher }
+        Self {
+            inner,
+            watcher,
+            read: AtomicU64::new(0),
+        }
     }
 
-    /// Where the kinds of the pictures of each video stream change, when all of the file was read in turn.
-    pub(crate) fn seen(self) -> Option<Seen> {
+    /// M6.1772: whether as many bytes were read through it as the file has (in turn or not): not when craft-media's index
+    /// store kept its index from before, and looked at a few places of it alone.
+    pub(crate) fn was_read(&self) -> bool {
+        self.read.load(Ordering::Relaxed) >= self.inner.len()
+    }
+
+    /// M6.1772: reads all of the file through it, in turn, a mebibyte at a time.
+    pub(crate) fn read_all(&self) -> io::Result<()> {
+        const PIECE: u64 = 1 << 20;
+        let length = self.inner.len();
+        let mut buffer = Vec::new();
+        let mut at = 0_u64;
+        while at < length {
+            let piece = length.saturating_sub(at).min(PIECE);
+            buffer.resize(usize::try_from(piece).map_err(io::Error::other)?, 0);
+            self.read_at(at, &mut buffer)?;
+            at = at.saturating_add(piece);
+        }
+        Ok(())
+    }
+
+    /// Where the kinds of the pictures of each video stream change, when all of the file was read in turn (M6.1769: and
+    /// where its Dolby Digital changes its form).
+    pub(crate) fn seen(self) -> Option<(Seen, SoundSeen)> {
         let watch = match self.watcher {
             Watcher::Apart { to, thread, .. } => {
                 drop(to);
@@ -638,6 +737,7 @@ impl<S: ByteSource> ByteSource for Watched<'_, S> {
 
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
         self.inner.read_at(offset, buf)?;
+        let _ = self.read.fetch_add(buf.len() as u64, Ordering::Relaxed);
         match &self.watcher {
             Watcher::Apart { to, back, .. } => {
                 let mut bytes = back
@@ -729,6 +829,11 @@ mod tests {
 
     /// [`read_through`] on a thread of its own when `apart`.
     fn read_in(bytes: &[u8], chunk: usize, apart: bool) -> Option<Seen> {
+        read_all_in(bytes, chunk, apart).map(|(kinds, _)| kinds)
+    }
+
+    /// [`read_in`], with what is seen of the Dolby Digital (M6.1769).
+    fn read_all_in(bytes: &[u8], chunk: usize, apart: bool) -> Option<(Seen, SoundSeen)> {
         let file = Bytes(bytes.to_vec());
         let watched = Watched::apart(&file, apart);
         let mut buf = vec![0; 1000.min(bytes.len())];
@@ -879,6 +984,47 @@ mod tests {
         }
     }
 
+    /// M6.1772: the same, where the index store first looks at a few places of the file (each run with the media cache
+    /// does), and the index reads all of it in turn after: what is read ahead is passed over. Before, nothing was seen
+    /// then (`None`). Its end not read in turn after, nothing is.
+    #[test]
+    fn the_kinds_are_seen_past_a_look_ahead() {
+        for size in [188, 192] {
+            let bytes = transport(size);
+            let wanted = told(read_through(&bytes, 777).as_ref());
+            assert!(wanted.is_some(), "{size}");
+            let file = Bytes(bytes.clone());
+            let read = |watched: &Watched<'_, Bytes>, at: usize, length: usize| {
+                let mut buf = vec![0; length.min(bytes.len() - at)];
+                watched.read_at(at as u64, &mut buf).unwrap();
+            };
+            let ahead = [
+                0,
+                bytes.len() / 7,
+                bytes.len() / 3,
+                bytes.len() / 2,
+                bytes.len() - 100,
+            ];
+            for apart in [true, false] {
+                let watched = Watched::apart(&file, apart);
+                for at in ahead {
+                    read(&watched, at, 4096);
+                }
+                for at in (0..bytes.len()).step_by(777) {
+                    read(&watched, at, 777);
+                }
+                let seen = watched.seen().map(|(kinds, _)| kinds);
+                assert_eq!(told(seen.as_ref()), wanted, "{size}, {apart}");
+                let watched = Watched::apart(&file, apart);
+                for at in ahead {
+                    read(&watched, at, 4096);
+                }
+                read(&watched, 0, bytes.len() / 2);
+                assert!(watched.seen().is_none(), "{size}, {apart}");
+            }
+        }
+    }
+
     /// Nothing is seen of a file that is not read whole in turn, nor of one that is neither stream; the time stamp of a
     /// header in a packet without one is the next packet's.
     #[test]
@@ -969,6 +1115,132 @@ mod tests {
                 .collect();
             assert_eq!(pts, [0, 7 * 3600, 8 * 3600], "{mpeg1}");
         }
+    }
+
+    /// M6.1769: a silent syncframe of Dolby Digital of `acmod` at 384 kbit/s, with the LFE channel when it is 5.1.
+    fn syncframe(acmod: u8) -> Vec<u8> {
+        disccraft_ac3enc::silent_frame(acmod, acmod == 7, 384).unwrap()
+    }
+
+    /// M6.1769: what is seen of the Dolby Digital of `of`: each change's time stamp, how many frames after it, and its acmod.
+    fn sound_changes(seen: &SoundSeen, of: Of) -> Vec<(Option<(i64, u32)>, u8)> {
+        let changes = seen.get(&of).unwrap().as_ref().unwrap();
+        changes
+            .iter()
+            .map(|(time, _, form)| (*time, form.acmod))
+            .collect()
+    }
+
+    /// M6.1769: where the Dolby Digital of a transport stream changes its form is seen in the reading of its index, beside
+    /// the kinds of its pictures, in its PES packets of private stream 1 (their frames going on from one packet to the next):
+    /// 2.0 channels, 5.1 from the 13th frame (the second in its packet), 2.0 again from the 25th (the first in its packet).
+    /// Of a Blu-ray's packets of 192 bytes too; another stream's packets (MPEG audio) are not looked at.
+    #[test]
+    fn the_dolby_digital_of_a_transport_stream_is_seen() {
+        for size in [188, 192] {
+            let mut bytes = transport(size);
+            for packet in 0..10_usize {
+                let mut es = Vec::new();
+                for frame in 0..3 {
+                    let number = packet * 3 + frame;
+                    es.extend(syncframe(if (13..24).contains(&number) { 7 } else { 2 }));
+                }
+                let mut pes = pes(&es, Some(9000 + 8640 * packet as i64), false);
+                pes[3] = 0xBD;
+                bytes.extend(packets(0x1100, &pes, size));
+                let mut other = pes.clone();
+                other[3] = 0xC0;
+                bytes.extend(packets(0x1101, &other, size));
+            }
+            let (kinds, sound) = read_all_in(&bytes, 4000, true).unwrap();
+            assert_eq!(kinds.len(), 1, "{size}");
+            assert_eq!(sound.len(), 1, "{size}");
+            assert_eq!(
+                sound_changes(&sound, Of::Pid(0x1100)),
+                [
+                    (Some((9000, 0)), 2),
+                    (Some((9000 + 8640 * 4, 1)), 7),
+                    (Some((9000 + 8640 * 8, 0)), 2)
+                ],
+                "{size}"
+            );
+        }
+    }
+
+    /// M6.1769: where a few places of the file are read first, ahead of what is read in turn (as craft-media's index store
+    /// does before the index reads it in turn), the Dolby Digital is still seen once all of it is read in turn after. It was
+    /// not seen either: each run with the media cache read all of the sound again for it. (M6.1772: so are the kinds of the
+    /// pictures, which were not told then.)
+    #[test]
+    fn the_dolby_digital_is_seen_past_a_look_ahead() {
+        let mut bytes = transport(188);
+        for packet in 0..10_usize {
+            let es: Vec<u8> = (0..3)
+                .flat_map(|frame| syncframe(if packet * 3 + frame >= 13 { 7 } else { 2 }))
+                .collect();
+            let mut pes = pes(&es, Some(9000 + 8640 * packet as i64), false);
+            pes[3] = 0xBD;
+            bytes.extend(packets(0x1100, &pes, 188));
+        }
+        let file = Bytes(bytes.clone());
+        let read = |watched: &Watched<'_, Bytes>, at: usize, length: usize| {
+            let mut buf = vec![0; length.min(bytes.len() - at)];
+            watched.read_at(at as u64, &mut buf).unwrap();
+        };
+        for apart in [true, false] {
+            let watched = Watched::apart(&file, apart);
+            read(&watched, 0, 4000);
+            for at in [bytes.len() / 3, bytes.len() / 2, bytes.len() - 100] {
+                read(&watched, at, 100);
+            }
+            for at in (0..bytes.len()).step_by(4000) {
+                read(&watched, at, 4000);
+            }
+            let (kinds, sound) = watched.seen().unwrap();
+            // (M6.1772: and the kinds of the pictures, as without the look ahead.)
+            let wanted = told(read_through(&bytes, 4000).as_ref());
+            assert_eq!(told(Some(&kinds)), wanted, "{apart}");
+            assert_eq!(
+                sound_changes(&sound, Of::Pid(0x1100)),
+                [(Some((9000, 0)), 2), (Some((9000 + 8640 * 4, 1)), 7)],
+                "{apart}"
+            );
+            // (Its end not read in turn after: nothing.)
+            let watched = Watched::apart(&file, apart);
+            read(&watched, 0, 4000);
+            read(&watched, bytes.len() - 100, 100);
+            assert!(watched.seen().is_none(), "{apart}");
+        }
+    }
+
+    /// M6.1769: the same of a DVD's program stream, whose Dolby Digital is substream 0x80 of private stream 1, each packet's
+    /// frames behind its four bytes; a frame cut by the end of a packet goes on in the next.
+    #[test]
+    fn the_dolby_digital_of_a_program_stream_is_seen() {
+        let mut es = Vec::new();
+        for number in 0..20 {
+            es.extend(syncframe(if number >= 7 { 6 } else { 2 }));
+        }
+        let frame = syncframe(2).len();
+        let mut bytes = Vec::new();
+        for (at, part) in es.chunks(2000).enumerate() {
+            // The time stamp of the first frame that starts in the packet.
+            let first = (at * 2000).div_ceil(frame);
+            let pts = 3000 + 2880 * first as i64;
+            bytes.extend([0, 0, 1, 0xBA, 0x44, 0, 4, 0, 4, 1, 1, 0x89, 0xC3, 0xF8]);
+            let mut sub = vec![0x80, 2, 0, 1];
+            sub.extend(part);
+            let mut pes = pes(&sub, Some(pts), true);
+            pes[3] = 0xBD;
+            bytes.extend(pes);
+        }
+        bytes.extend([0, 0, 1, 0xB9]);
+        let (_, sound) = read_all_in(&bytes, 333, false).unwrap();
+        // (7 frames of 1,536 bytes are in the first five packets; the 8th starts in the sixth, 752 bytes after its start.)
+        assert_eq!(
+            sound_changes(&sound, Of::Sub(0x80)),
+            [(Some((3000, 0)), 2), (Some((3000 + 2880 * 7, 0)), 6)]
+        );
     }
 
     /// The parameter sets of 1080p 23.976 and of 720p 50 (from [`crate::h264_hrd`]'s tests).

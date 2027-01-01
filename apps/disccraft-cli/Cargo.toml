@@ -20,6 +20,9 @@ disccraft-menu.workspace = true
 disccraft-platform.workspace = true
 # M6.710: the structural check of a built disc (`check-disc`).
 disccraft-vm.workspace = true
+# M6.1753: the files the warnings before a build opened are let go of before it (and M6.1539's test counts how many
+# times they ask the system about the files).
+disccraft-transcode.workspace = true
 serde_json.workspace = true
 clap.workspace = true
 
@@ -28,8 +31,6 @@ clap.workspace = true
 disccraft-test-support.workspace = true
 # M6.1457: the media cache's test: a small video, and the application's settings that choose its folder.
 disccraft-mpeg2venc.workspace = true
-# M6.1539: how many times the warnings before a build ask the system about the files.
-disccraft-transcode.workspace = true
 craft-settings.workspace = true
 serde.workspace = true
 

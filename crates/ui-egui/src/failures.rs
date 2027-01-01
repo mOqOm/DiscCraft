@@ -339,7 +339,7 @@ mod tests {
         // M6.1212: one that says which DiscCraft saved it is told with that version.
         let named = dir.join("Named.dcproj");
         let file = json!({
-            "format": "disccraft-project", "version": 4, "savedBy": "0.1.0-alpha.32", "project": {}
+            "format": "disccraft-project", "version": 5, "savedBy": "0.1.0-alpha.33", "project": {}
         });
         std::fs::write(&named, file.to_string()).unwrap();
         let ctx = window.ctx.clone();
@@ -352,7 +352,7 @@ mod tests {
             &named,
             &tlf!(
                 "The project was saved by DiscCraft {version}, which is newer than this one. Update DiscCraft to open it.",
-                version = "0.1.0-alpha.32"
+                version = "0.1.0-alpha.33"
             ),
         );
         let good = dir.join("Good.dcproj");

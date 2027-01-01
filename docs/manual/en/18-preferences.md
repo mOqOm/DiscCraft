@@ -39,7 +39,7 @@ the other Craft apps share. The settings file's previous contents stay as its ba
   [6.1](06-timelines.md#61-creation)). As in Encore, it first opens **Reset Warning Dialogs**, which lists the warnings
   turned off, each ticked: **OK** shows again those left ticked, **Cancel** none. Grey while none is turned off.
 - **Autosave** (Off / every 5, 10, 15, 30 or 60 minutes; every 10 minutes at first): Keeps a copy of a project with
-  unsaved changes at this interval. If DiscCraft ends unexpectedly, the next start shows **Recover Unsaved Work**:
+  unsaved changes at this interval. If DiscCraft ends unexpectedly, the next start shows **Recover Unsaved Work** before the welcome screen:
   **Recover** opens what was in it (unsaved, saving to the original file), **Discard** deletes the copy, and closing the
   dialog asks again at the next start. A copy that cannot be opened (cut short, or saved by a newer DiscCraft) is moved,
   whole, into `Unopened` in the folder of the copies and is not offered again; the status bar says where it is
@@ -47,6 +47,9 @@ the other Craft apps share. The settings file's previous contents stay as its ba
   recovered project asks first when another program saved the original file after the run that ended last opened or
   saved it ([2.3](02-getting-started.md#23-saving)). The copy of a DiscCraft that still runs is not offered, also when the
   folder of the copies was deleted while it ran: its next autosave writes the copy there again, as that DiscCraft's.
+  A copy that another DiscCraft has recovered is left to it: a DiscCraft started with it, which asked about the same copy,
+  neither opens nor deletes it, and the status bar says that it is open there ([23.5](23-troubleshooting.md#235-messages));
+  one started after it does not ask about it.
 - **Play a sound when a build or a disc is done** (on at first): The system's sound when a build or a disc writing has ended
   or failed ([14.5](14-build.md#145-build-progress)). On Linux it needs `canberra-gtk-play`.
 - **Check for Updates at Startup** (default off): Asks GitHub for a newer release each time DiscCraft starts. When off,
@@ -131,6 +134,9 @@ folder), **Default** (reset to next to settings), and **Show in Explorer**. **Cl
 > - It also remembers how large the video of a menu whose still picture plays under a sound is (DiscCraft encodes a few
 >   seconds of each to count it in the disc's size), so that a check or a build after the next launch does not encode
 >   them again. A menu or a setting changed, or an update of DiscCraft, has such a menu encoded once more.
+> - It also keeps the sound DiscCraft takes out of a transport stream to play and convert it (of a recording whose sound
+>   changes, for one), and the Dolby Digital of Dolby TrueHD sound and of WAV files. What has not been used for a month
+>   goes when DiscCraft or the command line starts, and is taken out again when it is needed.
 > - After **Clean**, files are re-read when needed next (build conversions, in `<Project Name>.cache` beside a saved
 >   project or in the build output for a project not saved yet, are not deleted).
 > - Nothing is written inside or next to asset files.

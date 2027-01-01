@@ -85,17 +85,23 @@ DiscCraft has not been tried on a Mac yet ([1.1](01-about.md#11-what-you-can-do-
 | Ctrl+. / Ctrl+, | ⌘. / — | **Zoom In** / **Zoom Out** too |
 | Ctrl+1 | ⌘1 | **Actual Size**: the Menu Viewer at 100% |
 | Ctrl+2 | ⌘2 | **Show Menu Image**: the menu without its subpicture highlights (like Ctrl+3 to 5, only while working in the Menu Viewer) |
-| ← / → | ← / → | Back 1 Frame / Forward 1 Frame |
+| ← / → | ← / → | Back 1 Frame / Forward 1 Frame (as in Encore, Forward goes on past the end of the timeline, where the Monitor shows black, up to 24;00;00;00). A slideshow: the previous / next slide |
 | Wheel over the Timeline Viewer's ruler or tracks | Wheel | Scroll the timeline sideways: forward in time (rolled down) / back (rolled up), as in Encore; two fingers on a trackpad scroll it too, up and down or sideways |
 | Ctrl+wheel over the Timeline Viewer | ⌘+wheel | Back 1 Frame (rolled up) / Forward 1 Frame (rolled down), a frame a notch, as ← / → |
 | Shift+wheel / Alt+wheel over the Timeline Viewer | ⇧+wheel / ⌥+wheel | Scroll the tracks up and down (Encore has no wheel for that; the plain wheel over the track headings does it too) / zoom in or out about the pointer |
-| Home / End | Home / End | Go to Start of Timeline / Go to End of Timeline |
-| Page Up / Page Down | Page Up / Page Down | Go to the previous / next chapter point, or the start or end of a video clip |
+| Home / End | Home / End | Go to Start of Timeline / Go to End of Timeline (its last frame). A slideshow: its start / its last slide |
+| Page Up / Page Down | Page Up / Page Down | Go to the previous / next chapter point, or the start or end of a video clip, a subtitle clip or an audio clip. A slideshow: the previous / next slide |
 | `*` (numeric keypad) | `*` (numeric keypad) | **Add Chapter Point** |
 | Ctrl+3 / Ctrl+4 / Ctrl+5 | ⌘3 / ⌘4 / ⌘5 | Show Subpicture: Normal / Selected / Activated (until Ctrl+2 or another of them; only while working in the Menu Viewer: in another panel the menu items are grey and the keys do nothing, as in Encore) |
 | Ctrl+6 / Ctrl+7 / Ctrl+8 | ⌘6 / ⌘7 / ⌘8 | Show Safe Area / Button Route / **Chapter Names** (Ctrl+7 only while working in the Menu Viewer, as in Encore; the item in the View menu works anywhere) |
 | Ctrl+: / Shift+Ctrl+: / Alt+Ctrl+: | ⌘: / ⇧⌘: / ⌥⌘: | **Show Guides** / **Snap to Guides** / **Lock Guides** |
 | Shift+Alt+Ctrl+: | ⌥⇧⌘: | **New Guide…** |
+
+As in Encore, ← / →, Home / End and Page Up / Page Down move the playhead and choose the slide only while you work in the
+Monitor, the Timeline Viewer or the Slideshow Viewer (in another panel, such as the Project, Properties, Library or Layers
+panel, they are that panel's keys or do nothing), and with Alt held they do nothing. After the panel you worked in is
+closed or goes behind another tab, or after you press the Tools panel in a window of its own or among other
+panels, they are the Monitor's too.
 
 ## 19.5 Window
 

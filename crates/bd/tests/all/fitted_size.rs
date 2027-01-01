@@ -64,13 +64,14 @@ fn a_title_fitted_to_its_disc_is_no_larger_than_counted() {
         chapter: 0,
     };
 
-    // A disc on which the video gets 6 Mbit/s: its 96 % holds the streams and 4 % more at a quarter of a step above it.
+    // A disc on which the video gets 6 Mbit/s: its 96 % holds the streams and 4 % more at a quarter of a step above it
+    // (M6.1694: besides its file system and its navigation files, which take more than the 0.2 % left for them).
     project.settings.capacity = Capacity::Bd25;
     let roomy = disccraft_dvd::estimate(&project).unwrap();
     assert!(roomy.transcode_seconds > 3.9, "{roomy:?}");
     let streams = (6_125_000.0 + 192_000.0) * roomy.transcode_seconds / 8.0;
     // `as` saturates; a few megabytes.
-    let bytes = (streams * 1.04 / 0.96).ceil() as u64;
+    let bytes = (streams * 1.04 / 0.96).ceil() as u64 + roomy.file_system_bytes;
     project.settings.capacity = Capacity::Custom { bytes };
     let estimate = disccraft_dvd::estimate(&project).unwrap();
     assert_eq!(estimate.video_bitrate, 6_000_000, "{estimate:?}");
@@ -93,14 +94,13 @@ fn a_title_fitted_to_its_disc_is_no_larger_than_counted() {
     };
     let counted = estimate.timelines.first().map_or(0, |(_, bytes)| *bytes);
     assert!(clip <= counted, "the clip {clip} > {counted} counted");
+    // (M6.1694: the folder's files, which the image's file system is not one of.)
     let disc = bytes_in(&out.join("BDMV")) + bytes_in(&out.join("CERTIFICATE"));
-    assert!(
-        disc <= estimate.estimated_bytes,
-        "the disc {disc} > {estimate:?}"
-    );
+    let counted = estimate.estimated_bytes - estimate.file_system_bytes;
+    assert!(disc <= counted, "the disc {disc} > {estimate:?}");
     // Not much more, either.
     assert!(
-        disc as f64 >= estimate.estimated_bytes as f64 * 0.97,
+        disc as f64 >= counted as f64 * 0.97,
         "the disc {disc} < {estimate:?}"
     );
 }

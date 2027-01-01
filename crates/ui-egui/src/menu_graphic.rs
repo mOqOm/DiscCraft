@@ -797,7 +797,8 @@ impl DiscCraftApp {
     }
 
     /// The button that plays `link`, called `label`, on `menu` at `at` (frame pixels; M6.1687: `None`, pasted: where
-    /// the Library's Place puts one, or a plain button where Add Button puts it).
+    /// the Library's Place puts one; M6.1692: a plain button too, as [`disccraft_project::Project::free_button_spot`]
+    /// finds room for it).
     fn drop_link_on_menu(
         &mut self,
         menu: MenuId,
@@ -809,14 +810,24 @@ impl DiscCraftApp {
             return;
         }
         let mut params = json!({ "menu": menu.0, "label": label });
-        if let (Some((x, y)), Some(map)) = (at, params.as_object_mut()) {
+        if let Some(map) = params.as_object_mut() {
             let frame = disccraft_project::frame_size(&self.session.project.settings);
-            // A default-sized button centred on the drop point (kept inside the frame).
+            // A default-sized button centred on the drop point (kept inside the frame); M6.1692: pasted, down then
+            // across from the title-safe corner, clear of the buttons, as the Library's (Encore's).
             let size = disccraft_project::auto_button_rect(0, &self.session.project.settings);
+            let (x, y) = match at {
+                Some((x, y)) => (x.saturating_sub(size.w / 2), y.saturating_sub(size.h / 2)),
+                None => self
+                    .session
+                    .project
+                    .free_button_spot(menu, (u32::from(size.w), u32::from(size.h)), None)
+                    .map(|(x, y)| (u16::try_from(x).unwrap_or(0), u16::try_from(y).unwrap_or(0)))
+                    .unwrap_or_default(),
+            };
             let rect = clamp_rect(
                 Rect {
-                    x: x.saturating_sub(size.w / 2),
-                    y: y.saturating_sub(size.h / 2),
+                    x,
+                    y,
                     w: size.w,
                     h: size.h,
                 },

@@ -245,11 +245,7 @@ impl RunFolder {
     }
 
     fn read_list(&self) -> Option<String> {
-        let mut list = self.list.as_ref()?;
-        let _ = list.seek(SeekFrom::Start(0)).ok()?;
-        let mut bytes = Vec::new();
-        let _ = list.take(MOST_LIST).read_to_end(&mut bytes).ok()?;
-        Some(String::from_utf8_lossy(&bytes).into_owned())
+        read_text(self.list.as_ref()?)
     }
 
     /// Removes what is in the folder, and the folder when nothing stays: the files that are as DiscCraft made them, and
@@ -311,6 +307,14 @@ impl RunFolder {
             let _ = std::fs::remove_dir(&self.folder);
         }
     }
+}
+
+/// The text of the list `list`; `None` when it cannot be read (on Windows, while another DiscCraft has it locked).
+fn read_text(mut list: &File) -> Option<String> {
+    let _ = list.seek(SeekFrom::Start(0)).ok()?;
+    let mut bytes = Vec::new();
+    let _ = list.take(MOST_LIST).read_to_end(&mut bytes).ok()?;
+    Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 /// What a list ([`LIST`]) says.
@@ -781,14 +785,23 @@ fn clean_up_before(time: Option<SystemTime>, settings: &Settings, needed: &dyn F
         if !old {
             continue;
         }
+        // M6.1685: a list that cannot be read is left as it is.
+        let own =
+            |text: Option<String>| text.is_some_and(|text| settings.own(&listed(&text).profiles));
+        // M6.1750: looked at without its lock, which is taken only of a folder that goes. It was held while the copies
+        // were read for whether one needs the folder: a project recovered in that moment (in this DiscCraft's window, or
+        // another's) could not take its folder over ([`OwnFiles::adopt`]), and a later start cleared away the files that
+        // it went on to use there. (A project takes its folder over before its copy goes, so of one that no copy needs
+        // now, the lock says whether a project has it.)
+        let list = disccraft_project::open_own_file(&folder.join(LIST), File::options().read(true));
+        if !own(list.as_ref().and_then(read_text)) || needed(name) {
+            continue;
+        }
+        drop(list);
         let Some(left) = RunFolder::take(&folder) else {
             continue;
         };
-        // M6.1685: a list that cannot be read is left as it is.
-        let own = left
-            .read_list()
-            .is_some_and(|text| settings.own(&listed(&text).profiles));
-        if own && !needed(name) {
+        if own(left.read_list()) {
             left.clear(&[]);
         }
     }
@@ -1095,6 +1108,53 @@ mod tests {
         assert!(file.is_file());
         assert!(!other.exists());
         std::fs::remove_dir_all(&run).unwrap();
+    }
+
+    /// M6.1750: a project recovered while a start looks at the copies for whether one needs its folder takes the folder
+    /// over all the same, whatever the start finds: its files stay while it is open, and one that a save cannot put beside
+    /// it stays for the saved project at a later start too. The start held the folder's lock as it looked, and the project
+    /// did not have its folder then.
+    #[test]
+    fn a_project_recovered_while_a_start_looks_has_its_folder() {
+        let later = SystemTime::now().checked_add(Duration::from_secs(60));
+        let mut found = Vec::new();
+        for needed_then in [true, false] {
+            let session = Session::new();
+            let file = made(&session, session.subtitle_folder(), "film.dts", "sound");
+            let run = run_of(&session);
+            // As a crash leaves it: nothing is cleared, and the lock is gone.
+            std::mem::forget(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                move || {
+                    let _session = session;
+                    std::panic::resume_unwind(Box::new("crash"));
+                },
+            )));
+            let name = run.file_name().unwrap().to_str().unwrap().to_owned();
+            let dir = TempDir::new("own-files-looked-at").unwrap();
+            let project = dir.join("disc.dcproj");
+            // (A file stands where the folder of its subtitles would go: the save cannot put it beside the project.)
+            std::fs::write(subtitle_folder_of(&project), "in the way").unwrap();
+            let recovered = std::cell::RefCell::new(None);
+            clean_up_before(later, &this_run(), &|other| {
+                if other != name {
+                    return true;
+                }
+                let mut copy = disccraft_project::Project::default();
+                let _ = copy.add_asset(&file).unwrap();
+                let mut session = Session::of(copy, None);
+                session.adopt_files();
+                session.save(Some(&project)).unwrap();
+                *recovered.borrow_mut() = Some(session);
+                needed_then
+            });
+            let open = file.is_file();
+            drop(recovered);
+            // A later start: no copy names the folder now.
+            clean_up_before(later, &this_run(), &|other| other != name);
+            found.push((open, file.is_file()));
+            let _ = std::fs::remove_dir_all(&run);
+        }
+        assert_eq!(found, [(true, true); 2], "while it is open, and later");
     }
 
     /// M6.1222: what clears a session's folder away follows no link. Its `subtitles` that leads to another folder

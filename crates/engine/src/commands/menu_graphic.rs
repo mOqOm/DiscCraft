@@ -12,7 +12,7 @@ use super::menu::parse_color;
 use super::{always_enabled, empty_object, object};
 
 /// The parameters of `menu.movePsdLayers` and `menu.scalePsdLayers` (M6.1331).
-const PLACE_PSD_LAYERS: &str = r#"{"menu": id, "layers": [{"layer": id (a layer of the menu's PSD by its PSD layer id: no group, drawing something), "x": n, "y": n, "width": n, "height": n (the box its own box is moved and stretched onto, in the PSD's pixels: 1 to 8192 a side, at most 16384 off the canvas's corner)}]} → {"layers": [id], "buttons": [index] (the buttons fitted to their sets again)}"#;
+const PLACE_PSD_LAYERS: &str = r#"{"menu": id, "layers": [{"layer": id (a layer of the menu's PSD by its PSD layer id: no group, drawing something, not locked nor in a locked group (in a button set: by the set's lock only)), "x": n, "y": n, "width": n, "height": n (the box its own box is moved and stretched onto, in the PSD's pixels: 1 to 8192 a side, at most 16384 off the canvas's corner)}]} → {"layers": [id], "buttons": [index] (the buttons fitted to their sets again)}"#;
 
 pub(crate) const COMMANDS: &[CommandSpec] = &[
     CommandSpec {
@@ -33,6 +33,18 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
         params: r#"{"menu": id, "layer"?: id (a layer of the menu's PSD by its PSD layer id: no button set, page group, or (=n) layer in a button set), "name"?: string (without "layer": the topmost such layer of that name), "hidden": bool} → {"layer": id}"#,
         enabled: always_enabled,
         run: run_set_psd_layer_hidden,
+        journal: true,
+    },
+    // M6.1702: Encore's lock column in the Layers panel on a layer of the menu's PSD (docs/encore-behavior.md 9.159),
+    // its step "Change Layer Lock".
+    CommandSpec {
+        id: "menu.setPsdLayerLocked",
+        label: "Change Layer Lock",
+        menu: &["Menu"],
+        shortcut: None,
+        params: r#"{"menu": id, "layer"?: id (a layer or group of the menu's PSD by its PSD layer id: no (=n) layer in a button set), "name"?: string (without "layer": the topmost such layer of that name), "locked": bool} → {"layer": id}"#,
+        enabled: always_enabled,
+        run: run_set_psd_layer_locked,
         journal: true,
     },
     // M6.1331: Encore's Direct Selection tool on a layer of the menu's PSD; a move is Encore's "Move" step, a resize
@@ -63,7 +75,7 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
         label: "Clear Objects",
         menu: &["Menu"],
         shortcut: None,
-        params: r#"{"menu": id, "layers": [id] (layers of the menu's PSD by their PSD layer ids: no group, drawing something, not its bottom layer, not all that a button set draws)} → {"layers": [id], "buttons": [index] (the buttons fitted to the layers left in their sets)}"#,
+        params: r#"{"menu": id, "layers": [id] (layers of the menu's PSD by their PSD layer ids: no group, drawing something, not its bottom layer, not all that a button set draws, not locked nor in a locked group (in a button set: by the set's lock only))} → {"layers": [id], "buttons": [index] (the buttons fitted to the layers left in their sets)}"#,
         enabled: always_enabled,
         run: super::psd_layer_places::run_delete_psd_layers,
         journal: true,
@@ -75,7 +87,7 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
         label: "Convert to Buttons",
         menu: &["Menu"],
         shortcut: None,
-        params: r#"{"menu": id, "layers": [id] (layers of the menu's PSD by their PSD layer ids: in no button set nor (#) group, no group, (+) or (#) layer, not the locked bottom layer; hidden, (=n), (%), clipped ones and bases of clipped ones as Encore makes them)} → {"buttons": [index] (the new buttons, the lowest layer's first)}"#,
+        params: r#"{"menu": id, "layers": [id] (layers of the menu's PSD by their PSD layer ids: in no button set nor (#) group, no group, (+) or (#) layer, not the locked bottom layer, not locked nor in a locked group (in a button set: by the set's lock only); hidden, (=n), (%), clipped ones and bases of clipped ones as Encore makes them)} → {"buttons": [index] (the new buttons, the lowest layer's first)}"#,
         enabled: always_enabled,
         run: super::psd_layer_places::run_convert_psd_layers,
         journal: true,
@@ -87,7 +99,7 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
         label: "Convert to Replacement Layers",
         menu: &["Menu"],
         shortcut: None,
-        params: r#"{"menu": id, "layers": [id] (layers of the menu's PSD by their PSD layer ids: in a button set or not, no group, (+), (#) or (!) layer, no (=n) or (%) layer of a set, not the locked bottom layer)} → {"layers": [id]}"#,
+        params: r#"{"menu": id, "layers": [id] (layers of the menu's PSD by their PSD layer ids: in a button set or not, no group, (+), (#) or (!) layer, no (=n) or (%) layer of a set, not the locked bottom layer, not locked nor in a locked group (in a button set: by the set's lock only))} → {"layers": [id]}"#,
         enabled: always_enabled,
         run: super::psd_layer_places::run_convert_psd_layers_to_replacements,
         journal: true,
@@ -118,7 +130,7 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
         label: "Place PSD Button (Library Button)",
         menu: &["Menu"],
         shortcut: None,
-        params: r#"{"menu": id, "path": "button.psd", "x"?: n, "y"?: n (the PSD's top left goes there; left out: centred)} → {"graphic": index, "button": index}"#,
+        params: r#"{"menu": id, "path": "button.psd", "x"?: n, "y"?: n (the PSD's top left goes there; both left out: down then across from the title-safe corner, clear of the buttons)} → {"graphic": index, "button": index}"#,
         enabled: always_enabled,
         run: run_place_psd_button,
         journal: true,
@@ -270,21 +282,7 @@ fn run_set_psd_layer_hidden(session: &mut Session, params: &Value) -> CommandRes
         _ => return Err("parameter \"hidden\" must be a boolean".to_string()),
     };
     let wanted = (opt_u64(params, "layer")?, opt_str(params, "name")?);
-    let menu = session
-        .project
-        .menu(menu_id)
-        .ok_or_else(|| format!("menu {} does not exist", menu_id.0))?;
-    let path = menu
-        .background
-        .document()
-        .and_then(|asset| session.project.assets.get(&asset))
-        .map(|asset| std::path::PathBuf::from(&asset.path))
-        .filter(|path| disccraft_photo::is_document(path))
-        .ok_or_else(|| format!("menu {} is not made from a PSD", menu_id.0))?;
-    // M6.1523: a layer made a button is in its set.
-    let tree = disccraft_photo::psd_layer_tree_with_sets(&path, &disccraft_menu::layer_sets(menu))
-        .map_err(|error| error.to_string())?;
-    let tree = seen_tree(session, menu_id, &tree);
+    let tree = menu_psd_tree(session, menu_id)?;
     let (node, in_set) = match wanted {
         (Some(id), _) => psd_layer(&tree, false, &|node, _| node.id.map(u64::from) == Some(id)),
         (None, Some(name)) => psd_layer(&tree, false, &|node, in_set| {
@@ -321,6 +319,68 @@ fn run_set_psd_layer_hidden(session: &mut Session, params: &Value) -> CommandRes
         }
     }
     Ok(object(&[("layer", Value::from(layer))]))
+}
+
+/// Encore's lock column in the Layers panel on a layer of a menu's PSD (M6.1702, docs/encore-behavior.md 9.159): locks
+/// or unlocks the layer (or group) on this menu only, on all its pages (they show one PSD), whatever the PSD has; the
+/// PSD file stays as it is. A locked layer, and every layer in a locked group, is not picked with the Direct Selection
+/// tool, and the button of a locked button set is not picked with the Selection tool. A `(=n)` layer inside a button
+/// set (its highlight) has no lock, as in Encore: none is taken here. Set back as the PSD has it, the menu keeps no
+/// lock of its own for it.
+fn run_set_psd_layer_locked(session: &mut Session, params: &Value) -> CommandResult {
+    let menu_id = MenuId(req_u64(params, "menu")?);
+    let locked = match params.get("locked") {
+        Some(Value::Bool(locked)) => *locked,
+        _ => return Err("parameter \"locked\" must be a boolean".to_string()),
+    };
+    let wanted = (opt_u64(params, "layer")?, opt_str(params, "name")?);
+    let tree = menu_psd_tree(session, menu_id)?;
+    let (node, in_set) = match wanted {
+        (Some(id), _) => psd_layer(&tree, false, &|node, _| node.id.map(u64::from) == Some(id)),
+        (None, Some(name)) => psd_layer(&tree, false, &|node, in_set| {
+            node.name == name && !(in_set && node.is_highlight())
+        }),
+        (None, None) => return Err("give \"layer\" (a PSD layer id) or \"name\"".to_string()),
+    }
+    .ok_or_else(|| format!("the PSD of menu {} has no such layer", menu_id.0))?;
+    if in_set && node.is_highlight() {
+        return Err(format!(
+            "{} is a button's highlight: it has no lock (as in Encore)",
+            node.name
+        ));
+    }
+    let layer = node
+        .id
+        .ok_or_else(|| format!("{} has no PSD layer id", node.name))?;
+    let own = node.locked;
+    for page in session.project.menu_pages(menu_id) {
+        if let Some(menu) = session.project.menu_mut(page) {
+            menu.set_psd_layer_lock(layer, locked, Some(own));
+        }
+    }
+    Ok(object(&[("layer", Value::from(layer))]))
+}
+
+/// The layer tree of the PSD of the menu `menu_id` as its Layers panel has it ([`seen_tree`]), with the layers it made
+/// buttons in their sets (M6.1523); an error for a menu not made from a PSD.
+fn menu_psd_tree(
+    session: &Session,
+    menu_id: MenuId,
+) -> Result<Vec<disccraft_photo::PsdTreeNode>, String> {
+    let menu = session
+        .project
+        .menu(menu_id)
+        .ok_or_else(|| format!("menu {} does not exist", menu_id.0))?;
+    let path = menu
+        .background
+        .document()
+        .and_then(|asset| session.project.assets.get(&asset))
+        .map(|asset| std::path::PathBuf::from(&asset.path))
+        .filter(|path| disccraft_photo::is_document(path))
+        .ok_or_else(|| format!("menu {} is not made from a PSD", menu_id.0))?;
+    let tree = disccraft_photo::psd_layer_tree_with_sets(&path, &disccraft_menu::layer_sets(menu))
+        .map_err(|error| error.to_string())?;
+    Ok(seen_tree(session, menu_id, &tree))
 }
 
 /// The layer tree of the PSD of the menu `menu_id` as its Layers panel has it: the button sets of buttons converted to
@@ -485,8 +545,9 @@ impl CanvasFit {
 /// 9.18): the PSD as the button's picture (an image layer, its highlight layers left out) and a button over its set,
 /// as a PSD menu's button is made: the set's place, its `(=1)` to `(=3)` layers the button's subpicture, its `(%)`
 /// layer its video thumbnail. The PSD at its own size (one larger than the frame stretched into it, as a menu's PSD
-/// is: the subpicture is then left to the button's frame), its top left corner at `x`, `y` (kept in the frame) or
-/// centred.
+/// is: the subpicture is then left to the button's frame), its top left corner at `x`, `y` (kept in the frame; one of
+/// them left out: centred that way). M6.1692 (docs/encore-behavior.md 9.158): both left out (Encore's Place, and a
+/// paste on the menu), where [`disccraft_project::Project::free_button_spot`] finds room for it (before, centred).
 fn run_place_psd_button(session: &mut Session, params: &Value) -> CommandResult {
     let menu = MenuId(req_u64(params, "menu")?);
     let path = req_str(params, "path")?;
@@ -512,7 +573,18 @@ fn run_place_psd_button(session: &mut Session, params: &Value) -> CommandResult 
             None => most / 2,
         })
     };
-    let (x, y) = (place("x", w, frame.0)?, place("y", h, frame.1)?);
+    let (x, y) = if opt_u64(params, "x")?.is_none() && opt_u64(params, "y")?.is_none() {
+        let (x, y) = session
+            .project
+            .free_button_spot(menu, (u32::from(w), u32::from(h)), None)
+            .map_err(|error| error.to_string())?;
+        (
+            u16::try_from(x).unwrap_or(0).min(frame.0.saturating_sub(w)),
+            u16::try_from(y).unwrap_or(0).min(frame.1.saturating_sub(h)),
+        )
+    } else {
+        (place("x", w, frame.0)?, place("y", h, frame.1)?)
+    };
     let before = session.project.clone();
     let placed = place_psd_button(session, menu, (&path, button), Rect { x, y, w, h }, fit);
     if placed.is_err() {
@@ -1001,9 +1073,9 @@ mod tests {
     use std::error::Error;
 
     /// M6.405 (Encore's Library ▸ Place of a button, docs/encore-behavior.md 9.18): a button PSD goes in as its
-    /// picture with a button over its set: the set's place, its `(=1)` layer the subpicture, its name; centred, or
-    /// with its corner where asked; a PSD larger than the frame is stretched into it and leaves the highlight to the
-    /// button's frame.
+    /// picture with a button over its set: the set's place, its `(=1)` layer the subpicture, its name; M6.1692 (9.158):
+    /// at the title-safe area's corner on an empty menu (before, centred), or with its corner where asked; a PSD larger
+    /// than the frame is stretched into it and leaves the highlight to the button's frame.
     #[test]
     fn a_library_button_psd_is_placed_with_its_highlight() -> Result<(), Box<dyn Error>> {
         use disccraft_photo::PsdLayer;
@@ -1057,7 +1129,7 @@ mod tests {
         )?;
         let found = session.project.menu(menu).ok_or("menu")?.clone();
         let graphic = found.graphics.last().ok_or("graphic")?;
-        // Centred in the 720x480 frame.
+        // At the 720x480 frame's title-safe corner.
         assert_eq!(
             (
                 graphic.rect.x,
@@ -1065,7 +1137,7 @@ mod tests {
                 graphic.rect.w,
                 graphic.rect.h
             ),
-            (160, 180, 400, 120)
+            (72, 48, 400, 120)
         );
         let index = placed
             .get("button")
@@ -1075,7 +1147,7 @@ mod tests {
         let button = found.buttons.get(index).ok_or("button")?;
         assert_eq!(
             (button.rect.x, button.rect.y, button.rect.w, button.rect.h),
-            (180, 200, 360, 80)
+            (92, 68, 360, 80)
         );
         assert_eq!(button.name, "Btn");
         assert!(!button.text_subpicture);

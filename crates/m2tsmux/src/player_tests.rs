@@ -1,9 +1,11 @@
 //! What a hardware player's decoder needs of a clip, read from its bytes (M6.916 and on).
 
+use crate::mux::mux_as_before;
+use crate::tstd::tests::{annex_b_sps, sps};
 use crate::{
     AUDIO_PID, Buffer, EsInput, EsUnit, Graphic, IG_PID, M2tsError, MuxConfig, PCR_PID, PG_PID,
     Picture, Room, SOURCE_PACKET_SIZE, Sound, StreamKind, UnitData, VIDEO_PID, mux_m2ts,
-    mux_m2ts_with, plan_m2ts,
+    mux_m2ts_with, plan_m2ts, transport_held, transport_over, transport_packet_ticks,
 };
 
 /// The 27 MHz ticks of a millisecond.
@@ -360,6 +362,114 @@ fn the_transport_buffers_do_not_overflow() -> Result<(), M2tsError> {
     for pid in [AUDIO_PID, AUDIO_PID + 1] {
         let most = in_transport_buffer(&packets, pid, 2_000_000);
         assert!(most <= 512, "sound: {most}");
+    }
+    Ok(())
+}
+
+/// M6.1767: the most bits in the transport buffer of `pid` that empties at `rate` bit/s, as the check of a disc's streams
+/// counts them.
+fn transport_most(packets: &[Packet], pid: u16, rate: u64) -> u64 {
+    let ticks = transport_packet_ticks(rate).unwrap();
+    let (mut empty_at, mut most) = (0_u64, 0);
+    for packet in packets.iter().filter(|packet| packet.pid == pid) {
+        most = most.max(transport_held(empty_at.saturating_sub(packet.at), rate));
+        empty_at = empty_at.max(packet.at) + ticks;
+    }
+    most
+}
+
+/// H.264 of 25 pictures a second whose first (of each) says the sequence parameter set of High at level 4.1 with NAL HRD
+/// parameters of `bit_rate_value_minus1` (64 bit/s).
+fn h264_saying(rate: u64, pictures: Vec<EsUnit>) -> EsInput {
+    video(headed(
+        pictures,
+        &annex_b_sps(&sps(100, 41, Some((&[rate], 0)))),
+    ))
+}
+
+/// M6.1767: H.264 whose sequence parameter set says 8 Mbit/s is sent no faster than its transport buffer empties (9.6
+/// Mbit/s, ITU-T H.222.0 2.14.3.1): the buffer never holds more than its 512 bytes, with sound beside it too, and the
+/// clip is planned as it is written. (It came as fast as the stream, 48 Mbit/s, and the buffer filled.)
+#[test]
+fn h264_is_sent_no_faster_than_its_transport_buffer_empties() -> Result<(), M2tsError> {
+    let config = MuxConfig::default();
+    let pictures = pictures(150, |index| {
+        if index.is_multiple_of(25) {
+            100_000
+        } else {
+            20_000
+        }
+    });
+    let video = h264_saying(124_999, pictures);
+    for streams in [
+        vec![video.clone()],
+        vec![video.clone(), sound(dolby(180, 768))],
+    ] {
+        let mut out = Vec::new();
+        let layout = mux_m2ts(&streams, &config, &mut out)?;
+        assert_eq!(layout.late_packets, 0);
+        assert_eq!(plan_m2ts(&streams, &[], &config, || false)?, layout);
+        let packets = packets(&out);
+        let most = transport_most(&packets, VIDEO_PID, 9_600_000);
+        assert!(!transport_over(most), "{}: {most}", streams.len());
+        let (most, _) = held(&packets, VIDEO_PID, &video.units);
+        assert!(most <= 3_750_000, "{most}");
+        // Read one at a time, the same.
+        let mut without = streams.clone();
+        let read = taken(&mut without, true);
+        let readers: Vec<Option<&dyn UnitData>> = read.iter().map(|read| Some(read as _)).collect();
+        assert_eq!(plan_m2ts(&without, &readers, &config, || false)?, layout);
+        let mut written = Vec::new();
+        assert_eq!(
+            mux_m2ts_with(&without, &readers, &config, &mut written)?,
+            layout
+        );
+        assert!(written == out);
+    }
+    Ok(())
+}
+
+/// M6.1767: H.264 that would not be in time sent no faster than its transport buffer empties is sent as before, byte for
+/// byte, and planned so: one that says less than it takes (64 kbit/s), one whose large picture would have to come more
+/// than 1.5 s before its time (2.4 MB at 9.6 Mbit/s), one that would come before the player has room for it (level 4.0
+/// without HRD parameters, 36 Mbit/s, and two seconds of 60 Mbit/s), and one of a rate a packet leaves faster at than
+/// the next comes (40 Mbit/s).
+#[test]
+fn h264_that_is_not_in_time_at_its_rate_is_sent_as_before() -> Result<(), M2tsError> {
+    let config = MuxConfig::default();
+    let usual = |index: u64| {
+        if index.is_multiple_of(25) {
+            100_000
+        } else {
+            20_000
+        }
+    };
+    let large = |index: u64| if index == 50 { 2_400_000 } else { 20_000 };
+    let fast = |index: u64| {
+        if (25..75).contains(&index) {
+            300_000
+        } else {
+            20_000
+        }
+    };
+    let level = annex_b_sps(&sps(100, 40, None));
+    let cases = [
+        (h264_saying(999, pictures(100, usual)), true),
+        (h264_saying(124_999, pictures(100, large)), true),
+        (video(headed(pictures(125, fast), &level)), true),
+        (h264_saying(624_999, pictures(100, usual)), false),
+    ];
+    for (video, over) in cases {
+        let streams = [video, sound(dolby(150, 768))];
+        let (mut out, mut before) = (Vec::new(), Vec::new());
+        let layout = mux_m2ts(&streams, &config, &mut out)?;
+        assert_eq!(layout.late_packets, 0);
+        assert_eq!(mux_as_before(&streams, &config, &mut before)?, layout);
+        assert!(out == before);
+        assert_eq!(plan_m2ts(&streams, &[], &config, || false)?, layout);
+        let rate = crate::tstd::avc_transport_rate_in(&streams[0].units[0].data).unwrap();
+        let most = transport_most(&packets(&out), VIDEO_PID, rate);
+        assert_eq!(transport_over(most), over, "{rate}: {most}");
     }
     Ok(())
 }

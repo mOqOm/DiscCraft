@@ -11,6 +11,13 @@ use disccraft_m2tsmux::{LpcmSource, bd_lpcm_layout};
 
 use crate::{TranscodeError, check_stop, io_error, sound_file::open_decoder};
 
+mod known;
+
+pub use known::{
+    fail_flac_probes_for_tests, flac_probes_for_tests, look_at_flac, looking_at_any_flac,
+    looking_at_flac, slow_flac_probes_for_tests,
+};
+
 /// Whether the file at `path` is a native FLAC file, whatever its name (M6.1089), as the import goes by what is in a file: it
 /// starts with `fLaC` (RFC 9639, section 6), after an ID3v2 tag where a tagging program wrote one.
 #[must_use]
@@ -50,12 +57,46 @@ pub struct BluRayFlac {
 
 impl BluRayFlac {
     /// Probe a standalone FLAC. Sources that need resampling, mixing or RF64 use the ordinary audio path.
+    ///
+    /// M6.1723: found once while the file stays as it is, and remembered by the media cache (`known`): all of the file was
+    /// read each time. `None` on a thread that does not wait ([`crate::NoWait`]: the window's) until it is found, on a thread
+    /// of its own ([`crate::not_waited`] counts it; [`look_at_flac`] begins it).
     #[must_use]
     pub fn probe(path: &Path) -> Option<Self> {
-        if !is_flac(path) {
-            return None;
-        }
-        Self::from_decoder(&open_decoder(path, Some("flac")).ok()?)
+        known::probe(path)
+    }
+
+    /// [`Self::probe`], read from the file `path` (which starts as a FLAC file): `None` when it cannot be decoded.
+    fn probe_now(path: &Path) -> Option<Option<Self>> {
+        let decoder = open_decoder(path, Some("flac")).ok()?;
+        Some(Self::from_decoder(&decoder))
+    }
+
+    /// M6.1723: what the media cache remembers of it (`known`).
+    fn text(self) -> String {
+        format!(
+            "{} {} {} {} {} {}",
+            self.channels, self.rate, self.bits, self.mask, self.frames, self.bitrate
+        )
+    }
+
+    /// M6.1723: [`Self::text`] read back (`None` when it is not one a Blu-ray takes).
+    fn from_text(text: &str) -> Option<Self> {
+        let mut parts = text.split(' ');
+        let format = Self {
+            channels: parts.next()?.parse().ok()?,
+            rate: parts.next()?.parse().ok()?,
+            bits: parts.next()?.parse().ok()?,
+            mask: parts.next()?.parse().ok()?,
+            frames: parts.next()?.parse().ok()?,
+            bitrate: parts.next()?.parse().ok()?,
+        };
+        let taken = parts.next().is_none()
+            && matches!(format.bits, 16 | 24)
+            && matches!(format.rate, 48_000 | 96_000 | 192_000)
+            && format.frames > 0
+            && format.header().is_some();
+        taken.then_some(format)
     }
 
     fn from_decoder(decoder: &Decoder<'_>) -> Option<Self> {

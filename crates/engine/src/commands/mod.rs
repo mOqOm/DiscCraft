@@ -45,7 +45,7 @@ pub use subtitle::{subtitle_language_from_name, subtitles_in_file};
 mod subtitle_gaps;
 mod subtitle_pictures;
 mod timeline;
-pub use timeline::CHAPTER_GOP_TAKEN;
+pub use timeline::{CHAPTER_GOP_TAKEN, CHAPTER_TOO_NEAR};
 pub(crate) use timeline::{
     ClipPlace, clip_places, close_up, drop_past_the_end, file_frames, keep_in_place, lengths_before,
 };

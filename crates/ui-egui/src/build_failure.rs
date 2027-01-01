@@ -92,7 +92,7 @@ impl SystemError {
 }
 
 /// `error`, the engine's, in the window's language, when it is one of those a user can meet.
-fn words_of(error: &str) -> Option<String> {
+pub(crate) fn words_of(error: &str) -> Option<String> {
     let timeline = || {
         let (_, rest) = error.split_once("timeline \"")?;
         let (name, _) =
@@ -103,6 +103,10 @@ fn words_of(error: &str) -> Option<String> {
         ))
     };
     if let Some(words) = timeline() {
+        return Some(words);
+    }
+    // M6.1712: no room, or too little, for the video the build converts.
+    if let Some(words) = crate::check_window::too_long_words(error) {
         return Some(words);
     }
     let known = [

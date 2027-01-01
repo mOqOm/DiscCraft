@@ -60,7 +60,12 @@ so it comes back in 1080i: choose **SD (MPEG-2)** again.
   >   the cache's drive has room for the video once more (the room a build asks for before it begins counts it once);
   >   without that room it is kept as it was first made, larger than its bitrate, and the build goes on and says so at
   >   its end (**The video of ‹names› came out over its bit rate …**, [12.1](12-check.md#121-problems-and-what-to-do)).
-  >   Each later build says so too, and the first one after the drive has the room encodes it again.
+  >   Each later build says so too, and the first one after the drive has the room encodes it again. So with video that
+  >   0.1.0-alpha.31 or an earlier version made larger than its bitrate so and left in the cache: the first build after
+  >   the upgrade encodes it again, or says so where the drive has not the room. Until it is encoded again, its **Blu-ray
+  >   Transcode Status** says **Transcoded** while the drive has not the room (the build uses it as it is), and
+  >   **Untranscoded** once it has: **Transcode Now** then encodes it again as the build does
+  >   ([Pre-converting](05-assets.md#pre-converting)).
   > - `.m2ts` / `.mkv` / `.mp4` / `.mov` files containing H.264 that can be placed directly on Blu-ray, at exactly the
   >   frame rate of its title's format, are recorded without conversion (see [5.1](05-assets.md#51-how-to-import)): 1080p
   >   24 fps on a 23.976 disc makes a 24p title of its own, and 30 or 60 fps, which no Blu-ray format has, is converted.

@@ -353,6 +353,10 @@ pub struct PsdAdditions {
     /// The document's layers shown or hidden otherwise than it has them (M6.1261: their eyes were set in the Layers
     /// panel, and Encore writes the eyes into the menu's PSD), by their layer ids, anywhere in the document.
     pub eyes: Vec<crate::LayerEye>,
+    /// M6.1702: the document's layers locked or unlocked otherwise than it has them (their locks were clicked in the
+    /// Layers panel, and Encore writes the locks into the menu's PSD: all of Photoshop's locks, or none), by their layer
+    /// ids, anywhere in the document. Every page of a menu has the same; the first page's that has any are taken.
+    pub locks: Vec<crate::LayerLock>,
     /// The document's layers moved and stretched elsewhere than it has them (M6.1331: with the Direct Selection tool,
     /// whose moves Encore writes into the menu's PSD), by their layer ids, anywhere in the document. Every page of a
     /// menu has the same; the first page's that has any are taken.
@@ -762,6 +766,10 @@ pub fn write_psd_over_at(
     // The eyes set on the menu (M6.1261), before anything is added (an added layer has no id of the document's).
     for page in additions {
         crate::set_eyes(&mut doc.layers, &page.eyes);
+    }
+    // And the locks (M6.1702), once.
+    if let Some(page) = additions.iter().find(|page| !page.locks.is_empty()) {
+        crate::set_locks(&mut doc.layers, &page.locks);
     }
     // And the layers where they were moved (M6.1331), once: the button sets are compared with their buttons so.
     if let Some(page) = additions.iter().find(|page| !page.places.is_empty()) {
@@ -2778,6 +2786,7 @@ mod tests {
             removed: Vec::new(),
             objects: Vec::new(),
             eyes: Vec::new(),
+            locks: Vec::new(),
             places: Vec::new(),
             sets: Vec::new(),
             replacements: Vec::new(),
@@ -2821,6 +2830,7 @@ mod tests {
             removed: Vec::new(),
             objects: Vec::new(),
             eyes: Vec::new(),
+            locks: Vec::new(),
             places: Vec::new(),
             sets: Vec::new(),
             replacements: Vec::new(),
@@ -2853,6 +2863,7 @@ mod tests {
             removed: Vec::new(),
             objects: Vec::new(),
             eyes: Vec::new(),
+            locks: Vec::new(),
             places: Vec::new(),
             sets: Vec::new(),
             replacements: Vec::new(),
@@ -2929,6 +2940,7 @@ mod tests {
             removed: Vec::new(),
             objects: Vec::new(),
             eyes: Vec::new(),
+            locks: Vec::new(),
             places: Vec::new(),
             sets: Vec::new(),
             replacements: Vec::new(),
@@ -3144,6 +3156,7 @@ mod tests {
                 removed: Vec::new(),
                 objects: Vec::new(),
                 eyes: Vec::new(),
+                locks: Vec::new(),
                 places: Vec::new(),
                 sets: Vec::new(),
                 replacements: Vec::new(),
@@ -3333,6 +3346,7 @@ mod tests {
             removed: Vec::new(),
             objects: Vec::new(),
             eyes: Vec::new(),
+            locks: Vec::new(),
             places: Vec::new(),
             sets: Vec::new(),
             replacements: Vec::new(),

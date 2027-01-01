@@ -60,14 +60,29 @@ impl Ac3Form {
         })
     }
 
+    /// M6.1769: its channels as a layout is named: the front and surround channels and the LFE channel ("2.0", "5.1"), or
+    /// two programmes of one channel each ("1+1", acmod 0).
+    #[must_use]
+    pub fn layout(self) -> String {
+        let full = match self.acmod {
+            0 => return format!("1+1{}", if self.lfe { ".1" } else { "" }),
+            1 => 1,
+            2 => 2,
+            3 | 4 => 3,
+            5 | 6 => 4,
+            _ => 5,
+        };
+        format!("{full}.{}", u8::from(self.lfe))
+    }
+
     /// As a remembered fact.
-    fn told(self) -> String {
+    pub(crate) fn told(self) -> String {
         let lfe = u8::from(self.lfe);
         format!("{},{},{},{lfe}", self.sample_rate, self.kbps, self.acmod)
     }
 
     /// [`told`](Self::told) read back.
-    fn heard(told: &str) -> Option<Self> {
+    pub(crate) fn heard(told: &str) -> Option<Self> {
         let mut parts = told.split(',');
         let form = Self {
             sample_rate: parts.next()?.parse().ok()?,
@@ -348,7 +363,10 @@ pub fn write_ac3(clips: &[SoundClip<'_>], out: &Path) -> Result<i64, TranscodeEr
     };
     let mut form = None;
     for clip in clips {
-        let own = ac3_sound(clip.path, clip.stream).ok_or_else(|| {
+        // M6.1769: of a file whose frames change their form, the part's.
+        let own =
+            crate::ac3_runs::played_form(clip).unwrap_or_else(|| ac3_sound(clip.path, clip.stream));
+        let own = own.ok_or_else(|| {
             refuse(
                 clip.path,
                 "it has no Dolby Digital sound that can be taken out",
@@ -780,6 +798,41 @@ mod tests {
         }
     }
 
+    /// M6.1783: and so is all of each sound of a recording in several languages: the second one's first frame was left out,
+    /// while the first one's goes on the disc. A recording's only sound stays as it was.
+    #[test]
+    fn a_second_sound_at_the_start_of_a_title_is_all_there() {
+        let Some((dir, sound)) = material("ac3-second") else {
+            return;
+        };
+        let out = dir.join("out.ac3");
+        for name in ["two.ts", "two.vob", "one.ts"] {
+            let second = if name == "one.ts" { "" } else { "-map 1" };
+            ffmpeg(
+                &dir,
+                &format!(
+                    "-itsoffset 0.005 -i v.mkv -i s.ac3 -map 0 -map 1 {second} -c copy {name}"
+                )
+                .replace("  ", " "),
+            );
+            let path = dir.join(name);
+            for stream in 0..if second.is_empty() { 1 } else { 2 } {
+                let clip = SoundClip {
+                    stream,
+                    ..whole(&path)
+                };
+                let delay = write_ac3(&[clip], &out).unwrap();
+                let written = frames(&fs::read(&out).unwrap());
+                let (late, first) = match name {
+                    "one.ts" => (FRAME - 450, 1),
+                    _ => (0, 0),
+                };
+                assert!((delay - late).abs() <= 45, "{name} {stream}: {delay}");
+                assert_eq!(written.first(), sound.get(first), "{name} {stream}");
+            }
+        }
+    }
+
     /// M6.1203: a part from the middle of a program stream whose sound's times waver (as those of an MPEG-1 program stream of
     /// ffmpeg's do) starts exactly where its frames are in the stream, from wherever they are first read. It was as early or
     /// late as the time of the first piece read near it said.
@@ -796,21 +849,65 @@ mod tests {
         );
         let path = dir.join("w.mpg");
         let out = dir.join("out.ac3");
-        for from in [2_500, 2_600, 2_700, 2_800, 3_000, 3_100].map(|ms: i64| ms * 90) {
-            let part = SoundClip {
-                from,
-                ..whole(&path)
-            };
-            let delay = write_ac3(&[part], &out).unwrap();
+        for from in [2_500, 2_600, 2_700, 2_810, 3_000, 3_100].map(|ms: i64| ms * 90) {
+            // (M6.1781: and at the start of the title, where nothing starts before it does: up to half a frame late.)
+            for at in [FRAME, 0] {
+                let part = SoundClip {
+                    at,
+                    from,
+                    ..whole(&path)
+                };
+                let delay = write_ac3(&[part], &out).unwrap();
+                let written = frames(&fs::read(&out).unwrap());
+                // The first frame whose middle is in the part, at its time.
+                let first = (from - FRAME / 2 + FRAME - 1).div_euclid(FRAME);
+                let begins = (at + first * FRAME - from).max(0);
+                let own = sound.get(usize::try_from(first).unwrap()).unwrap();
+                let silent = usize::try_from(begins / FRAME).unwrap();
+                assert_eq!(
+                    (delay, written.get(silent) == Some(own)),
+                    (begins % FRAME, true),
+                    "from {from} at {at}"
+                );
+            }
+        }
+    }
+
+    /// M6.1781: the frame in which the title starts is heard from its start on, when more than half of it is in the clip: of the
+    /// sound of a recording that starts a little before its pictures (that of ffmpeg's encoder does, by 5 ms), cut short or
+    /// joined. It was left out, and 27 ms of the sound at the start were missing. All of a sound alone stays as it was.
+    #[test]
+    fn the_sound_at_the_start_of_a_title_is_all_there() {
+        let Some((dir, sound)) = material("ac3-opens") else {
+            return;
+        };
+        ffmpeg(
+            &dir,
+            "-itsoffset 0.005 -i v.mkv -i s.ac3 -map 0 -map 1 -c copy opens.ts",
+        );
+        let path = dir.join("opens.ts");
+        let out = dir.join("out.ac3");
+        let short = SoundClip {
+            to: Some(FRAME * 32),
+            ..whole(&path)
+        };
+        let second = SoundClip {
+            at: FRAME * 40,
+            ..short
+        };
+        // (Half a millisecond is what times are rounded by on their way.)
+        for (clips, late, first) in [
+            (vec![whole(&path)], FRAME - 450, 1),
+            (vec![short], 0, 0),
+            (vec![short, second], 0, 0),
+        ] {
+            let delay = write_ac3(&clips, &out).unwrap();
             let written = frames(&fs::read(&out).unwrap());
-            // The first frame that starts in the part (or a millisecond before it), at its time.
-            let first = (from - 90 + FRAME - 1).div_euclid(FRAME);
-            let own = sound.get(usize::try_from(first).unwrap()).unwrap();
-            assert_eq!(
-                (delay, written.first() == Some(own)),
-                (first * FRAME - from, true),
-                "from {from}"
-            );
+            assert!((delay - late).abs() <= 45, "{}: {delay}", clips.len());
+            assert_eq!(written.first(), sound.get(first), "{}", clips.len());
+            if clips.len() > 1 {
+                assert_eq!(written.get(40), sound.first());
+            }
         }
     }
 
@@ -855,24 +952,28 @@ mod tests {
                 (2_500, Some(10_000)),
             ] {
                 let (from, to) = (from * 90, to.map(|ms: i64| ms * 90));
+                // (A frame after the title's start, as nothing starts before it.)
                 let part = SoundClip {
+                    at: FRAME,
                     from,
                     to,
                     ..whole(&path)
                 };
                 let delay = write_ac3(&[part], &out).unwrap();
                 let written = frames(&fs::read(&out).unwrap());
-                // The first frame that starts in the part (or a millisecond before it), at its time.
+                // The first frame whose middle is in the part, at its time.
                 let late = if from > 400 * FRAME { after } else { 0 };
-                let first = (from - 90 - late + FRAME - 1).div_euclid(FRAME);
+                let first = (from - FRAME / 2 - late + FRAME - 1).div_euclid(FRAME);
                 let own = sound.get(usize::try_from(first).unwrap()).unwrap();
-                let expected = first * FRAME + late - from;
-                if (delay - expected).abs() > 90 || written.first() != Some(own) {
+                let begins = FRAME + first * FRAME + late - from;
+                let silent = begins / FRAME;
+                let heard = written.get(usize::try_from(silent).unwrap());
+                let begun = silent * FRAME + delay;
+                if (begun - begins).abs() > 90 || heard != Some(own) {
                     // How much later than its time the first frame written is heard.
-                    let found = sound
-                        .iter()
-                        .position(|frame| written.first() == Some(frame));
-                    let off = found.map(|found| delay - (found as i64 * FRAME + late - from));
+                    let found = sound.iter().position(|frame| heard == Some(frame));
+                    let off =
+                        found.map(|found| begun - (FRAME + found as i64 * FRAME + late - from));
                     let off = off.map(|off| off as f64 / 90.0);
                     wrong.push(format!("step {step} ms, from {from}: {off:?} ms off"));
                 }

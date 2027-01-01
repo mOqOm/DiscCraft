@@ -36,7 +36,7 @@ const LOOK_AGAIN: Duration = Duration::from_millis(100);
 /// local disk it is asked by then, and the edit is made at once, as before (not for a file still to be opened).
 const SOON: Duration = Duration::from_millis(50);
 
-/// How often the window looks meanwhile whether it is asked.
+/// How often the window looks meanwhile whether it is asked (M6.1704: at the latest; also as soon as one file is).
 const SOON_STEP: Duration = Duration::from_millis(5);
 
 /// M6.1663: how long the edits put off whose files are read wait at most for a pass without the user's input
@@ -108,12 +108,24 @@ impl PutOffEdit {
     /// A timeline made of a file whose every reading failed after 0.3 seconds waited 13 seconds, for the opening and then for
     /// all else it asks of the file (7.3 to 7.6 seconds now, the opening's; made at once before M6.1660, 3).
     fn waits(&self) -> bool {
+        // (M6.1710: what a test says the next looks find.)
+        #[cfg(test)]
+        if let Some(says) = tests::LOOKS.with(|looks| looks.borrow_mut().pop_front()) {
+            return says;
+        }
         self.paths.iter().any(|path| {
             (disccraft_build::reading_groups(path) || disccraft_build::warming(path))
                 && !(disccraft_build::media_open(path)
                     && disccraft_build::reading_failed_since(path, self.since))
         })
     }
+}
+
+/// M6.1705: whether a pointer button is held down in the window on the pass `ctx` draws, or let go on it: a drag goes on, or
+/// ends ([`DiscCraftApp::poll_put_off`]). Not while the window is not the one in front, which may not be told a button let go
+/// elsewhere (egui keeps it down until the next click).
+fn pointer_held(ctx: &egui::Context) -> bool {
+    ctx.input(|input| input.focused && (input.pointer.any_down() || input.pointer.any_released()))
 }
 
 /// M6.1663: whether the input of the pass `ctx` draws acts on what the window shows: a key pressed, a click, a pointer button
@@ -296,9 +308,23 @@ impl DiscCraftApp {
         files: impl IntoIterator<Item = (disccraft_project::AssetKind, PathBuf)>,
         what: disccraft_build::Ahead,
     ) -> Vec<PathBuf> {
+        self.still_asked_opening(files, what, false)
+    }
+
+    /// [`Self::still_asked`]; with `opens`, the window waits the moment ([`SOON`]) also for a file still to be opened, which
+    /// the asking opens: M6.1725, the new file of a Replace, which nothing opened before (a small one on a local disk is
+    /// opened and asked by then, and the edit is made at once, as before).
+    pub(crate) fn still_asked_opening(
+        &self,
+        files: impl IntoIterator<Item = (disccraft_project::AssetKind, PathBuf)>,
+        what: disccraft_build::Ahead,
+        opens: bool,
+    ) -> Vec<PathBuf> {
         if self.wait_reads {
             return Vec::new();
         }
+        // M6.1704: the system is asked about each file once meanwhile (it was asked again each time the window looked).
+        let _look = disccraft_engine::OneLook::new();
         let media = |kind: &disccraft_project::AssetKind| {
             matches!(
                 kind,
@@ -322,16 +348,20 @@ impl DiscCraftApp {
         // without reading it: `probe_ready` read a file's head here.)
         let soon = match what {
             disccraft_build::Ahead::Import => SOON,
-            _ if files.iter().all(|path| disccraft_build::media_open(path)) => SOON,
+            _ if opens || files.iter().all(|path| disccraft_build::media_open(path)) => SOON,
             _ => Duration::ZERO,
         };
         let asked_from = Instant::now();
         loop {
+            let seen = disccraft_build::asked_count();
             let asking: Vec<PathBuf> = files.iter().filter(|path| asking(path)).cloned().collect();
-            if asking.is_empty() || asked_from.elapsed() >= soon {
+            let waited = asked_from.elapsed();
+            if asking.is_empty() || waited >= soon {
                 return asking;
             }
-            std::thread::sleep(SOON_STEP);
+            // M6.1704: until one more is asked, at most `SOON_STEP`: it slept that long each time, while a local file is
+            // asked in a millisecond or two (an import of one file took 5 ms longer than alpha.31's).
+            disccraft_build::wait_for_asked(seen, SOON_STEP.min(soon.saturating_sub(waited)));
         }
     }
 
@@ -481,6 +511,7 @@ impl DiscCraftApp {
         let id = id.to_owned();
         let mut then = then;
         self.put_off_as(kind, paths, renumbers, move |app| {
+            let status = app.status.clone();
             match app.run_command_spread(&id, params.clone(), copies.clone()) {
                 Err(error) if error == disccraft_engine::STILL_READING => {
                     Err(disccraft_build::unread())
@@ -489,6 +520,15 @@ impl DiscCraftApp {
                     if let Some(then) = then.take() {
                         then(app, &value);
                     }
+                    Ok(())
+                }
+                // M6.1763: a chapter point not added or moved, as one is there or too near, says nothing put off either, as
+                // when it is asked for (`add_chapter_at`, `move_chapter`): the status bar said the engine's English.
+                Err(error)
+                    if error.ends_with(disccraft_engine::CHAPTER_TOO_NEAR)
+                        || error.ends_with(disccraft_engine::CHAPTER_GOP_TAKEN) =>
+                {
+                    app.status = status;
                     Ok(())
                 }
                 Err(_) => Ok(()),
@@ -607,9 +647,32 @@ impl DiscCraftApp {
     /// with what they made (for [`HELD_AT_MOST`] at most while every pass has such input, a key held down). They were made
     /// at the start of the pass: a Delete pressed while an import's file was read removed what the import chose, which the
     /// window had not shown, and not the asset shown chosen.
+    ///
+    /// M6.1705: nor while a pointer button is held down in the window, nor on the pass it is let go ([`pointer_held`]),
+    /// however long: a drag, which names what it moves by number (a button, a clip), is let go on what the window showed,
+    /// and is not made then while an edit put off may number those again (M6.1695). The edits were made in the middle of
+    /// the drag, which moved the button after the one dragged when the button before it was deleted then.
+    ///
+    /// M6.1710: none on a pass that found the first one still waiting for its files. They were made on such a pass
+    /// whatever its input was, by [`Self::make_put_off`], which looks at the files again: read in between (the window held
+    /// up there, as on a busy computer), the edits were made in the middle of a drag (which then ended without moving the
+    /// button: M6.1705), or on a pass with a key.
     pub(crate) fn poll_put_off(&mut self, ctx: &egui::Context) {
         let ready = self.put_off.front().is_some_and(|edit| !edit.waits());
-        if !ready || !acts(ctx) {
+        if !ready {
+            self.put_off_held = None;
+            self.forget_left_out();
+            if !self.put_off.is_empty() {
+                ctx.request_repaint_after(LOOK_AGAIN);
+            }
+            return;
+        }
+        if pointer_held(ctx) {
+            self.put_off_held = None;
+            ctx.request_repaint_after(LOOK_AGAIN);
+            return;
+        }
+        if !acts(ctx) {
             self.put_off_held = None;
         } else if self.put_off_held.get_or_insert_with(Instant::now).elapsed() < HELD_AT_MOST {
             ctx.request_repaint();
@@ -649,9 +712,14 @@ impl DiscCraftApp {
                 continue;
             }
             let steps = self.session.steps_made();
+            let held = self.hold_numbers();
             self.session.begin_undo_group();
             let again = (edit.then)(self);
             self.session.end_undo_group();
+            // M6.1705: what is chosen of a menu follows its items.
+            if let Some(held) = held {
+                self.follow_numbers(held);
+            }
             self.validate_selection();
             let stepped = self.session.steps_made() != steps;
             if let Some(steps) = self.put_off_left.as_mut()
@@ -669,6 +737,11 @@ impl DiscCraftApp {
                 break;
             }
         }
+        self.forget_left_out();
+    }
+
+    /// M6.1675: forgets what Stop Reading left out ([`LeftOut`]) once no edit asked for before it is put off.
+    fn forget_left_out(&mut self) {
         if !self.put_off.iter().any(|edit| edit.stopped) {
             self.put_off_left = None;
         }
@@ -710,6 +783,13 @@ mod tests {
 
     /// The ticks of a frame of 29.97 a second.
     const FRAME: i64 = 254_016_000_000 * 1001 / 30_000;
+
+    thread_local! {
+        /// M6.1710: what the next looks of this thread at whether an edit put off waits find ([`super::PutOffEdit::waits`]),
+        /// whatever its files are.
+        pub(super) static LOOKS: std::cell::RefCell<std::collections::VecDeque<bool>> =
+            const { std::cell::RefCell::new(std::collections::VecDeque::new()) };
+    }
 
     /// Makes a DVD's program stream of 4 seconds (NTSC MPEG-2 in GOPs of 15, AC-3) at `path`; whether it could (not without
     /// ffmpeg).
@@ -913,6 +993,46 @@ mod tests {
             json!({ "timeline": other, "time": FRAME * 50 }),
         );
         assert_eq!(after.last().map(|time| time.0), waited["time"].as_i64());
+    }
+
+    /// M6.1763: Add Chapter Point asked for while the GOPs are read, and not made once they are, as it would be less than 0.4
+    /// seconds from another chapter point, says nothing in the status bar, as when they are read (docs/encore-behavior.md
+    /// 9.163): it said the engine's English, "timeline.addChapter: there is already a chapter less than …".
+    #[test]
+    fn a_chapter_put_off_and_too_near_another_says_nothing() {
+        let dir = TempDir::new("put-off-near").unwrap();
+        let video = dir.join("Put off near.mpg");
+        if !program_stream(&video) {
+            return;
+        }
+        let (mut window, _, id) = window_reading(&video, "Put off near");
+        let steps = window.app.session.undo_labels().len();
+        {
+            let _no_wait = disccraft_build::NoWait::begin(true);
+            // (GOPs of 15 frames: to 30, to 45, and to neither.)
+            for frame in [37, 38, 39] {
+                assert_eq!(window.app.add_chapter_at(id, frame * FRAME), None);
+            }
+        }
+        assert_eq!(window.app.put_off.len(), 3);
+        disccraft_build::slow_group_reads_for_tests("Put off near", Duration::ZERO);
+        let started = Instant::now();
+        while !window.app.put_off.is_empty() {
+            assert!(started.elapsed() < LONGEST_WAIT, "never made");
+            let _ = window.pass(Vec::new());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let made = window.app.session.project.timeline(id).unwrap();
+        let frames: Vec<i64> = (made.chapters.iter())
+            .map(|chapter| (chapter.time.0 + FRAME / 2) / FRAME)
+            .collect();
+        assert_eq!(frames, [0, 30, 45]);
+        assert_eq!(window.app.session.undo_labels().len(), steps + 2);
+        assert!(
+            !window.app.status.contains("chapter less than"),
+            "{}",
+            window.app.status
+        );
     }
 
     /// An edit of a clip of a program stream whose GOPs are being read (held back until the test lets them be read) is put
@@ -2630,5 +2750,301 @@ mod tests {
             }
         }
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// M6.1704: while the window waits a moment for what is asked ahead of the files of a drop
+    /// ([`DiscCraftApp::still_asked`]), it asks the system about each file once: it asked again each time it looked whether
+    /// they were asked (every 5 ms), and once more as it asked them ahead.
+    #[test]
+    fn the_window_asks_the_system_about_each_dropped_file_once_while_it_waits() {
+        const MARK: &str = "asked-once";
+        let dir = TempDir::new(MARK).unwrap();
+        let paths: Vec<std::path::PathBuf> = (0..4)
+            .map(|n| dir.join(format!("{MARK}-{n}.m2v")))
+            .collect();
+        for path in &paths {
+            crate::evening_tests::video(path, 1);
+        }
+        let mut window = crate::ui_test::Window::new();
+        window.app.new_project();
+        window.app.wait_reads = false;
+        let _ = window.settle();
+        // (Each is asked 30 ms later: the window looks again meanwhile.)
+        disccraft_transcode::slow_opens_for_tests(MARK, Duration::from_millis(30));
+        let stats = disccraft_transcode::file_stats();
+        let kinds = paths
+            .iter()
+            .map(|path| (disccraft_project::AssetKind::Video, path.clone()));
+        let _ = window
+            .app
+            .still_asked(kinds, disccraft_build::Ahead::Import);
+        let asked = disccraft_transcode::file_stats() - stats;
+        disccraft_transcode::slow_opens_for_tests(MARK, Duration::ZERO);
+        let began = Instant::now();
+        while paths.iter().any(|path| {
+            disccraft_build::asking_ahead(path, disccraft_build::Ahead::Import)
+                || disccraft_build::warming(path)
+        }) {
+            assert!(began.elapsed() < LONGEST_WAIT);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(asked, 4, "the system asked about 4 files");
+    }
+
+    /// M6.1705: a window showing the menu `menu` chosen, in the Menu Viewer (with the Move tool) and the Properties panel
+    /// (telling assistive technology what it draws).
+    fn showing_menu(window: &mut crate::ui_test::Window, menu: u64) {
+        window.ctx.enable_accesskit();
+        window
+            .app
+            .select(crate::app::Selection::Menu(disccraft_project::MenuId(menu)));
+        window.app.show_panel(crate::workspace::Panel::MenuViewer);
+        window.app.show_panel(crate::workspace::Panel::Properties);
+        window.app.tool = crate::menu_text::Tool::Move;
+        let _ = window.settle();
+    }
+
+    /// The labels and places of the buttons of `menu`, in their order.
+    fn places_of(
+        window: &crate::ui_test::Window,
+        menu: u64,
+    ) -> Vec<(String, disccraft_project::Rect)> {
+        let project = &window.app.session.project;
+        project
+            .menu(disccraft_project::MenuId(menu))
+            .map(|menu| {
+                menu.buttons
+                    .iter()
+                    .map(|button| (button.label.clone(), button.rect))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// The primary pointer button pressed (or let go) at `at`.
+    fn primary(at: egui::Pos2, pressed: bool) -> egui::Event {
+        egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    /// M6.1705: a window of a timeline whose video's GOPs are being read (until the test lets them, by `mark`), showing a
+    /// menu of four buttons ([`buttons_menu`]) chosen, with a chapter of the timeline asked for (put off until the GOPs are
+    /// read; it chooses nothing) and the deletion of the menu's button 1 behind it: the window, the menu, the timeline, the
+    /// video and its folder.
+    fn deletion_behind_a_chapter(
+        mark: &str,
+    ) -> (
+        crate::ui_test::Window,
+        u64,
+        TimelineId,
+        std::path::PathBuf,
+        TempDir,
+    ) {
+        let dir = TempDir::new(mark).unwrap();
+        let video = dir.join(format!("{mark}.m2v"));
+        crate::evening_tests::video(&video, 5);
+        let (mut window, _asset, timeline) = window_reading(&video, mark);
+        window.app.language = crate::i18n::Language::En;
+        let menu = buttons_menu(&mut window, "Main", 4);
+        showing_menu(&mut window, menu);
+        let chapter = json!({ "timeline": timeline.0, "time": 37 * FRAME });
+        let deleted = json!({ "menu": menu, "buttons": [1] });
+        assert_eq!(
+            (
+                asked(&mut window, "timeline.addChapter", chapter),
+                asked(&mut window, "menu.removeButtons", deleted),
+            ),
+            (Err(STILL_READING.to_owned()), Err(STILL_READING.to_owned()))
+        );
+        (window, menu, timeline, video, dir)
+    }
+
+    /// M6.1705: a button dragged on the Menu Viewer while the deletion of the button before it waits behind a chapter of a
+    /// timeline whose GOPs are read in the middle of the drag: the edits put off wait for the pointer to be let go (longer
+    /// than for a key held down), the drag is not made then, as an edit asked for while they wait (the status bar says so),
+    /// and no button moves; the two are made after it. The deletion was made in the middle of the drag, and the drag moved
+    /// the button after the one dragged, which had its number by then.
+    #[test]
+    fn a_drag_while_the_edits_put_off_are_made_moves_no_other_button() {
+        let mark = "m1705-dragged";
+        let (mut window, menu, _timeline, video, _dir) = deletion_behind_a_chapter(mark);
+        let before = places_of(&window, menu);
+        let from = window.on_menu_canvas(before[2].1).center();
+        let to = from + egui::vec2(0.0, 60.0);
+        let _ = window.pass(vec![egui::Event::PointerMoved(from), primary(from, true)]);
+        let _ = window.pass(vec![egui::Event::PointerMoved(
+            from + egui::vec2(0.0, 20.0),
+        )]);
+        disccraft_build::slow_group_reads_for_tests(mark, Duration::ZERO);
+        let read = Instant::now();
+        while disccraft_build::reading_groups(&video) {
+            assert!(read.elapsed() < LONGEST_WAIT, "never read");
+            let _ = window.pass(vec![egui::Event::PointerMoved(to)]);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let held = Instant::now();
+        while held.elapsed() < super::HELD_AT_MOST * 3 {
+            let _ = window.pass(vec![egui::Event::PointerMoved(to)]);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let waited = window.app.put_off.len();
+        let _ = window.pass(vec![primary(to, false)]);
+        let said = window.app.status.clone();
+        until_made(&mut window);
+        let mut want = before;
+        want.remove(1);
+        let words = tlf!(
+            "Waiting for {name}: do it again once the edits before it are made.",
+            name = format!("{mark}.m2v")
+        );
+        assert_eq!((waited, said, places_of(&window, menu)), (2, words, want));
+    }
+
+    /// M6.1710: a button dragged while the deletion of the button before it waits behind a chapter of a timeline whose GOPs
+    /// are read, and they are read on a pass between its first look at the edits and the next (the window held up in
+    /// between, as on a busy computer): the edits wait for the pointer to be let go all the same, the drag is not made then
+    /// (the status bar says so), and no button moves. That pass made them in the middle of the drag, which ended without
+    /// moving the button; once in a whole run of the tests (r183).
+    #[test]
+    fn edits_whose_files_are_read_in_the_middle_of_a_pass_wait_for_the_drag() {
+        let mark = "m1710-read-between";
+        let (mut window, menu, _timeline, _video, _dir) = deletion_behind_a_chapter(mark);
+        let before = places_of(&window, menu);
+        let from = window.on_menu_canvas(before[2].1).center();
+        let to = from + egui::vec2(0.0, 60.0);
+        let _ = window.pass(vec![egui::Event::PointerMoved(from), primary(from, true)]);
+        let _ = window.pass(vec![egui::Event::PointerMoved(
+            from + egui::vec2(0.0, 20.0),
+        )]);
+        disccraft_build::slow_group_reads_for_tests(mark, Duration::ZERO);
+        let read = Instant::now();
+        while window
+            .app
+            .put_off
+            .front()
+            .is_some_and(super::PutOffEdit::waits)
+        {
+            assert!(read.elapsed() < LONGEST_WAIT, "never read");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // (The pass's first look finds the chapter still waiting.)
+        LOOKS.with(|looks| looks.borrow_mut().push_back(true));
+        let _ = window.pass(vec![egui::Event::PointerMoved(to)]);
+        let waited = window.app.put_off.len();
+        let _ = window.pass(vec![egui::Event::PointerMoved(to)]);
+        let _ = window.pass(vec![primary(to, false)]);
+        let said = window.app.status.clone();
+        until_made(&mut window);
+        let mut want = before;
+        want.remove(1);
+        let words = tlf!(
+            "Waiting for {name}: do it again once the edits before it are made.",
+            name = format!("{mark}.m2v")
+        );
+        assert_eq!((waited, said, places_of(&window, menu)), (2, words, want));
+    }
+
+    /// M6.1705: the node of the Properties panel's **Button text:** field, and what it shows.
+    fn button_text_field(
+        window: &crate::ui_test::Window,
+    ) -> Option<(egui::accesskit::NodeId, String)> {
+        window
+            .told()
+            .iter()
+            .find(|(_, node)| {
+                node.role() == egui::accesskit::Role::TextInput
+                    && node.label() == Some("Button text:")
+            })
+            .map(|(id, node)| (*id, node.value().unwrap_or_default().to_owned()))
+    }
+
+    /// M6.1705: chooses the button numbered `button` of the menu `window` shows, and types `typed` after its text in the
+    /// Properties panel's **Button text:** field (not committed).
+    fn typed_for_button(window: &mut crate::ui_test::Window, button: usize, typed: &str) {
+        window.app.selected_buttons = vec![button];
+        let _ = window.settle();
+        let (field, shown) = button_text_field(window).unwrap();
+        window.ask_of(field, egui::accesskit::Action::Focus);
+        let _ = window.pass(vec![egui::Event::Text(typed.to_owned())]);
+        let _ = window.settle();
+        assert_eq!(
+            button_text_field(window).map(|(_, now)| now),
+            Some(format!("{shown}{typed}"))
+        );
+    }
+
+    /// M6.1705: a button chosen, its text being typed in the Properties panel, while the deletion of the button before it
+    /// waits behind an edit of a timeline whose video's GOPs are read (a chapter): once they are read and the edits made,
+    /// the button is still chosen (at its number now), the field keeps the keyboard and what is typed goes into it, and the
+    /// arrow keys move it. The number stayed chosen, which was the button after it then: what was typed went into that
+    /// one, and the arrow keys moved it.
+    #[test]
+    fn a_button_chosen_while_an_edit_waits_stays_chosen_once_it_is_made() {
+        let mark = "m1705-chosen";
+        let (mut window, menu, timeline, _video, _dir) = deletion_behind_a_chapter(mark);
+        typed_for_button(&mut window, 2, "XY");
+        disccraft_build::slow_group_reads_for_tests(mark, Duration::ZERO);
+        until_made(&mut window);
+        let chosen = window.app.selected_buttons.clone();
+        let _ = window.pass(vec![egui::Event::Text("Z".to_owned())]);
+        let _ = window.settle();
+        let typed = button_text_field(&window).map(|(_, typed)| typed);
+        let _ = window.press(egui::Key::Enter, egui::Modifiers::NONE);
+        let _ = window.press(egui::Key::ArrowRight, egui::Modifiers::NONE);
+        let places: Vec<(String, u16)> = places_of(&window, menu)
+            .into_iter()
+            .map(|(label, rect)| (label, rect.x))
+            .collect();
+        let chapters = window
+            .app
+            .session
+            .project
+            .timeline(timeline)
+            .map(|made| made.chapters.len());
+        assert_eq!(
+            (chosen, typed, places, chapters),
+            (
+                vec![1],
+                Some("B2XYZ".to_owned()),
+                vec![
+                    ("B0".to_owned(), button_x(0)),
+                    ("B2XYZ".to_owned(), button_x(2) + 1),
+                    ("B3".to_owned(), button_x(3)),
+                ],
+                Some(2),
+            )
+        );
+    }
+
+    /// M6.1705: the text of a button being typed in the Properties panel while the deletion of the button before it waits
+    /// behind an import goes into that button once the import is made (which chooses its asset, so that what is typed goes
+    /// in). It went into the button after it, which had its number by then.
+    #[test]
+    fn a_buttons_text_typed_while_an_import_waits_goes_into_it() {
+        let mark = "m1705-typed";
+        let (mut window, paths, _dir) = window_of_a_drive_that_does_not_answer(mark, 1);
+        let menu = buttons_menu(&mut window, "Main", 4);
+        showing_menu(&mut window, menu);
+        dropped(&mut window, &paths[0]);
+        let deleted = asked(
+            &mut window,
+            "menu.removeButtons",
+            json!({ "menu": menu, "buttons": [1] }),
+        );
+        assert_eq!(deleted, Err(STILL_READING.to_owned()));
+        typed_for_button(&mut window, 2, "XY");
+        drive_answers(mark, &paths);
+        until_made(&mut window);
+        assert_eq!(
+            (
+                labels_of(&window, menu),
+                window.app.session.project.assets.len()
+            ),
+            (vec!["B0".to_owned(), "B2XY".to_owned(), "B3".to_owned()], 1)
+        );
     }
 }

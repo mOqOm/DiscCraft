@@ -380,15 +380,26 @@ impl PlacedSound {
         frames: u64,
         first: i64,
     ) -> Option<Self> {
-        let mut info = media.info().clone();
-        info.video = None;
-        info.audio_streams.truncate(1);
-        let channels = usize::try_from(info.audio_streams.first()?.channels).ok()?;
-        let length = i128::from(info.duration.0.max(0));
+        let length = i128::from(media.info().duration.0.max(0));
         let frames = i128::from(frames.max(1));
         let place = |frame: u64| {
             Tick(i64::try_from(length * i128::from(frame).min(frames) / frames).unwrap_or(i64::MAX))
         };
+        Self::placed_at(media, runs, place, first)
+    }
+
+    /// M6.1776: [`PlacedSound::new`] of sound whose frames are not all of one length in `media` (Dolby Digital that goes to
+    /// 44.1 kHz on the way): frame number `frame` of the file starts at `place(frame)` of it.
+    pub(crate) fn placed_at(
+        media: Arc<dyn MediaSource>,
+        runs: &[Run],
+        place: impl Fn(u64) -> Tick,
+        first: i64,
+    ) -> Option<Self> {
+        let mut info = media.info().clone();
+        info.video = None;
+        info.audio_streams.truncate(1);
+        let channels = usize::try_from(info.audio_streams.first()?.channels).ok()?;
         let per_90k = TICKS_PER_SECOND / 90_000;
         let places: Vec<Place> = runs
             .iter()

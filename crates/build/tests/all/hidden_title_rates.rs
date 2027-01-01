@@ -157,9 +157,14 @@ fn what_a_build_makes_of_a_disc_with_hidden_titles_is_found() {
         (DiscKind::Dvd, Hidden::Transition),
     ] {
         let case = format!("{kind:?} {hidden:?}");
-        // (A disc of 6 MB: the hidden title takes room from the others, so their rates are lower than without it.)
+        // (A disc of 6 MB: the hidden title takes room from the others, so their rates are lower than without it. M6.1694:
+        // a Blu-ray's 1.5 MB more, for its file system and navigation files, which its rates leave room for.)
+        let capacity = match kind {
+            DiscKind::BluRay => 7_500_000,
+            DiscKind::Dvd => 6_000_000,
+        };
         let (project, asset, t, show) =
-            project_of(kind, hidden, 6_000_000, (&main, &other, &picture), 1);
+            project_of(kind, hidden, capacity, (&main, &other, &picture), 1);
         let (counted, raw) = estimates(&project);
         assert!(
             counted.video_bitrate < raw.video_bitrate,
@@ -169,15 +174,12 @@ fn what_a_build_makes_of_a_disc_with_hidden_titles_is_found() {
         );
         let cache = dir.join(format!("{kind:?}-{hidden:?}-cache"));
         let options = options(dir.join(format!("{kind:?}-{hidden:?}")), &cache);
-        // The room asked for the disc is what the estimate says of it.
+        // The room asked for the disc is what the estimate says of it (M6.1694: of a folder, without an image's file
+        // system and navigation files).
         let writes = build_writes(&project, &options);
         assert_eq!(writes[0].0, options.path, "{case}");
-        assert!(
-            writes[0].1 >= counted.estimated_bytes,
-            "{case}: {} of {}",
-            writes[0].1,
-            counted.estimated_bytes
-        );
+        let folder = counted.estimated_bytes - counted.file_system_bytes;
+        assert!(writes[0].1 >= folder, "{case}: {} of {folder}", writes[0].1);
         // The slideshow rendered is what the build takes.
         render(&project, &options, Render::Slideshows(None), &mut |_, _| {}).unwrap();
         let rendered = files(&cache);
@@ -291,6 +293,7 @@ fn the_room_asked_for_holds_what_a_build_with_hidden_titles_writes() {
         &cache,
         &Sizes {
             disc: counted.estimated_bytes,
+            file_system: counted.file_system_bytes,
             menus: counted.menu_bytes,
             timeline: &|id| {
                 let found = timelines.iter().find(|(of, _)| *of == id);

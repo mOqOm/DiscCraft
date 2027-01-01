@@ -3,6 +3,9 @@
 //! gives such a sound the channels of its first frame: of 5.1 after stereo only the front left and right were heard, and of
 //! stereo after 5.1 the right came out of the centre, the LFE and both surrounds. Its frames are read here as the raw file
 //! they would be ([`crate::sound_file`], which plays every part from its own speakers), each at its time in the file.
+//! M6.1776: and Dolby Digital whose sampling frequency changes (a recording's that goes to 44.1 kHz and back), which the
+//! media reader played as if all of it were at its first frame's rate (measured: the 44.1 kHz part of a 48 kHz sound in an
+//! MKV broken up, with its short sounds twice, and the 48 kHz part after a 44.1 kHz one 8.1 % low).
 
 use std::io;
 use std::path::Path;
@@ -18,8 +21,9 @@ use crate::own_sound::Chunks;
 use crate::own_source::Shared;
 use crate::placed_sound::{FrameLength, PlacedSound, runs, steadied};
 
-/// The remembered fact whether a file has such a sound.
-const CHANGES: &str = "changing sound";
+/// The remembered fact whether a file has such a sound. ("changing sound" before M6.1776, without Dolby Digital whose
+/// sampling frequency changes.)
+const CHANGES: &str = "changing sound 2";
 /// The bytes of a frame its header is in.
 const HEAD: usize = 8;
 
@@ -58,7 +62,8 @@ struct Frames {
 /// What a frame says of its channels.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Said {
-    Dolby(u8, bool),
+    /// The channels of Dolby Digital, whether it has an LFE, and (M6.1776) its sampling frequency.
+    Dolby(u8, bool, u32),
     Mpeg(bool),
 }
 
@@ -79,7 +84,7 @@ impl Frames {
         if matches!(self.codec, CodecId::Ac3 | CodecId::Eac3) {
             let header = craft_audio::ac3::parse_header(&head).ok()?;
             let heard = header.is_primary();
-            return heard.then_some(Said::Dolby(header.acmod, header.lfeon));
+            return heard.then_some(Said::Dolby(header.acmod, header.lfeon, header.sample_rate));
         }
         crate::raw_mpa::header(&head).map(|header| Said::Mpeg(header.mono))
     }
@@ -107,7 +112,23 @@ impl Frames {
         } else {
             Arc::new(Prefixed::new(reader.clone(), self)?)
         };
-        let (media, _) = crate::sound_file::open_part(name, bytes, extension).ok()?;
+        let (media, _) = crate::sound_file::open_part(name, bytes.clone(), extension).ok()?;
+        // M6.1776: Dolby Digital at 48 kHz and at 44.1 kHz, each stretch of frames by its own length.
+        if self.codec == CodecId::Ac3
+            && let Some(told) =
+                crate::raw_ac3::told_in(crate::own_source::Walk::new(bytes.clone()), bytes.len())
+            && let Some(rates) = crate::raw_ac3::RateRuns::new(&told.rates, told.samples)
+        {
+            let times = self.times.get(self.heard..)?;
+            let ahead = u64::try_from(self.heard).ok()?;
+            let runs = crate::ts_audio::rate_runs((times, times), ahead, &rates);
+            let length = i128::from(media.info().duration.0.max(0));
+            let place = |frame: u64| {
+                let at = rates.ticks_at(frame.saturating_mul(crate::ts_audio::AC3_SAMPLES));
+                filmcraft_time::Tick(i64::try_from(at.clamp(0, length)).unwrap_or(i64::MAX))
+            };
+            return PlacedSound::placed_at(media, &runs, place, start);
+        }
         let info = media.info();
         let rate = info.audio_streams.first()?.sample_rate;
         let count = u64::try_from(self.places.len())

@@ -121,10 +121,11 @@ fn arrow_steps(ctx: &egui::Context) -> (i32, i32) {
                 (egui::Modifiers::SHIFT, BIG_STEP),
                 (egui::Modifiers::NONE, 1),
             ] {
-                if input.consume_key(held, key) {
-                    dx += x * step;
-                    dy += y * step;
-                }
+                // (M6.1742: as many as presses.)
+                let times = crate::panel_keys::presses(input, held, key);
+                let times = i32::try_from(times).unwrap_or(0);
+                dx += x * step * times;
+                dy += y * step * times;
             }
         }
     });
@@ -2024,6 +2025,118 @@ mod tests {
         assert_eq!(window.app.session.undo_depth(), steps + 2);
     }
 
+    /// M6.1707: a layer of a PSD's menu chosen with the Direct Selection tool is let go once it is locked, however that
+    /// is (a lock the control channel sets, Edit ▸ Undo of its unlock, Edit ▸ Redo of its lock), as the Layers panel's
+    /// click on its lock lets go of it (M6.1702), with the button over its set; the text and the layer chosen with it stay
+    /// chosen, and the arrow keys move them, in one step. It stayed chosen, and the keys moved the text alone: the engine
+    /// refused to move the locked layer, and the other layer chosen with it with it.
+    #[test]
+    fn a_layer_locked_while_it_is_chosen_is_let_go_however_it_is_locked() {
+        #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
+        let dir = disccraft_test_support::TempDir::new("menu-choice-locked-layer").unwrap();
+        let psd = crate::sweep_tests::write_menu_psd(&dir);
+        let mut window = Window::new();
+        let imported = window.run("menu.import", json!({ "path": psd.to_string_lossy() }));
+        let menu = MenuId(imported["menu"].as_u64().unwrap());
+        let _ = window.run(
+            "menu.addText",
+            json!({ "menu": menu.0, "text": "TX", "x": 100, "y": 100 }),
+        );
+        window.app.select(Selection::Menu(menu));
+        window.app.show_panel(crate::workspace::Panel::MenuViewer);
+        window.app.menu_zoom = crate::monitor::MonitorZoom::Percent(25);
+        let _ = window.settle();
+        window.app.tool = Tool::DirectSelection;
+        let shown = window.app.session.project.menu(menu).unwrap().clone();
+        let boxes =
+            crate::psd_layer_tool::layer_boxes(&window.app.session.project, &shown).unwrap();
+        let layer_at = |own: [i64; 4]| {
+            boxes
+                .layers
+                .iter()
+                .find(|layer| layer.own == own)
+                .unwrap()
+                .id
+        };
+        let (background, art) = (layer_at([0, 0, 720, 480]), layer_at([80, 320, 160, 40]));
+        // The text and the bottom layer by a marquee, Play's art (and its button) by a Shift+click.
+        let text = disccraft_menu::text_bounds(&shown, &shown.texts[0]);
+        let (text_x, text_y) = (text.x + text.w / 2, text.y + text.h / 2);
+        let _ = window.drag(
+            ground(&window, text_y),
+            on_frame(&window, text_x, text_y + 2),
+        );
+        let add_art = |window: &mut Window| {
+            let _ = window.click_with_keys(on_frame(window, 150, 335), Modifiers::SHIFT);
+            assert_eq!(window.app.selected_psd_layers, [background, art]);
+            assert_eq!(window.app.selected_buttons.len(), 1, "Play's button");
+        };
+        add_art(&mut window);
+        assert_eq!(window.app.selected_texts, [0]);
+        let lock = |window: &mut Window, locked: bool| {
+            let _ = window.run(
+                "menu.setPsdLayerLocked",
+                json!({ "menu": menu.0, "layer": art, "locked": locked }),
+            );
+        };
+        // Where the text, the bottom layer and the art are after a press of the right arrow, what is chosen then, and
+        // whether the press was one step.
+        let pressed = |window: &mut Window| {
+            let steps = window.app.session.undo_depth();
+            let _ = window.press(Key::ArrowRight, Modifiers::NONE);
+            let now = window.app.session.project.menu(menu).unwrap().clone();
+            let place = |layer: u32| now.psd_layer_place(layer).map(|place| (place.x, place.y));
+            (
+                (now.texts[0].x, place(background), place(art)),
+                (
+                    window.app.selected_texts.clone(),
+                    window.app.selected_psd_layers.clone(),
+                    window.app.selected_buttons.clone(),
+                ),
+                window.app.session.undo_depth() == steps + 1,
+            )
+        };
+        let let_go = (vec![0], vec![background], Vec::new());
+
+        // Locked by the control channel's command.
+        lock(&mut window, true);
+        assert_eq!(
+            pressed(&mut window),
+            ((101, Some((1, 0)), None), let_go.clone(), true),
+            "locked by a command"
+        );
+        // Unlocked, chosen again, and Undo locks it.
+        lock(&mut window, false);
+        add_art(&mut window);
+        window.app.undo();
+        assert_eq!(
+            pressed(&mut window),
+            ((102, Some((2, 0)), None), let_go.clone(), true),
+            "locked by Undo"
+        );
+        // Undo of the press and of the press and the lock before it: unlocked; chosen again, and Redo locks it.
+        for _ in 0..3 {
+            window.app.undo();
+        }
+        assert_eq!(
+            window
+                .app
+                .session
+                .project
+                .menu(menu)
+                .unwrap()
+                .psd_layer_lock(art),
+            None
+        );
+        add_art(&mut window);
+        window.app.redo();
+        assert_eq!(
+            pressed(&mut window),
+            ((101, Some((1, 0)), None), let_go, true),
+            "locked by Redo"
+        );
+    }
+
     /// The window with [`crate::sweep_tests::write_menu_psd`]'s menu (Play: its art at 80, 320, 160 x 40 and its `(=1)`
     /// highlight on the art's last 4 rows; Next: its art alone; the hidden layer Hidden in no set) in the Menu Viewer at
     /// 25 % with the direct selection tool: the menu, and the ids of Play's art, Play's highlight, Hidden and the
@@ -2214,6 +2327,73 @@ mod tests {
                 .psd_layer_places
                 .is_empty()
         );
+    }
+
+    /// M6.1742: the arrow keys pressed several times in one pass (quickly one after another, which a busy window gets in one
+    /// pass) move as far as pressed one by one, a pixel each or ten with Shift: all that is chosen together, buttons alone
+    /// and a PSD's layer alone; and Ctrl+] twice takes a button two places forward. (Each went once.)
+    #[test]
+    fn the_arrow_keys_pressed_again_in_a_pass_move_as_far() {
+        #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
+        let (mut window, menu) = four_chosen();
+        let start = places(&window, menu);
+        let _ = window.press_times(Key::ArrowRight, Modifiers::NONE, 3);
+        let _ = window.press_times(Key::ArrowDown, Modifiers::SHIFT, 2);
+        assert_eq!(places(&window, menu), moved(&start, 3, 20), "all four");
+        // Buttons alone (a third beside them).
+        let _ = window.run(
+            "menu.addButton",
+            json!({ "menu": menu.0, "label": "Three", "rect": { "x": 300, "y": 300, "w": 100, "h": 40 } }),
+        );
+        window.app.tool = Tool::Selection;
+        window.app.select(Selection::Menu(menu));
+        window.app.set_button_selection(menu, vec![0, 1]);
+        let start = places(&window, menu);
+        let _ = window.press_times(Key::ArrowLeft, Modifiers::NONE, 2);
+        // (Shift held down over the pass: buttons alone go by the keys held, not by those the presses say.)
+        let shift = Modifiers::SHIFT;
+        let up = |pressed| egui::Event::Key {
+            key: Key::ArrowUp,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: shift,
+        };
+        let mut events = vec![egui::Event::ModifiersChanged(shift)];
+        for _ in 0..3 {
+            events.extend([up(true), up(false)]);
+        }
+        let _ = window.pass(events);
+        let _ = window.pass(vec![egui::Event::ModifiersChanged(Modifiers::NONE)]);
+        let _ = window.settle();
+        let now = places(&window, menu);
+        let mut wanted = moved(&start[..2], -2, -30);
+        wanted.push(start[2]);
+        assert_eq!(&now[..3], &wanted[..], "the buttons");
+        // Ctrl+] twice: One, the first of three, to the last place.
+        window.app.set_button_selection(menu, vec![0]);
+        let _ = window.press_times(Key::CloseBracket, Modifiers::COMMAND, 2);
+        let labels: Vec<String> = (window.app.session.project.menu(menu).unwrap().buttons)
+            .iter()
+            .map(|button| button.label.clone())
+            .collect();
+        assert_eq!(labels, ["Two", "Three", "One"], "Bring Forward twice");
+
+        let dir = disccraft_test_support::TempDir::new("menu-choice-presses-layer").unwrap();
+        let (mut window, menu, [art, ..]) = psd_menu(&dir);
+        let _ = window.click_at(on_frame(&window, 150, 335), egui::PointerButton::Primary);
+        assert_eq!(window.app.selected_psd_layers, [art]);
+        let _ = window.press_times(Key::ArrowRight, Modifiers::NONE, 3);
+        let _ = window.press_times(Key::ArrowDown, Modifiers::SHIFT, 2);
+        let place = window
+            .app
+            .session
+            .project
+            .menu(menu)
+            .unwrap()
+            .psd_layer_place(art)
+            .map(|place| (place.x, place.y));
+        assert_eq!(place, Some((83, 340)), "the layer");
     }
 
     /// M6.1514: what was copied from a menu that is gone since is pasted all the same, where it was. M6.1505 gave the

@@ -68,7 +68,11 @@ pub(crate) struct Newer {
 /// highlights of a PSD menu's faint `(=n)` layers opaque (M6.1464), put a guide that lies above or left of a
 /// menu's picture on its edge (M6.1469), and draw the layers deleted from a PSD menu again (M6.1505). It would end a
 /// timeline with the file of its last clip, which a shorter one replaced, where the title kept the black (M6.1605).
-pub(crate) const NEWER: [Newer; 169] = [
+///
+/// Version 4 (past 0.1.0-alpha.31, which reads version 3): the locks set on a PSD menu's layers in the Layers panel
+/// (M6.1702). alpha.31 would drop them: saved there and opened again in a later version, the layers would be locked as
+/// the PSD locks them.
+pub(crate) const NEWER: [Newer; 173] = [
     // M6.1254: alpha.29 drops the list of a PSD menu's button sets that went with their deleted buttons: their
     // pictures are on the menu again.
     Newer {
@@ -1302,6 +1306,28 @@ pub(crate) const NEWER: [Newer; 169] = [
             })
         },
     },
+    // M6.1702: alpha.31 drops the locks set on the layers of a PSD menu in the Layers panel (it reads no lock): saved
+    // there and opened again in a later version, the layers would be locked as the PSD locks them.
+    Newer {
+        name: "Menu.psdLayerLocks: Vec<PsdLayerLock>",
+        version: 4,
+        used: psd_layer_locks,
+    },
+    Newer {
+        name: "PsdLayerLock",
+        version: 4,
+        used: psd_layer_locks,
+    },
+    Newer {
+        name: "PsdLayerLock.layer: u32",
+        version: 4,
+        used: psd_layer_locks,
+    },
+    Newer {
+        name: "PsdLayerLock.locked: bool",
+        version: 4,
+        used: psd_layer_locks,
+    },
 ];
 
 /// Whether `project` has a menu with layers of its PSD made buttons ([`crate::Menu::psd_layer_sets`], M6.1523).
@@ -1561,6 +1587,14 @@ fn psd_layer_eyes(project: &Project) -> bool {
         .any(|menu| !menu.psd_layer_eyes.is_empty())
 }
 
+/// Whether a menu of `project` sets the locks of layers of its PSD (M6.1702).
+fn psd_layer_locks(project: &Project) -> bool {
+    project
+        .menus
+        .values()
+        .any(|menu| !menu.psd_layer_locks.is_empty())
+}
+
 /// Whether a menu of `project` has a layer of its PSD moved or scaled (M6.1331).
 fn psd_layer_places(project: &Project) -> bool {
     project
@@ -1578,7 +1612,8 @@ fn psd_layer_places(project: &Project) -> bool {
 /// M6.1278, a slide's pan and zoom kept while it is off, M6.1280, a slide's own transition out of it or one of
 /// Encore's other fourteen transitions, M6.1283, a PSD fitted into part of its menu's frame, M6.1285, and a
 /// transition's options, M6.1286; 3 for a subtitle's own text frame, M6.1306, a chapter's end action or override
-/// or a main timeline other than the first, M6.1310, and an asset's own GOP or Dolby Digital rate, M6.1322).
+/// or a main timeline other than the first, M6.1310, and an asset's own GOP or Dolby Digital rate, M6.1322; 4 for
+/// the locks set on a PSD menu's layers, M6.1702).
 #[must_use]
 pub fn reader_version(project: &Project) -> u32 {
     version_for(project, &NEWER)
@@ -2564,6 +2599,85 @@ mod tests {
         assert_eq!(value["version"], 3);
         assert!(json.contains("\"frame\": ["), "{json}");
         assert_eq!(from_json(&json)?, framed);
+        Ok(())
+    }
+
+    /// M6.1702: a lock set on a layer of a PSD menu (locked or unlocked in the Layers panel) makes the project version 4
+    /// (alpha.31 would drop it) and is read back so; set back as the PSD has it, it is gone and the project is written
+    /// byte for byte as before. From a file, an entry that does not read (a layer id past `u32`, a negative one, another
+    /// shape) is dropped and the file opens, all but the last of one layer too, past `MAX_PSD_LAYER_LOCKS` as well.
+    #[test]
+    fn a_layer_lock_needs_schema_4() -> Result<(), Box<dyn Error>> {
+        use crate::{MAX_PSD_LAYER_LOCKS, PsdLayerLock};
+        let project = known_kinds()?;
+        let before = to_json(&project)?;
+        let version = serde_json::from_str::<Value>(&before)?["version"].clone();
+        assert!(
+            version.as_u64().is_some_and(|version| version < 4),
+            "{version}"
+        );
+        let mut locked = project.clone();
+        let menu = locked.menus.get_mut(&MenuId(3)).ok_or("menu")?;
+        menu.set_psd_layer_lock(5, true, Some(false));
+        menu.set_psd_layer_lock(7, false, Some(true));
+        menu.set_psd_layer_lock(9, true, None);
+        assert_eq!(menu.psd_layer_lock(5), Some(true));
+        assert_eq!(menu.psd_layer_lock(7), Some(false));
+        assert_eq!(menu.psd_layer_lock(8), None);
+        assert_eq!(reader_version(&locked), 4);
+        let json = to_json(&locked)?;
+        let value: Value = serde_json::from_str(&json)?;
+        assert_eq!(value["version"], 4);
+        assert!(json.contains("\"psdLayerLocks\": ["), "{json}");
+        assert_eq!(from_json(&json)?, locked);
+        // Set back as the PSD has them: as before, to the byte.
+        let menu = locked.menus.get_mut(&MenuId(3)).ok_or("menu")?;
+        menu.set_psd_layer_lock(5, false, Some(false));
+        menu.set_psd_layer_lock(7, true, Some(true));
+        menu.set_psd_layer_lock(9, false, Some(false));
+        assert!(menu.psd_layer_locks.is_empty());
+        assert_eq!(to_json(&locked)?, before);
+        // What does not read is dropped.
+        let mut odd: Value = serde_json::from_str(&json)?;
+        let mut entries = vec![
+            serde_json::json!({ "layer": 1_u64 << 40, "locked": true }),
+            serde_json::json!({ "layer": -3, "locked": true }),
+            serde_json::json!({ "layer": 4, "locked": "yes" }),
+            serde_json::json!({ "layer": 6 }),
+            serde_json::json!("lock"),
+            serde_json::json!(12),
+            serde_json::json!({ "layer": 5, "locked": false }),
+            serde_json::json!({ "layer": 5, "locked": true }),
+            serde_json::json!({ "layer": 11, "locked": true, "more": 1 }),
+        ];
+        let many = u32::try_from(MAX_PSD_LAYER_LOCKS)?;
+        entries.extend(
+            (100..100 + many + 5)
+                .map(|layer| serde_json::json!({ "layer": layer, "locked": true })),
+        );
+        odd["project"]["menus"]["3"]["psdLayerLocks"] = Value::from(entries);
+        let read = from_json(&odd.to_string())?;
+        let locks = &read.menus.get(&MenuId(3)).ok_or("menu")?.psd_layer_locks;
+        assert_eq!(locks.len(), MAX_PSD_LAYER_LOCKS);
+        assert_eq!(
+            locks.get(..3),
+            Some(
+                &[
+                    PsdLayerLock {
+                        layer: 5,
+                        locked: true
+                    },
+                    PsdLayerLock {
+                        layer: 11,
+                        locked: true
+                    },
+                    PsdLayerLock {
+                        layer: 100,
+                        locked: true
+                    },
+                ][..]
+            )
+        );
         Ok(())
     }
 

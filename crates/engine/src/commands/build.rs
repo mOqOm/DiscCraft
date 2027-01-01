@@ -34,7 +34,7 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
         label: "Revert to Original",
         menu: &["File", "Transcode"],
         shortcut: None,
-        params: r#"{"output": "folder" | "iso" | "ddp" (DVD only), "path": string, "cache"?: string, "projectCache"?: bool (as build.start's), "asset": id} → {"removed": the number of files removed}"#,
+        params: r#"{"output": "folder" | "iso" | "ddp" (DVD only), "path": string, "cache"?: string, "projectCache"?: bool (as build.start's), "asset": id, or "assets": [id] (several at once, as Encore's of the assets chosen: the rates are worked out once)} → {"removed": the number of files removed}"#,
         enabled: always_enabled,
         run: run_revert,
         journal: false,
@@ -44,7 +44,7 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
         label: "Asset Transcode Status",
         menu: &["Assets"],
         shortcut: None,
-        params: r#"{"output"?: "folder" | "iso" | "ddp", "path"?: string, "projectCache"?: bool (as build.start's)} → {"assets": [{"asset": id, "status", "fits", "fitsDvd", "fitsBluray", "dvdReason"}], "takenOutBytes": n (what that build makes in its cache and is not there yet, but for the titles a Blu-ray encodes itself: what it takes out of the videos that go on a DVD as they are, the videos it converts for a DVD (each whole and once) and joins for its titles, the sound it converts, joins, cuts, moves and takes out of its files, and the moving menus; 0 without "path")}"#,
+        params: r#"{"output"?: "folder" | "iso" | "ddp", "path"?: string, "projectCache"?: bool (as build.start's)} → {"assets": [{"asset": id, "status", "madeAgain": bool ("untranscoded" only as the build takes away the HD video that cache has of it, over its bit rate, and encodes it again in its place: a build's room counts none of it), "fits", "fitsDvd", "fitsBluray", "dvdReason", "soundReason": {"code": "dolbyDigitalChanges", "message", "timecode", "from", "to": {"channels": "2.0" | "5.1" | "1+1"…, "kbps", "sampleRate"}} | null (why its Dolby Digital is converted rather than going on as it is: it changes its form where a title plays it, first at that time of the file)}], "takenOutBytes": n (what that build makes in its cache and is not there yet, but for the titles a Blu-ray encodes itself: what it takes out of the videos that go on a DVD as they are, the videos it converts for a DVD (each whole and once) and joins for its titles, the sound it converts, joins, cuts, moves and takes out of its files, and the moving menus; 0 without "path")}"#,
         enabled: always_enabled,
         run: run_transcode_status,
         journal: false,
@@ -117,12 +117,14 @@ fn run_transcode_status(session: &mut Session, params: &Value) -> CommandResult 
     let taken_out = (options.as_ref()).map_or(0, |options| {
         disccraft_build::room::taken_out(&session.project, options)
     });
-    let assets = disccraft_build::transcode_status(&session.project, cache.as_deref())
-        .into_iter()
-        .map(|(asset, status)| {
+    let states = disccraft_build::transcode_states(&session.project, cache.as_deref());
+    let assets = (states.status.iter())
+        .map(|(&asset, &status)| {
             object(&[
                 ("asset", Value::from(asset.0)),
                 ("status", Value::from(status_name(status))),
+                // M6.1711: made again in its place (the window's check of the room before a build counts none of it).
+                ("madeAgain", Value::from(states.made_again.contains(&asset))),
                 // A video that fits the disc as it is (whether or not a preset of its own transcodes it).
                 (
                     "fits",
@@ -147,6 +149,8 @@ fn run_transcode_status(session: &mut Session, params: &Value) -> CommandResult 
                 ),
                 // Why MPEG-2 that a DVD would take by its first pictures is converted for one (M6.1033).
                 ("dvdReason", dvd_reason(&session.project, asset)),
+                // M6.1769: why its Dolby Digital is converted rather than going on as it is.
+                ("soundReason", sound_reason(&session.project, asset)),
             ])
         })
         .collect();
@@ -177,6 +181,46 @@ fn dvd_reason(project: &disccraft_project::Project, asset: disccraft_project::As
         ]);
     }
     object(&fields)
+}
+
+/// M6.1769: `{"code": "dolbyDigitalChanges", "message", "timecode", "from", "to"}` of the Dolby Digital of the asset's file
+/// that changes its form where a title plays it (a program or transport stream's, an AC-3 file's), which is converted into
+/// one rather than going on the disc as it is: the `"timecode"` of the file it first changes at, and the forms before and after
+/// it (`{"channels", "kbps", "sampleRate"}`); null when it does not.
+fn sound_reason(project: &disccraft_project::Project, asset: disccraft_project::AssetId) -> Value {
+    let Some(change) = disccraft_build::ac3_change(project, asset) else {
+        return Value::Null;
+    };
+    let rate = project.settings.frame_rate();
+    let frame = (change.seconds.max(0.0) * rate.as_f64()).round() as i64;
+    let timecode = disccraft_project::format_time(rate.tick_of(frame), &project.settings);
+    let form = |form: disccraft_build::Ac3Form| {
+        object(&[
+            ("channels", Value::from(form.layout())),
+            ("kbps", Value::from(form.kbps)),
+            ("sampleRate", Value::from(form.sample_rate)),
+        ])
+    };
+    let told = |form: disccraft_build::Ac3Form| {
+        format!(
+            "{} channels at {} kbit/s and {} Hz",
+            form.layout(),
+            form.kbps,
+            form.sample_rate
+        )
+    };
+    let message = format!(
+        "its Dolby Digital changes from {} to {} at {timecode} of the file: it is converted into one form",
+        told(change.from),
+        told(change.to)
+    );
+    object(&[
+        ("code", Value::from("dolbyDigitalChanges")),
+        ("message", Value::from(message)),
+        ("timecode", Value::from(timecode)),
+        ("from", form(change.from)),
+        ("to", form(change.to)),
+    ])
 }
 
 /// The system's language as ISO 639-1 (`ja` from `ja_JP.UTF-8`), from the usual environment variables, as the GUI
@@ -267,8 +311,21 @@ fn run_transcode(session: &mut Session, params: &Value) -> CommandResult {
 /// Encore's Revert to Original: takes an asset's transcodes out of the build's cache.
 fn run_revert(session: &mut Session, params: &Value) -> CommandResult {
     let options = transcode_options(session, params)?;
-    let asset = disccraft_project::AssetId(crate::params::req_u64(params, "asset")?);
-    let removed = disccraft_build::revert_to_original(&session.project, &options, asset)?;
+    // (M6.1722: or several at once.)
+    let assets = match crate::params::opt_value(params, "assets") {
+        Some(listed) => {
+            let error = || "parameter \"assets\" must be an array of asset ids".to_string();
+            let listed = listed.as_array().ok_or_else(error)?;
+            let ids = listed
+                .iter()
+                .map(|id| id.as_u64().map(disccraft_project::AssetId));
+            ids.collect::<Option<Vec<_>>>().ok_or_else(error)?
+        }
+        None => vec![disccraft_project::AssetId(crate::params::req_u64(
+            params, "asset",
+        )?)],
+    };
+    let removed = disccraft_build::revert_to_original_of(&session.project, &options, &assets)?;
     Ok(object(&[("removed", Value::from(removed as u64))]))
 }
 
@@ -513,6 +570,13 @@ mod tests {
             .filter_map(|entry| entry.get("status").and_then(Value::as_str))
             .collect();
         assert_eq!(statuses, ["untranscoded", "n/a"]);
+        // M6.1711: none made again in its place, without a cache.
+        let again: Vec<Option<bool>> = (result.get("assets").and_then(Value::as_array))
+            .ok_or("missing assets")?
+            .iter()
+            .map(|entry| entry.get("madeAgain").and_then(Value::as_bool))
+            .collect();
+        assert_eq!(again, [Some(false), Some(false)]);
         Ok(())
     }
 
@@ -656,100 +720,6 @@ mod tests {
                 assert!(message.contains("1000000 bytes"), "{message}");
             }
         }
-        Ok(())
-    }
-
-    /// Ten seconds of noise over a moving picture with a tone, in an MP4 made with ffmpeg into the fixtures; `None`
-    /// without ffmpeg.
-    fn noisy_fixture() -> Option<std::path::PathBuf> {
-        let video = disccraft_test_support::fixtures().join("fit_noise_engine.mp4");
-        if video.is_file() {
-            return Some(video);
-        }
-        let ffmpeg = disccraft_test_support::ffmpeg()?;
-        disccraft_test_support::make_fixture(&video, |part| {
-            std::process::Command::new(ffmpeg)
-                .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
-                .arg("testsrc2=size=720x480:rate=30000/1001,noise=alls=40:allf=t")
-                .args(["-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000"])
-                .args([
-                    "-t", "10", "-c:v", "libx264", "-crf", "16", "-pix_fmt", "yuv420p",
-                ])
-                .args(["-c:a", "aac", "-shortest"])
-                .arg(part)
-                .status()
-                .is_ok_and(|status| status.success())
-        })
-        .ok()?;
-        Some(video)
-    }
-
-    /// The problem codes of a `build.start` answer.
-    fn problem_codes(result: &Value) -> Vec<String> {
-        let problems = result.get("problems").and_then(Value::as_array);
-        let codes = problems.into_iter().flatten();
-        let codes = codes.filter_map(|problem| problem.get("code")?.as_str());
-        codes.map(str::to_owned).collect()
-    }
-
-    /// M6.1616: a build of a disc that came out too large says how lower rates make it fit (`fit`); with `fit`, the build
-    /// makes it again at them and it fits (`rebuilt`, `fittedBytes`), `disc.usage` says what they take off, and
-    /// `disc.forgetFit` takes them back.
-    #[test]
-    fn a_build_with_fit_is_made_again_to_fit() -> Result<(), Box<dyn Error>> {
-        use serde_json::json;
-        let Some(video) = noisy_fixture() else {
-            eprintln!("ffmpeg not found; skipping");
-            return Ok(());
-        };
-        let dir = disccraft_test_support::TempDir::new("engine-fit")?;
-        let mut session = Session::new();
-        let asset = session.project.add_asset(&video)?;
-        session.project.add_timeline(asset, None)?;
-        let capacity = 9_000_000_u64;
-        let capacity_json = json!({ "custom": { "bytes": capacity } });
-        session.execute("disc.setCapacity", &json!({ "capacity": capacity_json }))?;
-        let (path, cache) = (dir.join("disc.iso"), dir.join("cache"));
-        let build = json!({ "output": "iso", "path": path, "cache": cache });
-        let plain = session.execute("build.start", &build)?;
-        assert!(
-            problem_codes(&plain).contains(&"discTooLarge".to_owned()),
-            "{plain}"
-        );
-        let taken_off = plain.pointer("/fit/takenOffBytes").and_then(Value::as_u64);
-        assert!(taken_off.is_some_and(|bytes| bytes > 0), "{plain}");
-        let before = plain.pointer("/fit/bitrateBefore").and_then(Value::as_u64);
-        let after = plain.pointer("/fit/bitrateAfter").and_then(Value::as_u64);
-        assert!(after < before, "{plain}");
-        assert_eq!(
-            (plain["fittedBytes"].as_u64(), plain["rebuilt"].as_u64()),
-            (Some(0), Some(0))
-        );
-
-        let mut fitting = build.clone();
-        fitting["fit"] = Value::Bool(true);
-        let fitted = session.execute("build.start", &fitting)?;
-        assert!(
-            !problem_codes(&fitted).contains(&"discTooLarge".to_owned()),
-            "{fitted}"
-        );
-        assert!(std::fs::metadata(&path)?.len() <= capacity);
-        assert!(fitted["fit"].is_null(), "{fitted}");
-        assert!(
-            fitted["rebuilt"].as_u64().is_some_and(|times| times >= 1),
-            "{fitted}"
-        );
-        let fitted_bytes = fitted["fittedBytes"].as_u64().unwrap_or(0);
-        assert!(fitted_bytes > 0, "{fitted}");
-        let usage = session.execute("disc.usage", &json!({}))?;
-        assert_eq!(usage["fittedBytes"].as_u64(), Some(fitted_bytes), "{usage}");
-
-        let forgot = session.execute("disc.forgetFit", &json!({}))?;
-        assert_eq!(forgot["forgot"], Value::Bool(true));
-        let usage = session.execute("disc.usage", &json!({}))?;
-        assert_eq!(usage["fittedBytes"].as_u64(), Some(0), "{usage}");
-        let forgot = session.execute("disc.forgetFit", &json!({}))?;
-        assert_eq!(forgot["forgot"], Value::Bool(false));
         Ok(())
     }
 

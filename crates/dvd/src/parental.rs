@@ -121,7 +121,9 @@ pub(crate) fn extended_timeline(
     // How many frames a timeline's video plays, and whether it brings its own sound (no audio track of its own).
     let mut frames_of = |one: &Timeline| -> Result<(u32, bool), DvdError> {
         let prepared = crate::prepare::prepare_title(project, one, cache_dir, budget, progress)?;
-        let (video, _) = crate::source::load_video(&prepared.video_path)?;
+        let path = &prepared.video_path;
+        let (video, _) =
+            crate::source::load_video(path, crate::source::input_bytes(project, path))?;
         let frames = u32::try_from(crate::source::frames(&video, project.settings.standard))
             .map_err(|_| DvdError::Unsupported("a video too long for a title".to_string()))?;
         Ok((frames, prepared.transcoded_audio.is_some()))

@@ -187,12 +187,12 @@ fn taken(pictures: &[Picture]) -> Vec<CodedPicture> {
 pub(super) fn mend(
     joined: &Path,
     pieces: &mut [Piece],
-    beside: Beside,
+    (beside, room): (Beside, u64),
     out: &Path,
     progress: &mut dyn FnMut(f32),
 ) -> Result<(), DvdError> {
     let file = File::open(joined).map_err(|error| crate::io_error(joined, error))?;
-    let groups = groups(joined, pieces, beside)?;
+    let groups = groups(joined, pieces, (beside, room))?;
     let mut title = Title {
         left: groups.iter().map(|group| group.pictures.len()).sum(),
         groups,
@@ -212,9 +212,13 @@ pub(super) fn mend(
     title.write(pieces, out)
 }
 
-/// The GOPs of the video at `joined`.
-fn groups(joined: &Path, pieces: &[Piece], beside: Beside) -> Result<Vec<Group>, DvdError> {
-    let (video, _) = source::load_video(joined)?;
+/// The GOPs of the video at `joined`, of at most `room` bytes (M6.1701: [`source::built_input_bytes`]).
+fn groups(
+    joined: &Path,
+    pieces: &[Piece],
+    (beside, room): (Beside, u64),
+) -> Result<Vec<Group>, DvdError> {
+    let (video, _) = source::load_video(joined, room)?;
     let length = std::fs::metadata(joined)
         .map_err(|error| crate::io_error(joined, error))?
         .len();

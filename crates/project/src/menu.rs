@@ -525,6 +525,20 @@ pub struct Menu {
     /// its own eyes. Every page of a menu has the same, as they show one PSD.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub psd_layer_eyes: Vec<PsdLayerEye>,
+    /// The layers of its PSD locked or unlocked otherwise than the PSD has them (M6.1702, docs/encore-behavior.md
+    /// 9.159): their locks clicked in the Layers panel, as Encore's lock column locks or unlocks a layer of a menu's
+    /// PSD on that menu. A locked layer, and every layer in a locked group, is not picked with the Direct Selection
+    /// tool nor chosen in the Layers panel, and the button of a locked button set (or one in a locked group) is not
+    /// picked with the Selection tool. The menu is written into its PSD so (a lock is no part of its picture); a PSD
+    /// edited outside and taken in again brings its own locks. Every page of a menu has the same, as they show one
+    /// PSD. From a file, an entry that does not read (a layer id past `u32`) is dropped, and all but the last of one
+    /// layer, past [`MAX_PSD_LAYER_LOCKS`].
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "locks_in_reason"
+    )]
+    pub psd_layer_locks: Vec<PsdLayerLock>,
     /// The layers of its PSD moved or scaled with the Direct Selection tool (M6.1331): as Encore's Direct Selection
     /// moves and scales one layer of a menu's PSD on that menu, where each now draws. The menu is drawn, built and
     /// written into its PSD so, its buttons over their sets as they now are; a PSD edited outside and taken in again
@@ -585,6 +599,48 @@ pub struct PsdLayerEye {
     pub layer: u32,
     /// Whether the layer is hidden (else shown).
     pub hidden: bool,
+}
+
+/// The lock of a layer of a menu's PSD set otherwise than the PSD has it ([`Menu::psd_layer_locks`], M6.1702): the
+/// layer by its PSD layer id, and whether it is locked (else unlocked, whatever locks the PSD gives it).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PsdLayerLock {
+    /// The layer's PSD layer id.
+    pub layer: u32,
+    /// Whether the layer is locked.
+    pub locked: bool,
+}
+
+/// The most layers of its PSD a menu locks or unlocks ([`Menu::psd_layer_locks`]): more read from a file are dropped.
+pub const MAX_PSD_LAYER_LOCKS: usize = 4096;
+
+/// The layer locks of a file ([`Menu::psd_layer_locks`]): those that read (M6.1702: an entry of another shape, or a
+/// layer id past `u32`, is dropped and the file opens), the last of each layer, at most [`MAX_PSD_LAYER_LOCKS`].
+fn locks_in_reason<'de, D: serde::Deserializer<'de>>(
+    from: D,
+) -> Result<Vec<PsdLayerLock>, D::Error> {
+    /// An entry of the list: a lock, or anything else.
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Entry {
+        Lock(PsdLayerLock),
+        Other(serde::de::IgnoredAny),
+    }
+    let entries = Vec::<Entry>::deserialize(from)?;
+    let mut locks: Vec<PsdLayerLock> = entries
+        .into_iter()
+        .filter_map(|entry| match entry {
+            Entry::Lock(lock) => Some(lock),
+            Entry::Other(_) => None,
+        })
+        .collect();
+    let mut layers = std::collections::HashSet::new();
+    locks.reverse();
+    locks.retain(|lock| layers.insert(lock.layer));
+    locks.reverse();
+    locks.truncate(MAX_PSD_LAYER_LOCKS);
+    Ok(locks)
 }
 
 /// The longest side of a layer's place ([`PsdLayerPlace`]): a PSD's largest canvas.
@@ -1966,6 +2022,24 @@ impl Menu {
         }
     }
 
+    /// The lock set on the layer of its PSD with this layer id ([`Menu::psd_layer_locks`], M6.1702): whether it is
+    /// locked, or `None` where the PSD's own lock holds.
+    pub fn psd_layer_lock(&self, layer: u32) -> Option<bool> {
+        self.psd_layer_locks
+            .iter()
+            .find(|lock| lock.layer == layer)
+            .map(|lock| lock.locked)
+    }
+
+    /// Locks or unlocks (`locked`) the layer of its PSD with this layer id on this menu (M6.1702). `own`: whether the
+    /// PSD locks the layer, when known; a lock set as the PSD has it is set no longer (the menu is as it was).
+    pub fn set_psd_layer_lock(&mut self, layer: u32, locked: bool, own: Option<bool>) {
+        self.psd_layer_locks.retain(|lock| lock.layer != layer);
+        if own != Some(locked) {
+            self.psd_layer_locks.push(PsdLayerLock { layer, locked });
+        }
+    }
+
     /// Where the layer of its PSD with this layer id draws once moved or scaled ([`Menu::psd_layer_places`],
     /// M6.1331), or `None` where the PSD has it.
     pub fn psd_layer_place(&self, layer: u32) -> Option<PsdLayerPlace> {
@@ -2637,6 +2711,7 @@ impl Default for Menu {
             deleted_psd_sets: Vec::new(),
             converted_psd_sets: Vec::new(),
             psd_layer_eyes: Vec::new(),
+            psd_layer_locks: Vec::new(),
             psd_layer_places: Vec::new(),
             deleted_psd_layers: Vec::new(),
             psd_layer_sets: Vec::new(),

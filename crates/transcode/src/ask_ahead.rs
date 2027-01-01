@@ -118,6 +118,20 @@ pub fn asking_ahead(path: &Path, what: Ahead) -> bool {
     crate::media_cache::finding(path, what.kind())
 }
 
+/// M6.1704: how many askings ahead ([`ask_ahead`]) and openings on a thread of their own ([`crate::warm`]) have ended so
+/// far, for [`wait_for_asked`].
+#[must_use]
+pub fn asked_count() -> u64 {
+    crate::media_cache::ends()
+}
+
+/// M6.1704: waits until one more asking ahead or opening ended than `seen` ([`asked_count`]), or for `most`: the window,
+/// waiting a moment for what is asked ahead of the files of an edit, goes on as soon as one ends (it slept 5 ms at a time,
+/// longer than a local file is asked).
+pub fn wait_for_asked(seen: u64, most: Duration) {
+    crate::media_cache::wait_for_an_end(seen, most);
+}
+
 /// Asks `ask` of the file `path`, then notes that `what` was asked of it as it was (also when `ask` panicked: what it
 /// found is kept, and the window asks the rest itself).
 fn asked(path: &Path, what: Ahead, ask: fn(&Path)) {
@@ -240,13 +254,21 @@ fn ask_timeline(path: &Path) {
         let _ = crate::is_heard_in_another(path, stream);
         let _ = crate::converted_channels(path, stream);
     }
+    // M6.1725: whether its Dolby Digital goes on a disc as it is (of all its sound streams at once), which what a build
+    // leaves off asks of each title's sound: the window's status after an edit worked it out on the window's thread when no
+    // other thread had yet, reading all of a program stream, a transport stream or a Matroska file (after a Replace, on a
+    // busy computer: 5.4 times a 12-second program stream).
+    let _ = crate::ac3_sound(path, 0);
+    // M6.1769: where its Dolby Digital changes its form, which has it converted rather than put on the disc as it is (of a
+    // program or transport stream, what its index saw of its frames; of an AC-3 file, its frames' headers).
+    let _ = crate::ac3_runs(path, 0);
 }
 
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
 
-    use super::{Ahead, ask_ahead, asked_ahead, asking_ahead};
+    use super::{Ahead, ask_ahead, asked_ahead, asked_count, asking_ahead, wait_for_asked};
     use crate::read_trouble::{troubled_reads_for_tests, troubled_reads_here_for_tests};
     use std::path::Path;
     use std::time::{Duration, Instant};
@@ -451,6 +473,36 @@ mod tests {
             (read, again),
             (0, false),
             "readings on the window's thread, asked again"
+        );
+    }
+
+    /// M6.1704: a wait for what is asked ahead ([`wait_for_asked`]) ends as soon as an asking ends: the window, waiting a
+    /// moment for what is asked ahead of the files of a drop, slept 5 ms at a time, longer than a local file is asked.
+    #[test]
+    fn a_wait_for_what_is_asked_ends_as_soon_as_it_is() {
+        let mark = "wait-for-asked";
+        let dir = disccraft_test_support::TempDir::new(mark).unwrap();
+        let file = dir.path().join(format!("{mark}.mkv"));
+        no_media(&file);
+        let delay = Duration::from_millis(200);
+        crate::slow_opens_for_tests(mark, delay);
+        let began = Instant::now();
+        ask_ahead(&file, Ahead::Import);
+        // (Others' askings may end meanwhile: it waits again until this one has ended.)
+        loop {
+            let seen = asked_count();
+            if !asking_ahead(&file, Ahead::Import) {
+                break;
+            }
+            assert!(began.elapsed() < disccraft_test_support::LONGEST_WAIT);
+            wait_for_asked(seen, Duration::from_secs(60));
+        }
+        let waited = began.elapsed();
+        crate::slow_opens_for_tests(mark, Duration::ZERO);
+        assert!(asked_ahead(&file, Ahead::Import));
+        assert!(
+            waited >= delay && waited < Duration::from_secs(30),
+            "waited {waited:?} for an asking of {delay:?}"
         );
     }
 }

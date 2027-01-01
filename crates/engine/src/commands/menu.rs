@@ -624,8 +624,9 @@ fn run_set_background(session: &mut Session, params: &Value) -> CommandResult {
     // M6.1285: a layered document new to the menu fitted into the frame at its own shape, as Encore fits it; the one it
     // has stays where it is.
     let fit = document_fit(session, menu_id, &background);
-    // M6.1514: the eyes set on the layers of the menu's PSD (M6.1261), the places they were moved to (M6.1331) and the
-    // layers deleted (M6.1505), made buttons (M6.1523) and replacement layers (M6.1524) are its PSD's, by their layer
+    // M6.1514: the eyes set on the layers of the menu's PSD (M6.1261, and their locks, M6.1702), the places they were
+    // moved to (M6.1331) and the layers deleted (M6.1505), made buttons (M6.1523) and replacement layers (M6.1524) are
+    // its PSD's, by their layer
     // ids: with another PSD they went with it, as they go when the PSD is replaced (another PSD's layer of the same id
     // was left out, and its row in the Layers panel too). The PSD it has keeps them (a picture or a video under it).
     let another = session
@@ -635,6 +636,9 @@ fn run_set_background(session: &mut Session, params: &Value) -> CommandResult {
     if another {
         set_on_pages(session, menu_id, &Vec::new(), |menu| {
             &mut menu.psd_layer_eyes
+        })?;
+        set_on_pages(session, menu_id, &Vec::new(), |menu| {
+            &mut menu.psd_layer_locks
         })?;
         set_on_pages(session, menu_id, &Vec::new(), |menu| {
             &mut menu.psd_layer_places
@@ -2407,6 +2411,7 @@ fn run_apply_psd(session: &mut Session, params: &Value) -> CommandResult {
                     menu.background = menu.background.with_document(asset);
                     menu.psd_page = Some(disccraft_project::NO_PSD_PAGE);
                     menu.psd_layer_eyes.clear();
+                    menu.psd_layer_locks.clear();
                     menu.psd_layer_places.clear();
                     menu.deleted_psd_layers.clear();
                     menu.psd_layer_sets.clear();
@@ -2505,9 +2510,10 @@ fn apply_psd_page(
     // objects as plain groups (M6.1259); each of its sets is a button now.
     menu.deleted_psd_sets.clear();
     menu.converted_psd_sets.clear();
-    // And with the eyes set on its layers (M6.1261), its layers where they were moved (M6.1331), without those
-    // deleted (M6.1505) and with the sets made of them (M6.1523): its own hold now.
+    // And with the eyes set on its layers (M6.1261) and their locks (M6.1702), its layers where they were moved
+    // (M6.1331), without those deleted (M6.1505) and with the sets made of them (M6.1523): its own hold now.
     menu.psd_layer_eyes.clear();
+    menu.psd_layer_locks.clear();
     menu.psd_layer_places.clear();
     menu.deleted_psd_layers.clear();
     menu.psd_layer_sets.clear();
@@ -2812,8 +2818,10 @@ fn run_import(session: &mut Session, params: &Value) -> CommandResult {
         menu.psd_fit = fit;
         menu.psd_page = paged.then(|| u16::try_from(index).ok()).flatten();
         // (A page taken in for another menu: the eyes it took over were set on that menu's PSD, M6.1261, and so were
-        // the places of its layers, M6.1331, and the layers it deleted, M6.1505, and made buttons, M6.1523.)
+        // the locks, M6.1702, the places of its layers, M6.1331, and the layers it deleted, M6.1505, and made buttons,
+        // M6.1523.)
         menu.psd_layer_eyes.clear();
+        menu.psd_layer_locks.clear();
         menu.psd_layer_places.clear();
         menu.deleted_psd_layers.clear();
         menu.psd_layer_sets.clear();
@@ -3287,6 +3295,7 @@ fn run_apply_motion(session: &mut Session, params: &Value) -> CommandResult {
         layers: None,
     };
     menu.psd_layer_eyes.clear();
+    menu.psd_layer_locks.clear();
     menu.psd_layer_places.clear();
     menu.deleted_psd_layers.clear();
     menu.psd_layer_sets.clear();
@@ -5427,6 +5436,7 @@ mod tests {
                 removed: Vec::new(),
                 objects: Vec::new(),
                 eyes: Vec::new(),
+                locks: Vec::new(),
                 places: Vec::new(),
                 sets: Vec::new(),
                 replacements: Vec::new(),
@@ -7608,6 +7618,11 @@ mod tests {
             &serde_json::json!({"menu": menu.0, "layers": [deco]}),
         )?;
         let _ = set_psd_eye(&mut session, menu, "Spare", false)?;
+        // M6.1702: and the locks set on them.
+        let _ = session.execute(
+            "menu.setPsdLayerLocked",
+            &serde_json::json!({"menu": menu.0, "name": "Spare", "locked": true}),
+        )?;
         let moved = serde_json::json!({"menu": menu.0, "layers": [
             {"layer": psd_node(&tree, "Title A").and_then(|node| node.id).ok_or("Title A")?,
              "x": 100, "y": 300, "width": 200, "height": 30}]});
@@ -7616,6 +7631,7 @@ mod tests {
         assert!(
             !page.deleted_psd_layers.is_empty()
                 && !page.psd_layer_eyes.is_empty()
+                && !page.psd_layer_locks.is_empty()
                 && !page.psd_layer_places.is_empty()
         );
         assert_eq!(
@@ -7641,6 +7657,7 @@ mod tests {
         let page = session.project.menu(menu).ok_or("menu")?;
         assert_eq!(page.deleted_psd_layers, [deco]);
         assert!(!page.psd_layer_eyes.is_empty() && !page.psd_layer_places.is_empty());
+        assert!(!page.psd_layer_locks.is_empty());
 
         // Another PSD (of the same layer ids): its own layers, as it has them.
         let other = dir.join("Other.psd");
@@ -7660,6 +7677,7 @@ mod tests {
             page.deleted_psd_layers
         );
         assert!(page.psd_layer_eyes.is_empty() && page.psd_layer_places.is_empty());
+        assert!(page.psd_layer_locks.is_empty());
         assert_eq!(
             psd_layers_shown(&session, menu)?,
             [true, true, false, true, true, true]
@@ -9616,6 +9634,172 @@ mod tests {
                 .execute("menu.setLayer", &eye("button", 0, true))
                 .is_err()
         );
+        Ok(())
+    }
+
+    /// M6.1702, Encore CS6 2026-12-30 (docs/encore-behavior.md 9.159): a click on the lock of a layer or group of a
+    /// menu's PSD in the Layers panel locks or unlocks it on that menu, one step each ("Change Layer Lock"), set back as
+    /// the PSD has it nothing is kept; a locked layer, and a layer of a locked group, is not moved, scaled, deleted nor
+    /// made a button or a replacement layer (Encore's Direct Selection does not pick it); a button's highlight has no
+    /// lock. The menu draws as before, and its PSD is written with the locks (all of Photoshop's, or none, as Encore
+    /// writes them); a copy keeps them; the PSD edited outside taken in again brings its own, which the menu reads.
+    /// Before, DiscCraft read no lock.
+    #[test]
+    fn a_psd_layers_lock_is_set_on_its_menu_written_and_taken_in() -> Result<(), Box<dyn Error>> {
+        let dir = disccraft_test_support::TempDir::new("psd-layer-locks")?;
+        let (mut session, menu) = menu_of_psd_layers(&dir)?;
+        let tree = disccraft_photo::psd_layer_tree(&dir.join("Layers.psd"))?;
+        let id = |name: &str| -> Result<u32, Box<dyn Error>> {
+            Ok(psd_node(&tree, name)
+                .and_then(|node| node.id)
+                .ok_or(name.to_owned())?)
+        };
+        let two_art = set_art(&tree, "(+) Two")
+            .and_then(|(id, _)| id)
+            .ok_or("Two's art")?;
+        let (deco, title_a) = (id("Deco")?, id("Title A")?);
+        let lock = |session: &mut Session, name: &str, locked: bool| {
+            session.execute(
+                "menu.setPsdLayerLocked",
+                &serde_json::json!({"menu": menu.0, "name": name, "locked": locked}),
+            )
+        };
+        let locks =
+            |session: &Session| -> Result<Vec<disccraft_project::PsdLayerLock>, Box<dyn Error>> {
+                Ok(session
+                    .project
+                    .menu(menu)
+                    .ok_or("menu")?
+                    .psd_layer_locks
+                    .clone())
+            };
+        let shown = psd_layers_shown(&session, menu)?;
+        let place = |layer: u32| {
+            serde_json::json!({"menu": menu.0, "layers": [
+                {"layer": layer, "x": 10, "y": 10, "width": 40, "height": 20}]})
+        };
+        let refused = |session: &mut Session, layer: u32| -> Vec<bool> {
+            let layers = serde_json::json!({"menu": menu.0, "layers": [layer]});
+            [
+                session.execute("menu.movePsdLayers", &place(layer)),
+                session.execute("menu.scalePsdLayers", &place(layer)),
+                session.execute("menu.deletePsdLayers", &layers),
+                session.execute("menu.convertPsdLayersToButtons", &layers),
+                session.execute("menu.convertPsdLayersToReplacementLayers", &layers),
+            ]
+            .map(|done| done.is_err_and(|error| error.contains("is locked")))
+            .to_vec()
+        };
+
+        // Deco locked: one step, undone and done again; drawn as before, and no longer the PSD as the menu is.
+        assert_eq!(lock(&mut session, "Deco", true)?["layer"], deco);
+        assert_eq!(session.undo_label(), Some("Change Layer Lock"));
+        assert_eq!(
+            locks(&session)?,
+            [disccraft_project::PsdLayerLock {
+                layer: deco,
+                locked: true
+            }]
+        );
+        assert_eq!(psd_layers_shown(&session, menu)?, shown);
+        let page = session.project.menu(menu).ok_or("menu")?;
+        assert!(!disccraft_menu::document_shows_menu(&session.project, page));
+        session.undo()?;
+        assert!(locks(&session)?.is_empty());
+        session.redo()?;
+        let saved = session.project.clone();
+        assert_eq!(refused(&mut session, deco), [true; 5]);
+        assert_eq!(session.project, saved, "nothing done");
+
+        // A group locked: its layers with it (a button set's art too); its highlight has no lock.
+        let _ = lock(&mut session, "Titles", true)?;
+        let _ = lock(&mut session, "(+) Two", true)?;
+        assert_eq!(refused(&mut session, title_a), [true; 5]);
+        let (moved, deleted) = (
+            session.execute("menu.movePsdLayers", &place(two_art)),
+            session.execute(
+                "menu.deletePsdLayers",
+                &serde_json::json!({"menu": menu.0, "layers": [two_art]}),
+            ),
+        );
+        assert!(moved.is_err_and(|error| error.contains("is locked")));
+        assert!(deleted.is_err_and(|error| error.contains("is locked")));
+        let highlight = psd_node(&tree, "(+) Two")
+            .and_then(|set| set.children.iter().find(|node| node.name == "(=1) hl"))
+            .and_then(|node| node.id)
+            .ok_or("Two's highlight")?;
+        let lit = session.execute(
+            "menu.setPsdLayerLocked",
+            &serde_json::json!({"menu": menu.0, "layer": highlight, "locked": true}),
+        );
+        assert!(lit.is_err_and(|error| error.contains("highlight")));
+        // A layer unlocked again as the PSD has it: nothing kept for it.
+        let _ = lock(&mut session, "Spare", true)?;
+        assert_eq!(locks(&session)?.len(), 4);
+        let _ = lock(&mut session, "Spare", false)?;
+        assert_eq!(locks(&session)?.len(), 3);
+        assert!(lock(&mut session, "Nothing", true).is_err());
+
+        // Written out: Deco, Titles and Two locked, the others not; drawn the same.
+        let written = dir.join("written.psd");
+        let page = session.project.menu(menu).ok_or("menu")?.clone();
+        disccraft_menu::export_menu_psd(&session.project, &page, None, &written)?;
+        let out = disccraft_photo::psd_layer_tree(&written)?;
+        let locked = |name: &str| psd_node(&out, name).map(|node| node.locked);
+        assert_eq!(
+            [
+                "Deco",
+                "Titles",
+                "(+) Two",
+                "Spare",
+                "Title A",
+                "(+) One",
+                "Background"
+            ]
+            .map(locked),
+            [
+                Some(true),
+                Some(true),
+                Some(true),
+                Some(false),
+                Some(false),
+                Some(false),
+                Some(false)
+            ]
+        );
+
+        // A copy keeps the locks.
+        let made = session.execute(
+            "project.duplicate",
+            &serde_json::json!({"kind": "menu", "id": menu.0}),
+        )?;
+        let copy = MenuId(value_u64(&made, "id")?);
+        assert_eq!(
+            session.project.menu(copy).ok_or("copy")?.psd_layer_locks,
+            locks(&session)?
+        );
+
+        // The PSD edited outside (here: the one written) taken in again: its own locks hold, nothing set on the menu;
+        // Deco is still locked, and unlocked it is kept as the menu's.
+        session.execute(
+            "menu.applyPsd",
+            &serde_json::json!({"menu": menu.0, "path": written.to_string_lossy()}),
+        )?;
+        assert!(locks(&session)?.is_empty());
+        assert_eq!(psd_layers_shown(&session, menu)?, shown);
+        let saved = session.project.clone();
+        assert_eq!(refused(&mut session, deco), [true; 5]);
+        assert_eq!(session.project, saved);
+        let _ = lock(&mut session, "Deco", false)?;
+        assert_eq!(
+            locks(&session)?,
+            [disccraft_project::PsdLayerLock {
+                layer: deco,
+                locked: false
+            }]
+        );
+        let moved = session.execute("menu.movePsdLayers", &place(deco))?;
+        assert_eq!(moved["layers"], serde_json::json!([deco]));
         Ok(())
     }
 

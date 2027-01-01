@@ -1,0 +1,16 @@
+The pictures of README.md and README.ja.md: hero-<language>.png and the features' pictures (menus, timeline,
+flowchart, popup, slideshow, check, preview), each in English (-en) and in Japanese (-ja).
+
+Screenshots of DiscCraft's own window, taken by DiscCraft itself with its screenshot script (DISCCRAFT_CAPTURE), of a
+sample project made for them. Everything in that project was made for it: four landscapes computed from formulas by
+ffmpeg's geq filter, a film of them, tones for its sound and music, and its words and subtitles. No footage,
+photograph, music or artwork of anyone else is in them, and nothing of Adobe Encore's.
+
+Original pictures of the DiscCraft project. Licensed like the rest of DiscCraft, under either of
+
+  * Apache License, Version 2.0 (https://www.apache.org/licenses/LICENSE-2.0)
+  * MIT license (https://opensource.org/licenses/MIT)
+
+at your option.
+
+SPDX-License-Identifier: MIT OR Apache-2.0

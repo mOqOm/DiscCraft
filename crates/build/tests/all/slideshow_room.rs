@@ -111,37 +111,20 @@ fn show(
     (project, sound)
 }
 
-/// The bytes of the files under `folder`.
-fn files_in(folder: &Path) -> u64 {
-    let mut bytes = 0;
-    let mut folders = vec![folder.to_path_buf()];
-    while let Some(folder) = folders.pop() {
-        for entry in std::fs::read_dir(&folder).unwrap().filter_map(Result::ok) {
-            let path = entry.path();
-            if path.is_dir() {
-                folders.push(path);
-            } else {
-                bytes += entry.metadata().unwrap().len();
-            }
-        }
-    }
-    bytes
-}
-
-/// `project` built into a folder in `dir` named `name` with its cache `cache`: the bytes of its files (the estimate counts
-/// them all, not the file system of an image).
+/// `project` built into an image in `dir` named `name` with its cache `cache`: its bytes (M6.1694: with its file system
+/// and its navigation files, which the estimate counts; the bytes of the folder's files before).
 fn built(project: &Project, (dir, cache): (&Path, &Path), name: &str) -> u64 {
-    let path = dir.join(name);
+    let path = dir.join(format!("{name}.iso"));
     let options = BuildOptions {
-        output: OutputKind::Folder,
+        output: OutputKind::Iso,
         path: path.clone(),
         cache: Some(cache.to_path_buf()),
         audio_language: None,
         project_cache: None,
     };
     build(project, &options).unwrap();
-    let bytes = files_in(&path);
-    std::fs::remove_dir_all(&path).unwrap();
+    let bytes = std::fs::metadata(&path).unwrap().len();
+    std::fs::remove_file(&path).unwrap();
     bytes
 }
 
@@ -159,7 +142,9 @@ fn built(project: &Project, (dir, cache): (&Path, &Path), name: &str) -> u64 {
 /// times): an MPEG-2 group is counted as at any rate, an H.264 one as one and a half times the share. Once the show is
 /// made, the estimate that is told of the cache counts it as large as it came out: as near as the estimate of such a
 /// disc comes, within two hundredths and 32 KiB (of the files beside the titles of a disc of a few seconds, it counts
-/// some 15 to 20 KB more or less; of a minute in 720p at a low rate, 1.5 % more).
+/// some 15 to 20 KB more or less; of a minute in 720p at a low rate, 1.5 % more). M6.1694: of the disc's image, which it is
+/// no less than, and within two hundredths and 64 KiB more (it counts the image's file system and navigation files as
+/// they take at most, some 25 kB more than they do of a DVD of one title; of the DVD's minute at a low rate, 2.6 % more).
 #[test]
 fn a_slideshow_is_counted_as_its_pictures_take() {
     let Some(ffmpeg) = ffmpeg() else {
@@ -222,8 +207,8 @@ fn a_slideshow_is_counted_as_its_pictures_take() {
                 "{name}: estimate {share:.4} of the disc, once made {made:.4} ({}, {} and {disc} bytes at {} bit/s)",
                 counted.estimated_bytes, told.estimated_bytes, counted.video_bitrate
             );
-            let near = disc / 50 + 32_768;
-            if !(1.0..=most).contains(&share) || told.estimated_bytes.abs_diff(disc) > near {
+            let near = disc + disc / 50 + 65_536;
+            if !(1.0..=most).contains(&share) || !(disc..=near).contains(&told.estimated_bytes) {
                 wrong.push(format!(
                     "{name}: estimate {} and once made {} of the disc's {disc}",
                     counted.estimated_bytes, told.estimated_bytes
@@ -301,9 +286,11 @@ fn a_show_made_larger_than_its_rate_gives_is_counted_as_it_came_out() {
         "estimate {} and once made {} of the disc's {disc} at {} bit/s",
         counted.estimated_bytes, told.estimated_bytes, counted.video_bitrate
     );
-    let near = disc / 50 + 32_768;
+    // (M6.1694: of its image, which it is no less than.)
+    let near = disc + disc / 50 + 65_536;
     assert!(
-        told.estimated_bytes.abs_diff(disc) <= near && told.video_bitrate == counted.video_bitrate,
+        (disc..=near).contains(&told.estimated_bytes)
+            && told.video_bitrate == counted.video_bitrate,
         "estimate {} and once made {} of the disc's {disc}",
         counted.estimated_bytes,
         told.estimated_bytes

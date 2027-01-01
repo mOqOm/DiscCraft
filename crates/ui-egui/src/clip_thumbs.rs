@@ -14,7 +14,7 @@ use std::sync::{Arc, Condvar, Mutex};
 pub(crate) type ThumbKey = (u64, i64);
 
 /// The size the pictures are decoded at (16:9; a 4:3 picture comes with bars at the sides).
-const THUMB_SIZE: (u32, u32) = (128, 72);
+pub(crate) const THUMB_SIZE: (u32, u32) = (128, 72);
 /// How many files the thread keeps open (the decoders are kept for the next picture of the same file).
 const OPEN_FILES: usize = 3;
 /// How many pictures are kept before the least lately drawn ones are forgotten (M6.670: one at a time, the ones on

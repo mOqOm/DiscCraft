@@ -2,13 +2,13 @@
 //! picture as NV12 with its time and the Blu-ray settings (4 slices, a one-second GOP, 90 % of the target as the
 //! average: M6.1429, of a video shorter than 36 seconds), and its access units are the stream and its index. M12.47: a
 //! two-pass encode is its one pass, and when the size came out off the target a second at a corrected average, which
-//! replaces the first (M6.1425: and a one-pass encode over its target by more than a hundredth is made again lower). A
-//! video whose encoder cannot start or fails on the way is encoded again on the CPU. M12.44: the same encoder makes
-//! HEVC Main 10 from P010 pictures, also when two passes were asked for (HEVC is made in one), and every access unit
-//! gets a delimiter and every IDR picture the parameter sets. M12.51: an interlaced format's H.264 goes to the
-//! hardware too, its frames to be coded as fields in the source's order. M6.1355: a graphics card lost while it makes
-//! the whole transcode leaves the video to the CPU. A fake encoder stands for the hardware;
-//! ffmpeg makes the source (skipped without it).
+//! replaces the first (M6.1425: and a one-pass encode over its target by more than a hundredth is made again lower;
+//! M6.1761: at a constant rate too, on the hardware encoder and on the graphics card). A video whose encoder cannot
+//! start or fails on the way is encoded again on the CPU. M12.44: the same encoder makes HEVC Main 10 from P010
+//! pictures, also when two passes were asked for (HEVC is made in one), and every access unit gets a delimiter and
+//! every IDR picture the parameter sets. M12.51: an interlaced format's H.264 goes to the hardware too, its frames to be
+//! coded as fields in the source's order. M6.1355: a graphics card lost while it makes the whole transcode leaves the
+//! video to the CPU. A fake encoder stands for the hardware; ffmpeg makes the source (skipped without it).
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -140,6 +140,128 @@ fn sized(config: &HardwareConfig) -> Result<Box<dyn HardwareVideo>, String> {
     Ok(Box::new(Sized {
         first: config.bitrate == 5_400_000,
     }))
+}
+
+/// M6.1761: what the fakes at a constant rate were opened at, in turn: the average and the peak (bit/s), and whether the
+/// rate is constant.
+static CONSTANT_RATES: std::sync::Mutex<Vec<(u32, u32, bool)>> = std::sync::Mutex::new(Vec::new());
+
+/// M6.1761: the bytes of each picture of a fake at a constant rate opened with `config`: as many as its average asks for,
+/// and a tenth more at 6 Mbit/s (as the hardware's constant rate of a short video comes out, with what its decoder buffer
+/// holds at the start on top of the rate).
+fn constant_picture(config: &HardwareConfig) -> usize {
+    let at = PICTURE_AT_TARGET * usize::try_from(config.bitrate).unwrap() / 6_000_000;
+    if config.bitrate == 6_000_000 {
+        at * 11 / 10
+    } else {
+        at
+    }
+}
+
+/// A picture of `len` bytes of a fake at a constant rate (filled with 0xCC).
+fn constant_packet(len: usize, pts: i64, key: bool) -> HardwarePacket {
+    let mut data = UNIT[..6].to_vec();
+    data.resize(len, 0xCC);
+    HardwarePacket { data, pts, key }
+}
+
+/// M6.1761: a hardware encoder at a constant rate ([`constant_picture`]).
+struct Constant {
+    len: usize,
+    first: bool,
+}
+
+impl HardwareVideo for Constant {
+    fn encode(&mut self, _picture: &[u8], pts: i64) -> Result<Vec<HardwarePacket>, String> {
+        let key = std::mem::take(&mut self.first);
+        Ok(vec![constant_packet(self.len, pts, key)])
+    }
+
+    fn finish(&mut self) -> Result<Vec<HardwarePacket>, String> {
+        Ok(Vec::new())
+    }
+}
+
+fn constant(config: &HardwareConfig) -> Result<Box<dyn HardwareVideo>, String> {
+    let rates = (config.bitrate, config.max_bitrate, config.cbr);
+    CONSTANT_RATES.lock().unwrap().push(rates);
+    Ok(Box::new(Constant {
+        len: constant_picture(config),
+        first: true,
+    }))
+}
+
+/// M6.1761: the graphics card's decoder and encoder at a constant rate ([`constant_picture`]).
+struct GpuConstant {
+    len: usize,
+    first: bool,
+}
+
+impl GpuVideo for GpuConstant {
+    fn push(
+        &mut self,
+        _unit: &[u8],
+        pts: i64,
+        _shows: &mut dyn GpuShows,
+    ) -> Result<Vec<HardwarePacket>, String> {
+        let key = std::mem::take(&mut self.first);
+        Ok(vec![constant_packet(self.len, pts, key)])
+    }
+
+    fn finish(&mut self, _shows: &mut dyn GpuShows) -> Result<Vec<HardwarePacket>, String> {
+        Ok(Vec::new())
+    }
+}
+
+fn gpu_constant(_source: &GpuSource, config: &HardwareConfig) -> Result<Box<dyn GpuVideo>, String> {
+    let rates = (config.bitrate, config.max_bitrate, config.cbr);
+    CONSTANT_RATES.lock().unwrap().push(rates);
+    Ok(Box::new(GpuConstant {
+        len: constant_picture(config),
+        first: true,
+    }))
+}
+
+/// M6.1761: a constant rate (an asset's own, CBR) on the hardware that came out a tenth over its target is made again
+/// lower, as a variable one is (M6.1425), at a constant rate whose peak is its average: on the hardware encoder and on the
+/// graphics card. It was kept as it came out (NVIDIA's at 15 Mbit/s 9.8 % over in 3 seconds of natural pictures), and a
+/// disc made the size of its estimate, which counts the hardware's H.264 a hundredth over its rate, came out larger.
+fn a_constant_rate_over_its_target_is_made_again(
+    options: &HdOptions,
+    pictures: usize,
+    run: &dyn Fn(&HdOptions) -> Made,
+) {
+    let constant_rate = HdOptions {
+        mode: RateMode::Cbr,
+        ..options.clone()
+    };
+    // The target's bytes: 6 Mbit/s for the pictures at 23.976 a second (`as`: a few pictures).
+    let target = pictures as f64 * 6e6 / 8.0 * 1001.0 / 24_000.0;
+    let mut found = Vec::new();
+    for gpu in [false, true] {
+        CONSTANT_RATES.lock().unwrap().clear();
+        set_hardware_encoder(Some(constant));
+        if gpu {
+            set_gpu_transcoder(Some(gpu_constant));
+        }
+        let (_, units, bytes) = run(&constant_rate);
+        set_gpu_transcoder(None);
+        let rates = CONSTANT_RATES.lock().unwrap().clone();
+        let (mean, peak, cbr) = rates.last().copied().unwrap_or_default();
+        found.push((
+            gpu,
+            units.len() == pictures,
+            // (`as`: a few hundred kilobytes.)
+            bytes.len() as f64 / target,
+            rates.len(),
+            (5_300_000..5_500_000).contains(&mean) && peak == mean && cbr,
+        ));
+    }
+    set_hardware_encoder(Some(fake));
+    let kept = found.iter().all(|(_, all, of_target, passes, lower)| {
+        *all && *of_target <= 1.01 && *passes == 2 && *lower
+    });
+    assert!(kept, "{found:?}");
 }
 
 /// M12.51: the fields the last fielded fake was asked for: -1 none (frames), 0 the bottom field first, 1 the top.
@@ -363,6 +485,7 @@ fn a_registered_hardware_encoder_makes_progressive_hd_h264() {
     );
 
     two_passes_on_the_hardware(&options, pictures, &dir, &run);
+    a_constant_rate_over_its_target_is_made_again(&options, pictures, &run);
 
     // An encoder that does not start, and one that fails on picture 5: the CPU encodes the video.
     set_hardware_encoder(Some(refusing));

@@ -1118,11 +1118,17 @@ mod tests {
             usage.get("romBytes").and_then(serde_json::Value::as_u64),
             Some(5 * 2048)
         );
+        // (M6.1694: and the disc's file system and navigation files.)
+        let file_system = usage
+            .get("fileSystemBytes")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0);
+        assert!(file_system > 0, "{usage}");
         assert_eq!(
             usage
                 .get("estimatedBytes")
                 .and_then(serde_json::Value::as_u64),
-            Some(5 * 2048)
+            Some(5 * 2048 + file_system)
         );
         assert!(
             session

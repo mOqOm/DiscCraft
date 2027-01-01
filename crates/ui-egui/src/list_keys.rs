@@ -145,14 +145,15 @@ impl Rows {
             data.remove::<(Option<Id>, u64)>(key);
             taken == Some(now)
         });
-        let (step, how) = if flip {
-            (Step::Here, How::Move)
+        let (step, how, times) = if flip {
+            (Step::Here, How::Move, 1)
         } else {
-            ctx.input_mut(|input| take_key(&mut input.events))?
+            ctx.input_mut(|input| take_keys(&mut input.events))?
         };
+        // (M6.1742: as many rows as presses.)
         let to = match step {
-            Step::Up => at.saturating_sub(1),
-            Step::Down => at.saturating_add(1).min(last),
+            Step::Up => at.saturating_sub(times),
+            Step::Down => at.saturating_add(times).min(last),
             Step::First => 0,
             Step::Last => last,
             Step::Here => at,
@@ -366,6 +367,25 @@ fn ctrl_space(event: &Event) -> bool {
     )
 }
 
+/// M6.1742: [`take_key`], and the presses of the same ↑ or ↓ (with the same keys held) right after it, taken too, and how
+/// many there were (at most [`crate::panel_keys::MOST_PRESSES`]): presses made quickly one after another, which a busy
+/// window gets in one pass, go as many rows as pressed one by one. (The first went a row, and the others were left.)
+fn take_keys(events: &mut Vec<Event>) -> Option<(Step, How, usize)> {
+    let first = take_key(events)?;
+    let mut times = 1;
+    if matches!(first.0, Step::Up | Step::Down) {
+        while times < crate::panel_keys::MOST_PRESSES {
+            let mut rest = events.clone();
+            if take_key(&mut rest) != Some(first) {
+                break;
+            }
+            *events = rest;
+            times += 1;
+        }
+    }
+    Some((first.0, first.1, times))
+}
+
 /// Takes the first key of a list from `events`: ↑, ↓, Home or End alone, with Shift or with Ctrl, or Ctrl+Space.
 fn take_key(events: &mut Vec<Event>) -> Option<(Step, How)> {
     let mut found = None;
@@ -418,7 +438,7 @@ mod tests {
         clippy::panic
     )]
 
-    use super::{How, Step, take_key};
+    use super::{How, Step, take_key, take_keys};
     use egui::{Event, Key, Modifiers};
 
     fn key(key: Key, modifiers: Modifiers) -> Event {
@@ -455,5 +475,37 @@ mod tests {
         assert_eq!(took(key(Key::ArrowDown, Modifiers::ALT)), None);
         assert_eq!(took(key(Key::ArrowDown, ctrl | Modifiers::SHIFT)), None);
         assert_eq!(took(key(Key::A, Modifiers::NONE)), None);
+    }
+
+    /// M6.1742: the presses of the same ↑ or ↓ right after the first are taken with it, as many rows; another key after
+    /// them is left, and so are the presses of Home and End after the first.
+    #[test]
+    fn a_list_takes_the_presses_of_an_arrow_together() {
+        let (none, shift) = (Modifiers::NONE, Modifiers::SHIFT);
+        let took = |keys: &[(Key, Modifiers)]| {
+            let mut events: Vec<Event> = keys.iter().map(|(at, held)| key(*at, *held)).collect();
+            let found = take_keys(&mut events);
+            (found, events.len())
+        };
+        let down = (Key::ArrowDown, none);
+        assert_eq!(took(&[down; 3]), (Some((Step::Down, How::Choose, 3)), 0));
+        assert_eq!(
+            took(&[(Key::ArrowUp, shift); 2]),
+            (Some((Step::Up, How::Extend, 2)), 0)
+        );
+        assert_eq!(
+            took(&[down, down, (Key::ArrowUp, none), down]),
+            (Some((Step::Down, How::Choose, 2)), 2)
+        );
+        assert_eq!(
+            took(&[down, (Key::ArrowDown, shift)]),
+            (Some((Step::Down, How::Choose, 1)), 1)
+        );
+        assert_eq!(
+            took(&[(Key::End, none); 2]),
+            (Some((Step::Last, How::Choose, 1)), 1)
+        );
+        assert_eq!(took(&[down; 40]), (Some((Step::Down, How::Choose, 32)), 8));
+        assert_eq!(took(&[]), (None, 0));
     }
 }

@@ -521,7 +521,10 @@ impl DiscCraftApp {
 
     /// タイムラインビューアのタイムラインの、再生ヘッドの位置のフレームと時刻。フレームが変わったときだけ
     /// `asset.frame` で取り直す（マウスのボタンを押している間は取り直さない）。
-    fn timeline_frame(&mut self, ctx: &egui::Context) -> Option<(egui::TextureHandle, String)> {
+    pub(crate) fn timeline_frame(
+        &mut self,
+        ctx: &egui::Context,
+    ) -> Option<(egui::TextureHandle, String)> {
         let id = self.viewer_timeline()?;
         let (num, den) = crate::timeline_view::frame_rate(self.session.project.settings.standard);
         let fps = f64::from(num) / f64::from(den.max(1));
@@ -535,8 +538,14 @@ impl DiscCraftApp {
         let clips = self.timeline_clips(id);
         // A gap between clips shows black, as it plays on the disc (M6.1344: and so does the time after the video while the
         // sound goes on, as in Encore CS6).
+        // M6.1743: and so does the end of the video and the time past it, where → takes the playhead, as in Encore CS6
+        // (docs/encore-behavior.md 9.161; the last picture showed there). M6.1752: from half a frame of its title
+        // before it (half of the standard's was a whole frame of a 720p title of 59.94 or 50, whose last frame showed
+        // black).
+        let title_fps = f64::from(tc_num) / f64::from(tc_den.max(1));
         let black = crate::playback::in_gap(&clips, seconds)
-            || self.black_until(id, &clips, seconds).is_some();
+            || self.black_until(id, &clips, seconds).is_some()
+            || crate::playback::past_the_video(&clips, seconds, title_fps);
         // M6.1387: so is a timeline without video, whose title is black on the disc (as in Encore); the Monitor said
         // that no disc was previewed. The black has the timeline's shape (it was 4:3 on a 16:9 timeline too).
         let empty = self
@@ -829,20 +838,24 @@ impl DiscCraftApp {
         let typing =
             ui.ctx().memory(|m| m.focused().is_some()) || egui::Popup::is_any_open(ui.ctx());
 
-        if self.preview.open && !typing {
+        // M6.1747: and only while the Monitor shows the preview (its remote's buttons can be pressed): while the Project
+        // Preview's window is open, the remote's keys are that window's, which has them while it is in front. (The
+        // Monitor's greyed remote took the main window's too: with the preview's window behind it, ↓ there moved the
+        // preview's button, and where the preview's window is drawn inside the main one each press went twice.)
+        if self.preview.open && self.project_preview.is_none() && !typing {
             for key in RemoteKey::ALL {
-                let pressed = match key {
-                    RemoteKey::Up => ui.input(|i| i.key_pressed(egui::Key::ArrowUp)),
-                    RemoteKey::Down => ui.input(|i| i.key_pressed(egui::Key::ArrowDown)),
-                    RemoteKey::Left => ui.input(|i| i.key_pressed(egui::Key::ArrowLeft)),
-                    RemoteKey::Right => ui.input(|i| i.key_pressed(egui::Key::ArrowRight)),
-                    RemoteKey::Enter => ui.input(|i| i.key_pressed(egui::Key::Enter)),
-                    RemoteKey::Finish | RemoteKey::Menu | RemoteKey::Title | RemoteKey::Popup => {
-                        false
-                    }
+                // M6.1742: an arrow for each press, as a remote's pressed one by one (it was one however many times
+                // they were pressed in a pass); Enter once.
+                let arrow = |arrow| ui.input(|i| i.num_presses(arrow));
+                let times = match key {
+                    RemoteKey::Up => arrow(egui::Key::ArrowUp),
+                    RemoteKey::Down => arrow(egui::Key::ArrowDown),
+                    RemoteKey::Left => arrow(egui::Key::ArrowLeft),
+                    RemoteKey::Right => arrow(egui::Key::ArrowRight),
+                    RemoteKey::Enter => usize::from(ui.input(|i| i.key_pressed(egui::Key::Enter))),
+                    RemoteKey::Finish | RemoteKey::Menu | RemoteKey::Title | RemoteKey::Popup => 0,
                 };
-
-                if pressed {
+                for _ in 0..times.min(crate::panel_keys::MOST_PRESSES) {
                     self.send_remote(key);
                 }
             }

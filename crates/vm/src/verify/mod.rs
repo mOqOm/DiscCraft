@@ -16,8 +16,9 @@ use crate::files::DiscFiles;
 mod bd;
 mod dvd;
 mod streams;
+mod vobs;
 
-pub use streams::StreamFacts;
+pub use streams::{H264Messages, StreamFacts};
 
 /// How bad a problem is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -67,7 +68,7 @@ pub struct Problem {
     /// What kind of problem it is, for a program reading the report: `missing-file`, `unreadable`, `parse`,
     /// `truncated`, `size`, `backup`, `reference`, `range`, `layout`, `not-a-disc`, `two-discs` (M6.1532: a folder
     /// that holds both a DVD-Video and a Blu-ray, a warning); of the streams ([`verify_streams`])
-    /// also `headers`, `level`, `buffer`, `timing`, `transport`.
+    /// also `headers`, `level`, `buffer`, `timing`, `transport` (of a DVD-Video's VOBs, `headers`: M6.1775).
     pub kind: &'static str,
     /// The file it is in or about, from the disc's root (`VIDEO_TS/VTS_01_0.IFO`, `BDMV/PLAYLIST/00001.mpls`);
     /// empty for the disc as a whole.
@@ -87,7 +88,7 @@ pub struct VerifyReport {
     pub checked: Vec<(&'static str, usize)>,
     /// The problems, in the order found.
     pub problems: Vec<Problem>,
-    /// What the stream files hold ([`verify_streams`]).
+    /// What the stream files hold ([`verify_streams`]; M6.1775: of a DVD-Video, each VOBS).
     pub streams: Vec<StreamFacts>,
 }
 
@@ -240,7 +241,8 @@ pub fn verify_disc_as(path: &Path, format: Option<DiscFormat>) -> VerifyReport {
 }
 
 /// M6.1157: [`verify_disc`], and for a Blu-ray the video of its stream files as a player's decoder takes it: every byte of
-/// them is read.
+/// them is read. M6.1775: for a DVD-Video, the video of its VOBs: each sequence header's picture size, aspect ratio and
+/// frame rate against the video attributes of its VOBS (its menus' or titles'), and where they change.
 #[must_use]
 pub fn verify_streams(path: &Path) -> VerifyReport {
     verify_streams_as(path, None)
@@ -250,15 +252,27 @@ pub fn verify_streams(path: &Path) -> VerifyReport {
 #[must_use]
 pub fn verify_streams_as(path: &Path, format: Option<DiscFormat>) -> VerifyReport {
     let mut report = verify_disc_as(path, format);
-    if report.format != Some(DiscFormat::Hdmv) {
+    let Some(checked) = report.format else {
         return report;
-    }
+    };
     let Ok(files) = DiscFiles::open(path) else {
         return report;
     };
     let mut out = Out::default();
-    let sub = files.sub("BDMV");
-    streams::check(if sub.has("index.bdmv") { &sub } else { &files }, &mut out);
+    let (folder, first) = match checked {
+        DiscFormat::Hdmv => ("BDMV", "index.bdmv"),
+        DiscFormat::DvdVideo => ("VIDEO_TS", "VIDEO_TS.IFO"),
+    };
+    let sub = files.sub(folder);
+    let files = if sub.has(first) || sub.has(&first.replace(".IFO", ".BUP")) {
+        &sub
+    } else {
+        &files
+    };
+    match checked {
+        DiscFormat::Hdmv => streams::check(files, &mut out),
+        DiscFormat::DvdVideo => vobs::check(files, &mut out),
+    }
     report.checked.extend(out.checked);
     report.problems.extend(out.problems);
     report.streams = out.streams;

@@ -212,6 +212,9 @@ pub struct PsdTreeNode {
     pub name: String,
     /// Whether it is shown (the eye).
     pub visible: bool,
+    /// M6.1702: whether the PSD locks it (Photoshop's `lspf`, any of its locks: [`is_locked`]), as Encore's Layers
+    /// panel shows a lock on it (docs/encore-behavior.md 9.159). Not whether a group it is in is locked.
+    pub locked: bool,
     /// Whether it is a group.
     pub group: bool,
     /// A `(#)` group that is a page: its page number (1 for the lowest), as [`load_psd_menu`] numbers its pages.
@@ -452,6 +455,7 @@ fn tree_node(
             id: layer.psd_id,
             name: layer.name.clone(),
             visible: layer.visible,
+            locked: is_locked(&layer.locks),
             group: false,
             page,
             button: None,
@@ -488,6 +492,7 @@ fn tree_node(
         id: layer.psd_id,
         name: layer.name.clone(),
         visible: layer.visible,
+        locked: is_locked(&layer.locks),
         group: true,
         page,
         button,
@@ -773,6 +778,62 @@ fn page_set_layers(doc: &Document, page: usize) -> Vec<Layer> {
     {
         Some(LayerContent::Group(group)) => collect_button_layers(&group.children, false),
         _ => Vec::new(),
+    }
+}
+
+/// M6.1702: whether a layer's locks lock it, as Encore takes a layer of a menu's PSD (docs/encore-behavior.md 9.159):
+/// any of Photoshop's locks (`lspf`: transparent pixels, image pixels, position, artboards or all; Encore shows its one
+/// lock for any of them, and its Direct Selection tool picks none of them).
+#[must_use]
+pub fn is_locked(locks: &photocraft_doc::Locks) -> bool {
+    locks.transparency || locks.pixels || locks.position || locks.artboard || locks.all
+}
+
+/// M6.1702: the lock of a layer, or of a group it is in, as the document has it ([`PsdLayerBox::locks`]): its PSD layer
+/// id (`None` for a layer without one, whose lock no menu sets) and whether the document locks it ([`is_locked`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct PsdLock {
+    /// The layer's PSD layer id.
+    pub id: Option<u32>,
+    /// Whether the document locks it.
+    pub locked: bool,
+}
+
+/// M6.1702: a layer of a document whose lock a menu sets otherwise than the document has it (Encore's lock column in
+/// the Layers panel locks or unlocks any layer of a menu's PSD on that menu): the layer by its PSD layer id, and whether
+/// it is locked. Written into the menu's PSD as Encore writes it (all locked, or none).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct LayerLock {
+    /// The layer's PSD layer id.
+    pub id: u32,
+    /// Whether the layer is locked.
+    pub locked: bool,
+}
+
+/// Sets the locks `locks` names on the layers among `layers` and in their groups (M6.1702), as Encore writes a lock
+/// clicked in its Layers panel into the menu's PSD: all of Photoshop's locks for a locked one, none for an unlocked
+/// one. The others keep theirs.
+pub(crate) fn set_locks(layers: &mut [Layer], locks: &[LayerLock]) {
+    if locks.is_empty() {
+        return;
+    }
+    for layer in layers {
+        if let Some(lock) = layer
+            .psd_id
+            .and_then(|id| locks.iter().find(|lock| lock.id == id))
+        {
+            layer.locks = if lock.locked {
+                photocraft_doc::Locks {
+                    all: true,
+                    ..photocraft_doc::Locks::default()
+                }
+            } else {
+                photocraft_doc::Locks::default()
+            };
+        }
+        if let LayerContent::Group(group) = &mut layer.content {
+            set_locks(&mut group.children, locks);
+        }
     }
 }
 

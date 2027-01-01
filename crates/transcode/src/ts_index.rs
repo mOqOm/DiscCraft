@@ -45,6 +45,25 @@ struct Made {
     /// M6.1410: the parts of the video whose pictures are of another kind than its first ones, as the reading that made the
     /// index saw them ([`crate::kinds_seen`]); `None` when it did not see them all.
     seen: Option<Arc<[(f64, f64)]>>,
+    /// M6.1769: where the Dolby Digital of each of its streams of it changes its form, as that reading saw it
+    /// ([`crate::ac3_runs`]); `None` when it did not see it all.
+    sound: Option<Arc<[(usize, Vec<(f64, crate::Ac3Form)>)]>>,
+    /// M6.1772: whether it holds recordings joined end to end ([`crate::ts_clock::recordings`]), and whether it was kept
+    /// from before (craft-media's index store: the file was not read for it, and nothing was seen).
+    is_joined: bool,
+    kept: bool,
+    /// M6.1779: what a reading of all of the file in turn saw, when the index was kept from before ([`read_through`]): once
+    /// for both what the kinds of its pictures ask and what the forms of its Dolby Digital ask, whichever asks first (one
+    /// that failed is made again when it is asked again).
+    read_through: Arc<Mutex<Option<SeenThrough>>>,
+}
+
+/// M6.1779: what a reading of all of a file whose index was kept from before saw ([`read_through`]): as [`Made::seen`] and
+/// [`Made::sound`].
+#[derive(Clone)]
+struct SeenThrough {
+    parts: Option<Arc<[(f64, f64)]>>,
+    sound: Option<Arc<[(usize, Vec<(f64, crate::Ac3Form)>)]>>,
 }
 /// An index being made or made (`None`: not such a stream, or unreadable).
 type Slot = Arc<OnceLock<Option<Made>>>;
@@ -253,13 +272,77 @@ const SEEN: &str = "kinds seen";
 
 /// M6.1410: the parts of the video of `path` whose pictures are of another kind than its first ones
 /// ([`crate::other_kinds`]), as the reading that made its index saw them ([`crate::kinds_seen`]), in this run or (remembered)
-/// before; `None` when it did not see them all (the index was kept from before, or the file was not read in turn).
+/// before; `None` when it did not see them all (the file was not read in turn).
+///
+/// M6.1772: when its index was kept from before and what was seen then is not remembered (the versions before M6.1772 saw
+/// nothing in a run with the media cache, each run of DiscCraft), the file is read through for it once, as long as reading it
+/// takes ([`crate::programmes::seen_by_reading`]).
 pub(crate) fn kinds_seen(path: &Path) -> Option<Arc<[(f64, f64)]>> {
-    if let Some(seen) = made(path).and_then(|(_, made)| made.seen) {
+    let made = made(path);
+    if let Some(seen) = made.as_ref().and_then(|(_, made)| made.seen.clone()) {
         return Some(seen);
     }
-    let text = crate::media_cache::fact(SEEN, path)?;
-    crate::picture_kinds::parts_in(&text).map(Arc::from)
+    if let Some(text) = crate::media_cache::fact(SEEN, path) {
+        return crate::picture_kinds::parts_in(&text).map(Arc::from);
+    }
+    let (source, made) = made.filter(|(_, made)| made.kept)?;
+    read_through(path, &source, &made)?.parts
+}
+
+/// M6.1769: where the Dolby Digital of each stream of the index of `path` changes its form, as the reading that made it in
+/// this run saw it ([`crate::ac3_runs`]); `None` when it did not see all of it.
+///
+/// M6.1779: when the index was kept from before, as a reading of all of the file in turn sees it ([`read_through`]), which
+/// tells the kinds of its pictures too. Each of its units of Dolby Digital was read for it one by one (as much as three and
+/// a half times the file, where they lie apart), and the file was read through again for the kinds of its pictures when they
+/// were asked next (of a recording put on another video's audio track alone, with the media cache of a version before
+/// M6.1772).
+pub(crate) fn ac3_seen(path: &Path) -> Option<Arc<[(usize, Vec<(f64, crate::Ac3Form)>)]>> {
+    let (source, made) = made(path)?;
+    if made.sound.is_some() || !made.kept {
+        return made.sound;
+    }
+    read_through(path, &source, &made)?.sound
+}
+
+/// M6.1772: what the reading of the index of `path` would have seen of the file, when the index (`made`) was kept from
+/// before: the file read through in turn for it ([`crate::programmes::seen_by_reading`]), once for the kinds of its pictures
+/// and the forms of its Dolby Digital both (M6.1779), and remembered of it (what is not remembered yet), unless the file
+/// changed meanwhile ([`crate::media_cache::Before`]). `None` when it cannot be read.
+fn read_through(
+    path: &Path,
+    source: &crate::read_trouble::ReadFile,
+    made: &Made,
+) -> Option<SeenThrough> {
+    // (Held while the file is read: another thread that asks waits for this reading.)
+    let mut held = made
+        .read_through
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(seen) = &*held {
+        return Some(seen.clone());
+    }
+    let before = crate::media_cache::Before::of(path);
+    let (seen, sound) = crate::programmes::seen_by_reading(path, source)?;
+    let sound = crate::ac3_runs::placed(&made.file, &made.as_clocked, &sound, made.is_joined);
+    let parts =
+        crate::picture_kinds::parts_seen(&made.file, &made.as_clocked, &seen, made.is_joined);
+    if before.still(path) {
+        if let Some(found) = &sound {
+            crate::ac3_runs::remember_unless_known(path, found);
+        }
+        if let Some(parts) = &parts
+            && crate::media_cache::fact(SEEN, path).is_none()
+        {
+            crate::media_cache::remember(SEEN, path, &crate::picture_kinds::text(parts));
+        }
+    }
+    let seen = SeenThrough {
+        parts: parts.map(Arc::from),
+        sound: sound.map(Arc::from),
+    };
+    *held = Some(seen.clone());
+    Some(seen)
 }
 
 /// M6.783: whether the index of `path` leaves out pictures at which a recording in it is cut.
@@ -291,8 +374,10 @@ fn made(path: &Path) -> Option<(crate::read_trouble::ReadFile, Made)> {
         .get_or_init(|| {
             is_new = true;
             let _ = SCANS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            // M6.1779: what is seen is remembered only of the file as it was read ([`crate::media_cache::Before`]).
+            let before = crate::media_cache::Before::of(path);
             slower::read(path);
-            let (mut file, seen) = crate::programmes::index_of(path, &source)?;
+            let (mut file, seen, kept) = crate::programmes::index_of(path, &source)?;
             // (Where recordings are joined is looked up first: without its last pictures, one may overlap the next one
             // by too little to tell.)
             let mut joints = crate::ts_clock::recordings(&mut file);
@@ -308,13 +393,22 @@ fn made(path: &Path) -> Option<(crate::read_trouble::ReadFile, Made)> {
                 Some(file) => (Arc::new(file), joints),
                 None => (Arc::clone(&as_clocked), Vec::new()),
             };
+            let (seen, sound) = seen.unzip();
             let seen = seen
                 .and_then(|seen| {
                     crate::picture_kinds::parts_seen(&file, &as_clocked, &seen, is_joined)
                 })
                 .map(Arc::<[(f64, f64)]>::from);
-            if let Some(parts) = &seen {
-                crate::media_cache::remember(SEEN, path, &crate::picture_kinds::text(parts));
+            // M6.1769: and where its Dolby Digital changes its form.
+            let sound = sound
+                .and_then(|sound| crate::ac3_runs::placed(&file, &as_clocked, &sound, is_joined));
+            if before.still(path) {
+                if let Some(parts) = &seen {
+                    crate::media_cache::remember(SEEN, path, &crate::picture_kinds::text(parts));
+                }
+                if let Some(found) = &sound {
+                    crate::ac3_runs::remember(path, found);
+                }
             }
             Some(Made {
                 as_clocked,
@@ -323,6 +417,10 @@ fn made(path: &Path) -> Option<(crate::read_trouble::ReadFile, Made)> {
                 is_cut,
                 says_all,
                 seen,
+                sound: sound.map(Arc::from),
+                is_joined,
+                kept,
+                read_through: Arc::default(),
             })
         })
         .clone();

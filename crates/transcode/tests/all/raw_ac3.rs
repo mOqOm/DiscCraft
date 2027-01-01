@@ -9,10 +9,12 @@
 )]
 
 use std::path::Path;
+use std::time::Duration;
 
 use disccraft_test_support::{TempDir, fixtures};
 use disccraft_transcode::{
-    AudioReader, Fold, probe_audio_seconds, surrounds_were_folded, transcode_audio_stream,
+    AudioReader, Fold, count_reads_for_tests, probe_audio_seconds, reads_here_for_tests,
+    surrounds_were_folded, transcode_audio_stream, troubled_reads_for_tests,
 };
 
 #[test]
@@ -42,6 +44,44 @@ fn a_raw_ac3_file_is_heard() {
         .fold(0.0_f32, |peak, sample| peak.max(sample.abs()));
     assert!(peak > 0.01 && peak <= 1.0, "{peak}");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// M6.1724: the sound of a file that does not start as AC-3 (here 8 MiB that are no media; an MPEG-2 video elementary
+/// stream, which has no sound, was read so too) is not looked for by reading all of it as AC-3, as it was each time the
+/// length of its sound was asked (on the window's thread too: Replace read all of an `.m2v` file eight times in a pass;
+/// the media reader looks at all of this file once, the AC-3 reading read it again); a raw AC-3 file of another name is
+/// still heard, and one whose head could not be read (a drive that went away) is not remembered as no AC-3: it is heard
+/// once it can be read.
+#[test]
+fn a_file_that_does_not_start_as_ac3_is_not_read_through_for_its_sound() {
+    let dir = TempDir::new("m1724-ac3").unwrap();
+    let other = dir.join("m1724-other.bin");
+    std::fs::write(&other, vec![0x5a_u8; 8 << 20]).unwrap();
+    let size = std::fs::metadata(&other).unwrap().len();
+    count_reads_for_tests();
+    let before = reads_here_for_tests().bytes;
+    let none = probe_audio_seconds(&other).is_err();
+    let read = reads_here_for_tests().bytes - before;
+
+    let sound = dir.join("m1724-sound.a52");
+    std::fs::write(&sound, coded(dir.path(), &[440.0, 660.0])).unwrap();
+    troubled_reads_for_tests("m1724-sound", Duration::ZERO, Some(0));
+    let failed = probe_audio_seconds(&sound);
+    troubled_reads_for_tests("m1724-sound", Duration::ZERO, None);
+    let heard = probe_audio_seconds(&sound);
+    println!("M1724 read {read} of {size}; {failed:?}; {heard:?}");
+    assert_eq!(
+        (
+            none,
+            read < size + size / 2,
+            failed.is_err(),
+            heard
+                .as_ref()
+                .is_ok_and(|seconds| (*seconds - 2.0).abs() < 0.05)
+        ),
+        (true, true, true, true),
+        "{read} of {size}; {failed:?}; {heard:?}"
+    );
 }
 
 /// Two seconds of a tone of its own in each of `tones.len()` channels, as Dolby Digital.

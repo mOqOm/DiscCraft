@@ -1,6 +1,7 @@
 //! What a decoder's buffers take of a stream, so that it is not sent more than they have room for (M6.917, M6.918).
 
 use crate::StreamKind;
+use crate::tstd::{transport_ahead, transport_packet_ticks};
 use std::collections::VecDeque;
 
 /// The bytes of the stream in one transport packet, at the most.
@@ -19,31 +20,42 @@ const TRANSPORT_BUFFER: u64 = 512;
 const TRANSPORT_PACKET: u64 = 188;
 /// How long a packet takes to leave the transport buffer (27 MHz): of main-level MPEG-2 video at 18 Mbit/s (ITU-T
 /// H.222.0 2.4.2.4: 1.2 times the level's highest rate), of AC-3 sound at 2 Mbit/s (ATSC A/52 Annex A). High-level
-/// MPEG-2's leaves faster than a clip brings it, and H.264's at level 4.1; what players do with LPCM and DTS is not
-/// in a public document.
+/// MPEG-2's leaves faster than a clip brings it; H.264's at what its sequence parameter set says
+/// ([`crate::tstd::avc_transport_rate`], M6.1767), when that is slower than the clip; what players do with LPCM and DTS
+/// is not in a public document.
 pub(crate) const MAIN_LEVEL_LEAK: u64 = TRANSPORT_PACKET * 8 * 27_000_000 / 18_000_000;
 const AC3_LEAK: u64 = TRANSPORT_PACKET * 8 * 27_000_000 / 2_000_000;
 
 /// What the decoder holds of a stream.
 pub(crate) struct Decoder {
-    /// How long a packet takes to leave the transport buffer (27 MHz; 0: it is gone before the next one comes), and when
-    /// the buffer is empty if nothing more comes.
+    /// How long a packet takes to leave the transport buffer (27 MHz; 0: it is gone before the next one comes), how long
+    /// before it is empty one more may come, and when it is empty if nothing more comes.
     leak: u64,
+    ahead: u64,
     empty_at: u64,
     video: Option<VideoBuffer>,
 }
 
 impl Decoder {
     /// The decoder of a stream of `kind` that starts with `first` (a video stream's first picture and the headers before
-    /// it).
-    pub(crate) fn new(kind: StreamKind, first: &[u8]) -> Self {
+    /// it). M6.1767: `rate`, of H.264 video, the rate (bit/s) its transport buffer empties at, when it is sent no faster.
+    pub(crate) fn new(kind: StreamKind, first: &[u8], rate: Option<u64>) -> Self {
         let leak = match kind {
             StreamKind::Ac3 => AC3_LEAK,
             StreamKind::Mpeg2Video if main_level(first) => MAIN_LEVEL_LEAK,
             _ => 0,
         };
+        let ahead = leak * (TRANSPORT_BUFFER - TRANSPORT_PACKET) / TRANSPORT_PACKET;
+        let rate = rate.filter(|_| kind == StreamKind::H264Video);
+        // (As the check of a disc's streams counts what the buffer holds.)
+        let (leak, ahead) = match rate.and_then(|rate| Some((transport_packet_ticks(rate)?, rate)))
+        {
+            Some((leak, rate)) => (leak, transport_ahead(rate)),
+            None => (leak, ahead),
+        };
         Self {
             leak,
+            ahead,
             empty_at: 0,
             video: VideoBuffer::new(kind, first),
         }
@@ -56,11 +68,10 @@ impl Decoder {
 
     /// From when (27 MHz) one more packet of a unit decoded at `deadline` may come.
     pub(crate) fn room_at(&self, deadline: u64) -> u64 {
-        let ahead = self.leak * (TRANSPORT_BUFFER - TRANSPORT_PACKET) / TRANSPORT_PACKET;
         let video = self.video.as_ref();
         video
             .map_or(0, |buffer| buffer.room_at(deadline))
-            .max(self.empty_at.saturating_sub(ahead))
+            .max(self.empty_at.saturating_sub(self.ahead))
     }
 
     /// Takes a packet, sent at `now`, of the unit decoded at `deadline`.
@@ -219,7 +230,7 @@ mod tests {
     /// M6.918: after two packets in a row there is room again when 52 bytes have left the 512 bytes.
     #[test]
     fn a_packet_waits_for_the_transport_buffer() {
-        let mut sound = Decoder::new(StreamKind::Ac3, &[]);
+        let mut sound = Decoder::new(StreamKind::Ac3, &[], None);
         assert_eq!(sound.leak(), 20_304);
         for _ in 0..2 {
             assert!(sound.room_at(u64::MAX) <= 1_000_000);
@@ -228,11 +239,30 @@ mod tests {
         assert_eq!(sound.room_at(u64::MAX), 1_000_000 + 52 * 108);
         sound.push(2_000_000, u64::MAX);
         assert!(sound.room_at(u64::MAX) < 2_000_000);
-        assert_eq!(Decoder::new(StreamKind::H264Video, &[]).leak(), 0);
+        assert_eq!(Decoder::new(StreamKind::H264Video, &[], None).leak(), 0);
         assert_eq!(
-            Decoder::new(StreamKind::Mpeg2Video, &sequence(112)).leak(),
+            Decoder::new(StreamKind::Mpeg2Video, &sequence(112), Some(9_600_000)).leak(),
             2_256
         );
+    }
+
+    /// M6.1767: H.264 video whose transport buffer empties at 9.6 Mbit/s: a packet leaves it in 4,230 ticks, and one more
+    /// may come when no more than 324 bytes are in it (the rate leaves MPEG-2 and sound as they are).
+    #[test]
+    fn h264_waits_for_its_transport_buffer_at_its_rate() {
+        let mut video = Decoder::new(StreamKind::H264Video, &[], Some(9_600_000));
+        assert_eq!(video.leak(), 4_230);
+        for _ in 0..2 {
+            assert!(video.room_at(u64::MAX) <= 1_000_000);
+            video.push(1_000_000, u64::MAX);
+        }
+        // 8,460 ticks to empty; one more may come 7,292 ticks before it is, when 2,592 bits (324 bytes) are in it.
+        assert_eq!(video.room_at(u64::MAX), 1_000_000 + 8_460 - 7_292);
+        assert_eq!(
+            Decoder::new(StreamKind::Ac3, &[], Some(9_600_000)).leak(),
+            20_304
+        );
+        assert_eq!(Decoder::new(StreamKind::H264Video, &[], Some(0)).leak(), 0);
     }
 
     #[test]

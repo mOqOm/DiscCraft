@@ -15,6 +15,7 @@ use craft_media::source::ByteSource;
 use filmcraft_media::reader::{ByteReader, SharedReader};
 
 use crate::Answers;
+use crate::ac3_runs::SoundSeen;
 use crate::kinds_seen::{Seen, Watched};
 use crate::media_cache::FileKey;
 use crate::ts_streams::{self, MappedStream};
@@ -126,8 +127,16 @@ pub(crate) fn head_of(path: &Path, length: u64) -> Option<Vec<u8>> {
 
 /// The index of the transport or program stream `path`, read through `source`, with the programme that is taken; and
 /// (M6.1410) where the kinds of its video streams' pictures change, when the index read all of the file in turn
-/// ([`crate::kinds_seen`]).
-pub(crate) fn index_of<S: ByteSource>(path: &Path, source: &S) -> Option<(File, Option<Seen>)> {
+/// ([`crate::kinds_seen`]; M6.1769: and where its Dolby Digital changes its form, [`crate::ac3_runs`]); and (M6.1772) whether
+/// the index was kept from before (craft-media's index store), the file not read for it.
+pub(crate) fn index_of<S: ByteSource>(
+    path: &Path,
+    source: &S,
+) -> Option<(File, Option<(Seen, SoundSeen)>, bool)> {
+    fn indexed<T: ByteSource>(watched: &Watched<'_, T>) -> Option<(File, bool)> {
+        let index = mpegts::open(watched).ok()?;
+        Some((index, !watched.was_read()))
+    }
     match taken(path) {
         Some(number) => {
             let one = OneProgramme {
@@ -135,14 +144,31 @@ pub(crate) fn index_of<S: ByteSource>(path: &Path, source: &S) -> Option<(File, 
                 number,
             };
             let watched = Watched::new(&one);
-            let index = mpegts::open(&watched).ok()?;
-            Some((index, watched.seen()))
+            let (index, kept) = indexed(&watched)?;
+            Some((index, watched.seen(), kept))
         }
         None => {
             let watched = Watched::new(source);
-            let index = mpegts::open(&watched).ok()?;
-            Some((index, watched.seen()))
+            let (index, kept) = indexed(&watched)?;
+            Some((index, watched.seen(), kept))
         }
+    }
+}
+
+/// M6.1772: what the reading of [`index_of`] sees of the file `path` ([`crate::kinds_seen`]), read through `source` in turn
+/// for it alone: when its index was kept from before, and what was seen of it then was not remembered (by the versions
+/// before M6.1772, which saw nothing in a run with the media cache). As long as reading the file.
+pub(crate) fn seen_by_reading<S: ByteSource>(path: &Path, source: &S) -> Option<(Seen, SoundSeen)> {
+    fn seen<T: ByteSource>(watched: Watched<'_, T>) -> Option<(Seen, SoundSeen)> {
+        watched.read_all().ok()?;
+        watched.seen()
+    }
+    match taken(path) {
+        Some(number) => seen(Watched::new(&OneProgramme {
+            file: source,
+            number,
+        })),
+        None => seen(Watched::new(source)),
     }
 }
 

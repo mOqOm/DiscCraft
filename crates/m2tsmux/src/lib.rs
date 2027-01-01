@@ -20,6 +20,7 @@ mod player_tests;
 mod psi;
 mod read;
 mod room;
+mod tstd;
 
 pub use lpcm::{
     BdLpcmFormat, LpcmSource, LpcmUnits, bd_lpcm_layout, bd_lpcm_stored, bd_lpcm_units,
@@ -29,6 +30,10 @@ pub use mux::{STOPPED, WITH_THE_PICTURE, mux_m2ts, mux_m2ts_stoppable, mux_m2ts_
 pub use psi::crc32_mpeg;
 pub use read::{PesPlace, pes_payloads, pes_places};
 pub use room::{Buffer, Graphic, Picture, Room, Sound, unit_packets};
+pub use tstd::{
+    avc_max_bit_rate, avc_rate_factors, avc_transport_rate, transport_held, transport_over,
+    transport_packet_ticks,
+};
 
 use std::fmt;
 

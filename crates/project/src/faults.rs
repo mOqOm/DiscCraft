@@ -109,6 +109,37 @@ impl Project {
         Cow::Owned(disc)
     }
 
+    /// M6.1746: this project as its Blu-ray plays it where a link leads to a playlist without an item or a chapter playlist
+    /// without an entry, which make no title of the disc: the link does there what one that leads to nothing does, and a
+    /// playlist plays its other items. A DVD's as it is: it has a black title or an empty playlist there.
+    #[must_use]
+    pub fn without_empty_lists(&self) -> Cow<'_, Project> {
+        let empty: BTreeSet<u64> = (self.chapter_playlists.iter())
+            .filter(|(_, list)| list.chapters.is_empty())
+            .map(|(id, _)| *id)
+            .collect();
+        let itemless: BTreeSet<u64> = (self.playlists.iter())
+            .filter(|(_, list)| list.items.is_empty())
+            .map(|(id, _)| *id)
+            .collect();
+        if self.settings.kind == DiscKind::Dvd || (empty.is_empty() && itemless.is_empty()) {
+            return Cow::Borrowed(self);
+        }
+        let mut disc = self.clone();
+        disc.chapter_playlists.retain(|id, _| !empty.contains(id));
+        disc.playlists.retain(|id, _| !itemless.contains(id));
+        let there = disc.clone();
+        for list in disc.playlists.values_mut() {
+            list.remap_items(|item| there.item_there(item));
+        }
+        disc.visit_links_at(|place, link| {
+            if !there.leads_somewhere(link) {
+                *link = there.in_place_of(place, link);
+            }
+        });
+        Cow::Owned(disc)
+    }
+
     /// The chapter playlists whose timeline is not in the project.
     fn chapter_playlists_without_timeline(&self) -> Vec<u64> {
         let lists = self.chapter_playlists.iter();

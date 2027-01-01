@@ -329,6 +329,7 @@ fn renumbering(id: &str) -> Option<&'static [Kind]> {
         | "menu.setOverride"
         | "menu.setPopup"
         | "menu.setPsdLayerHidden"
+        | "menu.setPsdLayerLocked"
         | "menu.setRichHighlights"
         | "menu.setShadow"
         | "menu.setText"
@@ -615,6 +616,188 @@ impl DiscCraftApp {
             name = crate::put_off::reading_name(self.waited_paths())
         );
         self.status.clone()
+    }
+}
+
+/// M6.1705: the buttons, texts and graphics of a menu as they were before an edit put off was made, with those chosen
+/// (when the menu is) and the button whose text is being typed ([`DiscCraftApp::hold_numbers`]).
+pub(crate) struct HeldNumbers {
+    menu: disccraft_project::MenuId,
+    buttons: Vec<disccraft_project::Button>,
+    texts: Vec<disccraft_project::MenuText>,
+    graphics: Vec<disccraft_project::MenuGraphic>,
+    chosen: Option<[Vec<usize>; 3]>,
+    typed: Option<usize>,
+}
+
+/// M6.1705: the numbers `chosen` of items of `before`, in `after`: each item at its number when it is still there, else
+/// the first like it not taken (moved), else at its number when the list has as many items as before (the edit changed
+/// the item itself); those that went are left out (`same`: whether two items are one).
+fn followed<T>(
+    chosen: &[usize],
+    before: &[T],
+    after: &[T],
+    same: impl Fn(&T, &T) -> bool,
+) -> Vec<usize> {
+    let mut now: Vec<usize> = Vec::new();
+    for &number in chosen {
+        let Some(was) = before.get(number) else {
+            continue;
+        };
+        let found = if after.get(number).is_some_and(|item| same(was, item)) {
+            Some(number)
+        } else if let Some(moved) = after
+            .iter()
+            .enumerate()
+            .position(|(at, item)| same(was, item) && !now.contains(&at))
+        {
+            Some(moved)
+        } else if after.len() == before.len() {
+            Some(number)
+        } else {
+            None
+        };
+        if let Some(found) = found
+            && !now.contains(&found)
+        {
+            now.push(found);
+        }
+    }
+    now
+}
+
+/// M6.1705: whether two buttons are one (their routes count the buttons, so they change with the numbers: M6.1586).
+fn same_button(was: &disccraft_project::Button, now: &disccraft_project::Button) -> bool {
+    let mut was = was.clone();
+    was.routes = now.routes;
+    was == *now
+}
+
+impl DiscCraftApp {
+    /// M6.1705: what the window holds by number of a menu, before an edit put off is made, for [`Self::follow_numbers`]:
+    /// of the menu of the button whose text is being typed, else of the menu chosen.
+    pub(crate) fn hold_numbers(&self) -> Option<HeldNumbers> {
+        let typed = match &self.pending_text {
+            Some(crate::app::PendingText::ButtonText { menu, button, .. }) => {
+                Some((*menu, *button))
+            }
+            _ => None,
+        };
+        let chosen = match self.selection {
+            crate::app::Selection::Menu(menu) => Some(menu),
+            _ => None,
+        };
+        let menu = typed.map(|(menu, _)| menu).or(chosen)?;
+        let found = self.session.project.menu(menu)?;
+        Some(HeldNumbers {
+            menu,
+            buttons: found.buttons.clone(),
+            texts: found.texts.clone(),
+            graphics: found.graphics.clone(),
+            chosen: (chosen == Some(menu)).then(|| {
+                [
+                    self.selected_buttons.clone(),
+                    self.selected_texts.clone(),
+                    self.selected_graphics.clone(),
+                ]
+            }),
+            typed: typed.map(|(_, button)| button),
+        })
+    }
+
+    /// M6.1705: what the window holds by number of a menu follows the items after an edit put off took items of the menu
+    /// away, added or moved them ([`followed`]): the buttons, texts and graphics chosen (not when the edit chose
+    /// something itself), and the button whose text is being typed in the Properties panel (its field keeps the keyboard,
+    /// as after an Undo: M6.1586); a drag on the menu ends. They were chosen as the window showed the menu before the edit
+    /// was made: a button chosen while the deletion of the button before it waited (behind an edit waiting for a file to be
+    /// read) kept its number when the deletion was made, so that the button after it was chosen then, the arrow keys moved
+    /// that one, and the text typed for the button went into it.
+    pub(crate) fn follow_numbers(&mut self, held: HeldNumbers) {
+        let Some(menu) = self.session.project.menu(held.menu) else {
+            return;
+        };
+        let moved = [
+            menu.buttons != held.buttons,
+            menu.texts != held.texts,
+            menu.graphics != held.graphics,
+        ];
+        let shown = self.selection == crate::app::Selection::Menu(held.menu);
+        let [buttons, texts, graphics] = match held.chosen.as_ref().filter(|_| shown) {
+            Some([buttons, texts, graphics]) => [
+                (moved[0] && self.selected_buttons == *buttons)
+                    .then(|| followed(buttons, &held.buttons, &menu.buttons, same_button)),
+                (moved[1] && self.selected_texts == *texts)
+                    .then(|| followed(texts, &held.texts, &menu.texts, PartialEq::eq)),
+                (moved[2] && self.selected_graphics == *graphics)
+                    .then(|| followed(graphics, &held.graphics, &menu.graphics, PartialEq::eq)),
+            ],
+            None => [None, None, None],
+        };
+        let typed = held.typed.filter(|_| moved[0]).map(|button| {
+            followed(&[button], &held.buttons, &menu.buttons, same_button)
+                .first()
+                .copied()
+        });
+        if let Some(buttons) = buttons {
+            self.selected_buttons = buttons;
+        }
+        if let Some(texts) = texts {
+            self.selected_texts = texts;
+        }
+        if let Some(graphics) = graphics {
+            self.selected_graphics = graphics;
+        }
+        if let Some(typed) = typed {
+            self.follow_typed(held.menu, typed);
+        }
+        if !shown {
+            return;
+        }
+        if moved[0] {
+            self.canvas_drag = None;
+            self.drag_rects.clear();
+            self.marquee = None;
+        }
+        if moved[1] {
+            self.text_drag = None;
+        }
+        if moved[2] {
+            self.graphic_drag = None;
+        }
+        if moved.contains(&true) {
+            self.choice_drag = None;
+        }
+    }
+
+    /// M6.1705: the text being typed for a button of `menu` goes with the button to its number `now` ([`followed`]), or
+    /// goes with it when it is gone (`None`).
+    fn follow_typed(&mut self, menu: disccraft_project::MenuId, now: Option<usize>) {
+        let Some(crate::app::PendingText::ButtonText {
+            menu: of,
+            button,
+            text,
+        }) = &mut self.pending_text
+        else {
+            return;
+        };
+        if *of != menu {
+            return;
+        }
+        let Some(now) = now else {
+            self.pending_text = None;
+            return;
+        };
+        if *button == now {
+            return;
+        }
+        *button = now;
+        let text = text.clone();
+        self.button_label_menu = Some(menu);
+        self.button_label_button = Some(now);
+        self.button_label = text;
+        if self.typed_is_shown() {
+            self.focus_rename = true;
+        }
     }
 }
 

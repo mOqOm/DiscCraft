@@ -26,12 +26,18 @@ pub(super) fn run_place_psd_layers(session: &mut Session, params: &Value) -> Com
         .map_err(|error| error.to_string())?;
     let mut placed = menu.clone();
     for place in &wanted {
-        let own = boxes
+        let found = boxes
             .iter()
             .find(|found| found.id == place.layer)
-            .ok_or_else(|| no_such_layer(menu_id, place.layer))?
-            .own;
-        placed.set_psd_layer_place(*place, Some(own));
+            .ok_or_else(|| no_such_layer(menu_id, place.layer))?;
+        // M6.1702: a locked layer stays where it is, as Encore's Direct Selection does not pick it (the locked bottom
+        // layer keeps the rule it had: its lock is not the Layers panel's).
+        if !disccraft_menu::psd_bottom_locked(menu, found)
+            && disccraft_menu::psd_locks_lock(menu, &found.locks)
+        {
+            return Err(locked_layer(menu_id, place.layer, "moved or scaled"));
+        }
+        placed.set_psd_layer_place(*place, Some(found.own));
     }
     let (old_places, new_places) = (
         disccraft_menu::layer_places(menu),
@@ -82,12 +88,16 @@ pub(super) fn run_delete_psd_layers(session: &mut Session, params: &Value) -> Co
             .iter()
             .find(|found| found.id == *layer)
             .ok_or_else(|| no_such_layer(menu_id, *layer))?;
-        if disccraft_menu::psd_layer_locked(menu, found) {
+        if disccraft_menu::psd_bottom_locked(menu, found) {
             return Err(format!(
                 "layer {layer} is the locked bottom layer of the PSD of menu {} (its Background, or the place of the \
                  menu's video or picture): it is not deleted",
                 menu_id.0
             ));
+        }
+        // M6.1702: after the locked bottom layer's refusal, which its lock is not the Layers panel's to change.
+        if disccraft_menu::psd_locks_lock(menu, &found.locks) {
+            return Err(locked_layer(menu_id, *layer, "deleted"));
         }
         deleted.delete_psd_layer(*layer);
     }
@@ -160,11 +170,15 @@ pub(super) fn run_convert_psd_layers(session: &mut Session, params: &Value) -> C
                 menu_id.0
             ));
         }
-        if disccraft_menu::psd_layer_locked(menu, found) {
+        if disccraft_menu::psd_bottom_locked(menu, found) {
             return Err(format!(
                 "layer {layer} is the locked bottom layer of the PSD of menu {}: it is not made a button",
                 menu_id.0
             ));
+        }
+        // M6.1702: after the locked bottom layer's refusal, which its lock is not the Layers panel's to change.
+        if disccraft_menu::psd_locks_lock(menu, &found.locks) {
+            return Err(locked_layer(menu_id, *layer, "made a button"));
         }
         chosen.push((at, *layer));
     }
@@ -296,11 +310,15 @@ pub(super) fn run_convert_psd_layers_to_replacements(
                 menu_id.0
             ));
         }
-        if disccraft_menu::psd_layer_locked(menu, found) {
+        if disccraft_menu::psd_bottom_locked(menu, found) {
             return Err(format!(
                 "layer {layer} is the locked bottom layer of the PSD of menu {}: it is not made a replacement layer",
                 menu_id.0
             ));
+        }
+        // M6.1702: after the locked bottom layer's refusal, which its lock is not the Layers panel's to change.
+        if disccraft_menu::psd_locks_lock(menu, &found.locks) {
+            return Err(locked_layer(menu_id, *layer, "made a replacement layer"));
         }
     }
     let most = disccraft_project::MAX_PSD_REPLACEMENT_LAYERS;
@@ -571,6 +589,16 @@ fn menu_and_psd(
         .filter(|path| disccraft_photo::is_document(path))
         .ok_or_else(|| format!("menu {} is not made from a PSD", menu_id.0))?;
     Ok((menu, path))
+}
+
+/// M6.1702: the refusal of the layer `layer` of the PSD of the menu `menu_id` that is locked, or in a locked group (the
+/// PSD's lock or the menu's, [`disccraft_menu::psd_locks_lock`]): Encore's Direct Selection does not pick it.
+fn locked_layer(menu_id: MenuId, layer: u32, done: &str) -> String {
+    format!(
+        "layer {layer} of the PSD of menu {} is locked, or in a locked group: it is not {done} (unlock it in the Layers \
+         panel, menu.setPsdLayerLocked)",
+        menu_id.0
+    )
 }
 
 /// The refusal of a layer the menu's PSD does not have as the Direct Selection tool takes it.

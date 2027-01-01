@@ -112,11 +112,29 @@ struct Known {
     long: Arc<[LongGop]>,
     /// M6.1196: of film with 3:2 pulldown, the frames they start on, and how many frames it is shown for.
     film: Option<(Vec<i64>, i64)>,
+    /// M6.1703: the frames all of them start on, in order.
+    starts: Arc<[i64]>,
 }
 
 /// The GOPs of `path` longer than a DVD of `standard` allows, in order.
 pub(super) fn long_ones(path: &Path, standard: VideoStandard) -> Arc<[LongGop]> {
     known(path, standard).map_or_else(|| Arc::from([]), |known| Arc::clone(&known.long))
+}
+
+/// M6.1703: how many GOPs of the video at `path` a clip trimmed to `trim` plays on a DVD of `standard`, at most: the one it
+/// starts in and each that starts in it. `None` while they cannot be read.
+pub(super) fn played_gops(path: &Path, standard: VideoStandard, trim: ClipTrim) -> Option<u64> {
+    let known = known(path, standard)?;
+    let start = i64::from(trim.start);
+    let end = trim.end.map_or(i64::MAX, i64::from);
+    let inside = known
+        .starts
+        .iter()
+        .filter(|gop| start < **gop && **gop < end)
+        .count();
+    u64::try_from(inside)
+        .ok()
+        .map(|inside| inside.saturating_add(1))
 }
 
 /// [`Known`] of the GOPs of `path` on a DVD of `standard`; `None` while they cannot be read.
@@ -144,8 +162,9 @@ fn known(path: &Path, standard: VideoStandard) -> Option<Arc<Known>> {
             standard,
         })
         .collect();
+    let starts = Arc::from(gops.starts.as_slice());
     let film = gops.film.then_some((gops.starts, gops.frames));
-    let found = Arc::new(Known { long, film });
+    let found = Arc::new(Known { long, film, starts });
     if let Ok(mut known) = known.lock() {
         let _ = known.insert(key, Arc::clone(&found));
     }

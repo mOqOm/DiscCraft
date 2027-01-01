@@ -27,6 +27,10 @@ pub(crate) enum PendingAction {
     OpenRecent(PathBuf),
     /// 新規プロジェクトダイアログの結果で作り直す。
     NewProject(Box<NewProjectForm>),
+    /// M6.1770: Recover of the copy an earlier run left (`all`: for every copy asked about), over a project changed while the
+    /// question was up. Let go of anywhere (a Cancel, a save that failed), the question is asked again: `held` tells
+    /// ([`crate::recovery::Recovery`]).
+    Recover { all: bool, held: std::sync::Arc<()> },
     /// M6.1506: the build that began with a save of the project (and the disc written from it), once it is saved: when
     /// the save asked first, as another program saved the project's file ([`crate::saved_outside`]).
     Build,
@@ -331,6 +335,7 @@ impl DiscCraftApp {
             PendingAction::OpenProject => self.open_project(),
             PendingAction::OpenRecent(path) => self.open_or_tell(&path),
             PendingAction::NewProject(form) => self.apply_new_project(&form),
+            PendingAction::Recover { all, .. } => self.recover_now(all),
             PendingAction::Build => self.start_build(),
         }
     }

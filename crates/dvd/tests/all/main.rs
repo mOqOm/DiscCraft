@@ -7,6 +7,7 @@
 //! the working folder, the panic hook) is a program of its own instead: a file in `tests/`, beside this folder.
 
 mod asked_once;
+mod changing_ac3;
 mod chapter_subtitles;
 mod ffmpeg_fixtures;
 mod film_clips;

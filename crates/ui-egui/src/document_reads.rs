@@ -26,6 +26,9 @@ pub(crate) struct PendingRead {
     paths: Vec<PathBuf>,
     /// What runs once they are read.
     then: Box<dyn FnOnce(&mut DiscCraftApp)>,
+    /// M6.1725: whether it waits for what is worked out of the project's videos ([`DiscCraftApp::after_looking`]), and runs
+    /// waiting for it: what waits for documents alone ([`DiscCraftApp::after_reading`]) runs as it would have at once.
+    looks: bool,
 }
 
 /// Asks the window to look again soon while a document is being read on a thread of its own (dropped at the end of
@@ -79,6 +82,7 @@ impl DiscCraftApp {
         self.pending_reads.push(PendingRead {
             paths,
             then: Box::new(then),
+            looks: false,
         });
     }
 
@@ -108,6 +112,7 @@ impl DiscCraftApp {
         self.pending_reads.push(PendingRead {
             paths,
             then: Box::new(then),
+            looks: true,
         });
     }
 
@@ -130,8 +135,12 @@ impl DiscCraftApp {
         // read meanwhile): it runs once, and "still being read" would be its end. (M6.1367: and for what is worked out of
         // a video, which is known by now, or is of a file changed meanwhile.)
         let _wait = disccraft_photo::NoWait::begin(false);
-        let _wait_media = disccraft_build::NoWait::begin(false);
         for read in done {
+            // M6.1725: not what waited for documents alone, which runs as the pass does (as at once): an import of files
+            // dropped with a PSD read all of a program stream for whether its sound plays on after its pictures, and all of
+            // a transport stream for whether its sound moved, on the window's thread, which an import made at once leaves to
+            // threads of their own (the marks are given once they are known: `settle_sound_marks`).
+            let _wait_media = read.looks.then(|| disccraft_build::NoWait::begin(false));
             // M6.697: what waited for its documents is one Edit ▸ Undo, as it would have been at once.
             self.session.begin_undo_group();
             (read.then)(self);

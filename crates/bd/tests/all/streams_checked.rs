@@ -346,3 +346,123 @@ fn a_recording_decoded_sooner_than_it_says_is_decoded_when_it_says() {
     assert_eq!(errors, [""; 0]);
     assert!(own == moved, "the stream files differ");
 }
+
+/// The NAL units of the H.264 of `file` (Annex B, without their start codes), by ffmpeg, through `es`.
+fn nals_of(ffmpeg: &Path, file: &Path, es: &Path) -> Vec<Vec<u8>> {
+    let copied = Command::new(ffmpeg)
+        .args(["-v", "error", "-y", "-i"])
+        .arg(file)
+        .args(["-map", "0:v:0", "-c", "copy", "-f", "h264"])
+        .arg(es)
+        .status();
+    assert!(copied.is_ok_and(|status| status.success()));
+    let data = std::fs::read(es).unwrap();
+    let starts: Vec<usize> = (0..data.len().saturating_sub(2))
+        .filter(|at| data[*at..*at + 3] == [0, 0, 1])
+        .collect();
+    let ends = starts.iter().skip(1).copied().chain([data.len()]);
+    let nals = starts.iter().zip(ends).map(|(start, end)| {
+        let mut nal = data[start + 3..end].to_vec();
+        while nal.last() == Some(&0) {
+            let _ = nal.pop();
+        }
+        nal
+    });
+    nals.filter(|nal| !nal.is_empty()).collect()
+}
+
+/// M6.1784: x264 without delimiters of its own (`aud` left out) writes the text that tells its settings as a message in front
+/// of its buffering period's, and ffmpeg keeps it there in an MP4 or a Matroska file, and in a transport stream it makes of
+/// one in front of the parameter sets too. On the disc, the buffering period's message is the first of the first SEI NAL
+/// unit in front of the first picture, after the parameter sets (ITU-T H.264 7.4.1.2.3, 7.4.1.2.1); nothing is encoded, and
+/// not a bit of a picture changes. The disc's check said "its buffering period is not the first of its messages" (and of
+/// the transport stream, that a sequence parameter set comes after it).
+#[test]
+fn x264_s_message_in_front_goes_behind_the_buffering_period() {
+    let Some(ffmpeg) = ffmpeg() else {
+        eprintln!("ffmpeg not found; skipping");
+        return;
+    };
+    let dir = TempDir::new("bd-message-order").unwrap();
+    let mkv = dir.join("x264.mkv");
+    let made = Command::new(&ffmpeg)
+        .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+        .arg("testsrc2=size=1280x720:rate=60000/1001,format=yuv420p")
+        .args(["-frames:v", "60", "-c:v", "libx264", "-threads", "1"])
+        .args(["-preset", "veryfast", "-level", "4.1", "-x264opts"])
+        .arg("slices=4:keyint=30:bframes=2:force-cfr=1:nal-hrd=vbr")
+        .args(["-b:v", "8M", "-maxrate", "16M", "-bufsize", "8M"])
+        .arg(&mkv)
+        .status();
+    if !made.is_ok_and(|status| status.success()) {
+        eprintln!("ffmpeg cannot make H.264; skipping");
+        return;
+    }
+    let copy = |name: &str, format: &[&str]| {
+        let out = dir.join(name);
+        let copied = Command::new(&ffmpeg)
+            .args(["-v", "error", "-y", "-i"])
+            .arg(&mkv)
+            .args(["-map", "0:v:0", "-c", "copy"])
+            .args(format)
+            .arg(&out)
+            .status();
+        assert!(copied.is_ok_and(|status| status.success()));
+        out
+    };
+    let sources = [
+        mkv.clone(),
+        copy("x264.mp4", &[]),
+        copy("x264.ts", &["-f", "mpegts"]),
+    ];
+    let slices = |nals: &[Vec<u8>]| -> Vec<Vec<u8>> {
+        let slices = nals.iter().filter(|nal| matches!(nal[0] & 0x1F, 1 | 5));
+        slices.cloned().collect()
+    };
+    for source in sources {
+        let name = source.file_name().unwrap().to_string_lossy().into_owned();
+        let own = nals_of(&ffmpeg, &source, &dir.join("own.h264"));
+        let mut p = Project::default();
+        p.settings.kind = DiscKind::BluRay;
+        p.settings.bd_video = BdVideo::Hd720p59;
+        let asset = p.add_asset(&source).unwrap();
+        let timeline = p.add_timeline(asset, None).unwrap();
+        p.settings.first_play = Link::Timeline {
+            id: timeline,
+            chapter: 0,
+        };
+        let out = dir.join(format!("{name} disc"));
+        let _ = build_bdmv(&p, &out).unwrap();
+        let cache = std::fs::read_dir(out.join("disccraft-cache"));
+        let mut cached = cache.into_iter().flatten().filter_map(Result::ok);
+        let encoded = cached.any(|entry| entry.file_name().to_string_lossy().starts_with("hd-"));
+        assert!(!encoded, "{name}");
+        let report = verify_streams(&out);
+        let errors: Vec<String> = (report.problems.iter())
+            .filter(|problem| problem.severity.name() == "error")
+            .map(|problem| format!("{}: {}", problem.object, problem.message))
+            .collect();
+        assert_eq!(errors, [""; 0], "{name}");
+        let disc = nals_of(
+            &ffmpeg,
+            &out.join("BDMV/STREAM/00001.m2ts"),
+            &dir.join("disc.h264"),
+        );
+        // The first picture's: the delimiter, the parameter sets, the buffering period, x264's text and the picture's timing.
+        let first: Vec<(u8, Option<u8>)> = (disc.iter())
+            .take_while(|nal| !matches!(nal[0] & 0x1F, 1..=5))
+            .map(|nal| (nal[0] & 0x1F, (nal[0] & 0x1F == 6).then(|| nal[1])))
+            .collect();
+        let right = [
+            (9, None),
+            (7, None),
+            (8, None),
+            (6, Some(0)),
+            (6, Some(5)),
+            (6, Some(1)),
+        ];
+        assert_eq!(first, right, "{name}");
+        assert_eq!(slices(&disc).len(), 60 * 4, "{name}");
+        assert!(slices(&disc) == slices(&own), "{name}: the slices differ");
+    }
+}
