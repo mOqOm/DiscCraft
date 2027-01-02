@@ -288,8 +288,11 @@ ffmpeg -i input.mov -c:v h264_nvenc -profile:v high -level 4.1 -pix_fmt yuv420p 
 ```
 
 `-maxrate 30M -bufsize 30M` keeps the buffer within a Blu-ray player's; `-g 24` is a second at 23.976 (use 25 at 25,
-30 at 29.97); `-slices 4` gives each picture the four slices a Blu-ray's video has at level 4.1. The check still warns of
-the transport buffer at the start of the clip, as it does for Encore's discs.
+30 at 29.97); `-slices 4` gives each picture the four slices a Blu-ray's video has at level 4.1. DiscCraft sends such
+video no faster than a player passes it on from the packets (1.2 times the rate the video says, 36 Mbps here; ITU-T
+H.222.0 2.14.3.1), and the check finds nothing to warn of. Where sending it so would bring a clip's pictures in late,
+or before the player has room for them, the clip is sent as before, and the check then warns of the transport buffer at
+its start, as it does for Encore's discs.
 
 ### HD MPEG-2 for Direct Inclusion in HD Blu-ray
 
@@ -491,6 +494,26 @@ in slideshows and in menus.
 - Dolby Digital (AC-3) in a video (MKV, MP4, MOV, AVI, `.mpg`, `.vob`, `.ts`, `.m2ts`) goes onto the audio tracks as it is
   too, in each of its languages: at 48 kHz and up to 448 kbps on a DVD, 640 kbps on a Blu-ray. Faster sound and Dolby
   Digital Plus are converted. (On a DVD, choose **PCM** for the asset's sound to have it converted to PCM.)
+- Dolby Digital whose form changes on the way (its channels, its bit rate or its sampling frequency: a broadcast's stereo,
+  then 5.1 for a film, then stereo again) goes on the disc as it is where a title plays a part of it of one form (a clip
+  trimmed to that part, or clips of one form with the other between them), and is converted into one form otherwise: all of
+  it in the channels of the part with the most (the stereo comes out of the front left and right), at 448 kbps for 5.1 and
+  192 for stereo, or at the rate of the asset's transcode setting, or to PCM. A part that starts or ends within 0.1 seconds
+  of a change is converted too. Hover over the asset's **DVD Transcode Status** (on a Blu-ray, **Blu-ray Transcode Status**)
+  to see where it changes: **Its Dolby Digital changes from ‹form› to ‹form› at ‹time› of the file: it is converted into one
+  form for the disc**, each form as **‹2.0› channels at ‹384› kbit/s and ‹48› kHz**; it says so also where the status says
+  **Don't Transcode** (which is of the pictures). An AC-3 file whose frames change so is converted whole, and its status says
+  **Untranscoded**. Sound that is at 44.1 kHz (or 32 kHz) on the way is converted as well, each part from its own rate to
+  48 kHz at its time
+- Dolby Digital with damaged places in it (a recording made where the reception was bad, a file read back from a damaged
+  disk: bytes that are wrong or lost) goes on the disc as it is, with silent frames of its form in those places, as many as
+  it takes to hold them, so what follows stays in step: in a video, where frames are missing and a frame whose checksums
+  (CRCs) are wrong; in an AC-3 file, bytes that are no frame and a frame whose checksums are wrong (bytes after its last whole frame, as at an end cut off in
+  the middle of a frame, are left out). A frame whose checksums alone are wrong is made silent only while such frames are
+  few and short (one in 20 of the file's, 8 one after the other): a file whose frames all have wrong checksums, as some
+  programs write them though the sound is right, goes on as it is. The project check warns where a title plays a damaged
+  place of a video or an AC-3 file ([12.1](12-check.md#121-problems-and-what-to-do)); a frame of a video whose checksums alone
+  are wrong is not told of. An AC-3 file whose start is cut off in the middle of a frame cannot be read
 - LPCM in a video (a camera's MOV, an AVCHD recording or a Blu-ray's `.m2ts`, a DVD's `.vob`) is converted to Dolby
   Digital like other sound: only WAV files go onto the disc as LPCM.
 - A DVD's `.vob` brings its pictures and sound: its subtitles (subpictures), chapters, languages and menus do not come
@@ -528,7 +551,7 @@ in slideshows and in menus.
   a cut between the clips of a DVD timeline are too large to be read in time with the sound, the build converts those
   pictures (a second or so around the cut) once more, a little smaller.
 - MPEG-2 video already compatible with DVD is not transcoded. For HD Blu-ray, DVD-specific conversions do not run.
-- The asset sheet of the Properties panel shows **Location**, **Media category** (video, audio, image and so on), **Format**, **Last modified** (the file's date), **DVD Transcode** and **DVD Transcode Status** (whether it needs converting, and whether that is done; hover over it to see why an MPEG-2 made for a DVD does), and **Blu-ray Transcode** and **Blu-ray Transcode Status**. When its sound goes onto a DVD as something other than Dolby Digital, **DVD Transcode Audio** shows that too (changed in [Transcode Settings](#transcode-settings))
+- The asset sheet of the Properties panel shows **Location**, **Media category** (video, audio, image and so on), **Format**, **Last modified** (the file's date), **DVD Transcode** and **DVD Transcode Status** (whether it needs converting, and whether that is done; hover over it to see why an MPEG-2 made for a DVD does), and **Blu-ray Transcode** and **Blu-ray Transcode Status** (a saved project keeps its transcodes for both kinds of disc, so the kind the disc is not now says "Transcoded" too while they are there). When its sound goes onto a DVD as something other than Dolby Digital, **DVD Transcode Audio** shows that too (changed in [Transcode Settings](#transcode-settings))
 
 > **Details**
 >
@@ -588,6 +611,18 @@ Conversion runs in the background, allowing you to continue editing. When finish
 >   assets that do not need conversion or those with undecodable pictures.
 > - **Revert to Original**: Discards completed conversions and returns status to **Untranscoded** (recreated by the next
 >   build or Transcode Now).
+> - A Blu-ray's video in the cache that the next build converts again reads **Untranscoded**, and Transcode Now converts
+>   it again as the build does: video that came out larger than its bitrate and was kept so, the cache's drive having no
+>   room to convert it again, once the drive has the room (and such video that an earlier version left in the cache;
+>   [Chapter 16](16-bluray.md#16-making-a-blu-ray-disc)). The status is worked out again after an edit or a build, not
+>   when room is made on the drive. The room a build asks for before it begins counts none of it: it is converted again
+>   only where the drive has the room, in place of the larger copy.
+> - A video that the titles play otherwise, so that the build converts it more than once (one title at 4:3 and another at
+>   16:9, or a clip of a timeline of several whose first video has a bitrate of its own, at that rate), reads
+>   **Transcoded** once each of its conversions is made; Transcode Now makes each, Revert to Original takes away each,
+>   and the room a build asks for counts each that is not made yet. A clip that two titles of a Blu-ray encode into two
+>   streams (in SD as H.264 at 4:3 and 16:9, in HD at a peak rate of each title's own) is counted in that room twice
+>   too.
 > - **File ▸ Transcode ▸ Transcode All**: Pre-completes all conversions required for the project's build.
 > - **File ▸ Render ▸ Project / Motion Menu / Slideshow**: Pre-creates images for each in the build cache. A motion
 >   menu is made again only when what its video is made of changes (its pictures, how many there are, or how they are
@@ -779,9 +814,13 @@ horizontally.
 >   one that changes its shape, size, or frame rate within the part that plays (a broadcast recording that goes from 4:3
 >   to 16:9, for example): each picture keeps its own shape. Trimmed to the part before the change, it goes onto the disc
 >   directly. In a transport or program stream (`.ts`, `.m2ts`, `.mpg`, `.vob`), every picture's header is seen while the
->   file is read on import, so a part of a few pictures (an advertisement in another shape) is found too. In MP4, MOV and
->   Matroska, every key picture is looked at after import, while you go on working (a few seconds for a recording of
->   hours), so a short part is found too.
+>   file is read on import, so a part of a few pictures (an advertisement in another shape) is found too. A recording
+>   imported with 0.1.0-alpha.31 or an earlier version is read through once more for it, and for where its Dolby Digital
+>   changes its form in the same reading, the first time the check, the estimate or a build asks about either (as long as
+>   reading the file takes; those versions did not find such a part). In MP4, MOV and Matroska, every key picture is looked
+>   at after import, while you go on working (a few seconds for a recording of hours), so a short part is found too. What
+>   is found of a file that changes while it is read (a recording still being written) is found again once it stays as it
+>   is.
 > - MPEG-2 for DVD with longer GOPs than DVD-Video allows (more than 18 frames in NTSC, 15 in PAL, counted as they are
 >   shown) is transcoded too; many editing programs and converters write GOPs of half a second to a second. Where only a
 >   few are too long, up to a quarter of what plays, just those are transcoded and the rest goes onto the disc as it is
@@ -847,15 +886,20 @@ horizontally.
 >   and 4.1 (saying 4.1, which allows all that 3.2 and 4.0 do) when a player's buffer holds its pictures: a player's buffer
 >   then goes on from part to part through the title, as it has to on a Blu-ray, and every part says that a decoder keeps
 >   as many frames (where that changed, a decoder could drop the pictures it had not shown yet). So does a title of such
->   video alone whose recordings do not say alike whether they say a buffer, or how many frames a decoder keeps. Not a bit
->   of a picture changes. For it, such video is read through once more the first time the disc is built; that its headers
->   can be written is remembered in the media cache while the file stays as it is. A 1080-line title whose clips that go
+>   video alone whose recordings do not say alike whether they say a buffer, which buffer they say (its rate and size:
+>   8 Mbit/s and then 40, say), or how many frames a decoder keeps, and so does one recording in a transport stream, an MKV
+>   or an MP4 whose parameter set says another buffer on the way (a camcorder's recordings or a broadcast's programmes in one
+>   file, at level 4.0 and 4.1: each of its parameter sets says DiscCraft's). Not a bit of a picture
+>   changes. For it, such video is
+>   read through once more the first time the disc is built; that its headers can be written is remembered in the media
+>   cache while the file stays as it is. A 1080-line title whose clips that go
 >   on directly are mostly 1440 x 1080 (a camcorder's AVCHD, a broadcast recording: counted by clips, as for HDV's
 >   MPEG-2 below) has what it converts made 1440 x 1080 too, shown 16:9, so that the frame stays one size from part to
 >   part; its 1920 x 1080 clips that go on directly stay so. Where its headers cannot be written (below level 3.2, a
 >   player's buffer does not hold its pictures, or clips of 1440 x 1080 and 1920 x 1080 that go on directly are in one
 >   title), the parts keep their own as before, and `check-disc --streams`
->   ([20](20-command-line.md#20-command-line-and-scripts)) says that the buffer is not said all through.
+>   ([20](20-command-line.md#20-command-line-and-scripts)) says that the buffer is not said all through, or does not go
+>   on from one part to the next.
 > - For still images, **Ignore alpha channel** is also available (draws colors as-is without using transparency; useful
 >   for broken alpha channels). If nothing is selected, a still image's pixels have the shape its file states (a PNG's
 >   pixel dimensions, a Photoshop document's pixel aspect ratio); a file that states none uses Square Pixels, also at
@@ -887,13 +931,16 @@ timeline). Leaving an input field or pressing Enter writes that item immediately
   (Ctrl+D) menus (per page), timelines, slideshows, playlists, and chapter playlists. As in Encore, a duplicate is named
   **‹name› copy** (**‹name› copy 2** and so on when that name is taken) and is placed in the same folder. Links to other
   items remain unchanged; links to itself point to the duplicate.
-- **Paste** makes the copy with the Project panel in use only. With the Menu Viewer in use (click its empty area
+- **Paste** makes the copy in the Project panel and the Menus panel. With the Menu Viewer in use (click its empty area
   first), it puts the row copied last on the menu there instead, as in Encore and as dragging it onto the menu does: a
   timeline, menu (the menu itself too), slideshow, playlist or chapter playlist makes a button that plays it, where the
   Library's **Place** puts one ([9.1](09-menus.md#91-how-to-create-them)), and no copy of it. **Copy** keeps an asset
   too: there a video makes a new timeline of it and a button that plays it, a sound becomes the menu's audio, and a
   picture is placed in the middle at its own size. In the Project panel **Paste** is grey for an asset, and with the
-  Timeline Viewer in use it is grey for a copied item. **Duplicate** makes a copy wherever you are.
+  Timeline Viewer in use it is grey for a copied item. **Duplicate** makes a copy wherever the Edit menu has it: as in
+  Encore, with the Flowchart, the Monitor or the Properties panel in use the Edit menu has only **Undo**, **Redo**,
+  **History** and **Preferences…** ([26](26-screen-reference.md#26-screen-reference)), and buttons chosen in the Menus
+  panel can be copied but not cut or duplicated.
 - New items are named as in Encore: an empty timeline **Untitled Timeline**, a timeline of a file the file's name, a
   slideshow **Untitled Slideshow**, a chapter playlist **‹timeline› Chapter Playlist**, a playlist **Untitled Playlist**,
   a folder **Untitled Folder**, a menu the name of the Library's default menu it is made from (**Plain Dark**; an empty one

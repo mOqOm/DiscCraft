@@ -116,12 +116,13 @@ fn a_kept_title_with_its_sound_inside_is_estimated_as_it_comes_out() {
         let report =
             build_bdmv_with(&project, &out, &dir.path().join("cache"), &mut |_, _| {}).unwrap();
         assert_eq!(report.titles.len(), 1, "{name}");
+        // (M6.1694: the folder's files, which the image's file system is not one of.)
         let disc = bytes_in(&out.join("BDMV")) + bytes_in(&out.join("CERTIFICATE"));
-        let off = estimate.estimated_bytes as f64 / disc as f64 - 1.0;
+        let counted = estimate.estimated_bytes - estimate.file_system_bytes;
+        let off = counted as f64 / disc as f64 - 1.0;
         assert!(
             (0.0..0.015).contains(&off),
-            "{name}: the disc {disc}, estimated {} ({:+.2} %): {estimate:?}",
-            estimate.estimated_bytes,
+            "{name}: the disc {disc}, estimated {counted} ({:+.2} %): {estimate:?}",
             off * 100.0
         );
     }

@@ -713,7 +713,7 @@ impl DiscCraftApp {
         self.menu_thumbnails.clear();
         if let Some(asset) = asset {
             let _ = self.thumbnails.remove(&asset.0);
-            let _ = self.last_frames.remove(&asset.0);
+            self.last_frames.retain(|(of, _), _| *of != asset.0);
             self.still_thumbs.retain(|(of, _), _| *of != asset.0);
             self.first_frames.retain(|(of, _), _| *of != asset.0);
             self.timed_frames.retain(|(of, _, _), _| *of != asset.0);
@@ -1064,7 +1064,10 @@ mod tests {
             .app
             .watch(super::EditTarget::Menu(first), psd.clone());
         let _ = window.app.first_frames.insert((1, true), None);
-        let _ = window.app.timed_frames.insert((1, 0, None), None);
+        let _ = window
+            .app
+            .timed_frames
+            .insert((1, 0, crate::menu_editor::FrameAsk::Title(1, 1)), None);
         let _ = window.app.menu_thumbnails.insert(1, (0, None));
         window.app.selected_graphics = vec![0];
         window.app.timeline_color_set_dialog = Some(disccraft_project::TimelineId(1));

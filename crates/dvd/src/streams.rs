@@ -168,22 +168,33 @@ fn load_titles(
     progress: &mut dyn FnMut(&str, f32),
     timeline_video: bool,
 ) -> Result<Vec<TitleStreams>, DvdError> {
-    let budget = prepare::budget(project)?;
-    // Transcode the titles in parallel first; the titles below then come from the cache.
-    prepare::prepare_all_of(project, cache_dir, &budget, progress, timeline_video, None)?;
+    // M6.1736: the SD budget only where the titles' SD video is made here. A Blu-ray that encodes its titles itself (HD, or
+    // SD of H.264) takes its rates from its own budget (`hd_budget`) and nothing of this one, which stopped its build where
+    // the SD files that would go on a DVD as they are were larger than the disc (its estimate and check said it fitted).
+    let budget = if timeline_video {
+        let budget = prepare::budget(project)?;
+        // Transcode the titles in parallel first; the titles below then come from the cache.
+        prepare::prepare_all_of(project, cache_dir, &budget, progress, true, None)?;
+        Some(budget)
+    } else {
+        prepare::prepare_all_sound(project, cache_dir, progress, None)?;
+        None
+    };
     let mut titles = Vec::new();
     let standard = project.settings.standard;
     for timeline in project.timelines.values() {
         let source = TitleSource::Timeline(timeline.id.0);
         // M6.1321: an HD title of an SD Blu-ray is encoded by the Blu-ray build, as an HD disc's.
-        let title = if timeline_video && !crate::hd_on_sd(project, timeline) {
-            let prepared = prepare::prepare_title(project, timeline, cache_dir, &budget, progress)?;
-            let loaded = source::load_title(project, timeline, standard, &prepared)?;
-            let mut title = convert(source, loaded, prepared.files());
-            title.subtitles = subtitle_tracks(project, timeline, title.first_pts)?;
-            title
-        } else {
-            load_timeline_for_hd(project, timeline, cache_dir)?
+        let title = match &budget {
+            Some(budget) if !crate::hd_on_sd(project, timeline) => {
+                let prepared =
+                    prepare::prepare_title(project, timeline, cache_dir, budget, progress)?;
+                let loaded = source::load_title(project, timeline, standard, &prepared)?;
+                let mut title = convert(source, loaded, prepared.files());
+                title.subtitles = subtitle_tracks(project, timeline, title.first_pts)?;
+                title
+            }
+            _ => load_timeline_for_hd(project, timeline, cache_dir)?,
         };
         titles.push(title);
     }
@@ -192,14 +203,15 @@ fn load_titles(
             .slideshows
             .get(&id)
             .ok_or_else(|| DvdError::Invalid("slideshow does not exist".to_string()))?;
-        let prepared = if timeline_video {
-            prepare::prepare_slideshow(project, slideshow, cache_dir, &budget, progress)?
-        } else {
-            prepare::prepare_slideshow_without_video(project, slideshow, cache_dir)?
+        let prepared = match &budget {
+            Some(budget) => {
+                prepare::prepare_slideshow(project, slideshow, cache_dir, budget, progress)?
+            }
+            None => prepare::prepare_slideshow_without_video(project, slideshow, cache_dir)?,
         };
         let loaded =
             load_slideshow_title(project, slideshow, project.settings.standard, &prepared)?;
-        let files = if timeline_video {
+        let files = if budget.is_some() {
             prepared.files()
         } else {
             prepared.sound_files()
@@ -464,9 +476,21 @@ pub fn subtitle_gap_rate(project: &Project, timeline: &Timeline) -> Option<(u32,
         return None;
     }
     // (Each title's frame: M6.1321, an HD title of an SD disc's is HD.)
+    subtitle_gap_rate_of(project, crate::title_bd_video(project, timeline))
+}
+
+/// M6.1788: [`subtitle_gap_rate`] of a title of the format `video`: the window, which does not open a file for it, works
+/// it out of what is known of the title's first file (the disc's format while that is still to be read).
+#[must_use]
+pub fn subtitle_gap_rate_of(
+    project: &Project,
+    video: disccraft_project::BdVideo,
+) -> Option<(u32, u32)> {
+    if project.settings.kind != disccraft_project::DiscKind::BluRay {
+        return None;
+    }
     // (M6.1414: or SD of either TV standard on any disc.)
-    let (size, (num, den)) =
-        crate::title_bd_video(project, timeline).coded(project.settings.standard);
+    let (size, (num, den)) = video.coded(project.settings.standard);
     (size != (720, 480)).then_some((num, den.max(1)))
 }
 

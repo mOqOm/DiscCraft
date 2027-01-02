@@ -201,7 +201,8 @@ mod tests {
             problems
         };
         let small = problems_at(&mut project, 1000);
-        let large = problems_at(&mut project, 1_000_000);
+        // (M6.1694: with the 1.4 MB of its file system and its navigation files.)
+        let large = problems_at(&mut project, 2_000_000);
         let _ = std::fs::remove_file(&path);
         assert!(has_code(&small, "capacityExceeded"), "{small:?}");
         assert!(large.is_empty(), "{large:?}");

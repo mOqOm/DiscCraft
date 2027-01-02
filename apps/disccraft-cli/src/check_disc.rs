@@ -9,9 +9,9 @@ use std::path::Path;
 use disccraft_vm::{DiscFormat, VerifyReport, counted, verify_disc_as, verify_streams_as};
 use serde_json::json;
 
-/// Checks the disc at `path`, with `streams` also the video of a Blu-ray's stream files (M6.1157); prints the report as
-/// text, or as JSON with `json`. M6.1532: of a folder that holds both a DVD-Video and a Blu-ray, the one of `format`
-/// (`dvd`, `bd`; else the DVD-Video).
+/// Checks the disc at `path`, with `streams` also the video of a Blu-ray's stream files (M6.1157) or of a DVD's VOBs
+/// (M6.1775); prints the report as text, or as JSON with `json`. M6.1532: of a folder that holds both a DVD-Video and a
+/// Blu-ray, the one of `format` (`dvd`, `bd`; else the DVD-Video).
 ///
 /// # Errors
 ///

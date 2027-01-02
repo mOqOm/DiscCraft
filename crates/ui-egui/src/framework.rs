@@ -453,6 +453,21 @@ pub(crate) fn tab_rect(ctx: &Context, panel: crate::workspace::Panel) -> Option<
     .flatten()
 }
 
+/// M6.1764: the window `panel`'s tab was in in the last pass that drew it.
+#[cfg(test)]
+pub(crate) fn tab_window(
+    ctx: &Context,
+    panel: crate::workspace::Panel,
+) -> Option<egui::ViewportId> {
+    ctx.with_plugin(|inputs: &mut WindowInputs| {
+        inputs
+            .tabs
+            .iter()
+            .find_map(|(window, drawn, _)| (*drawn == panel).then_some(*window))
+    })
+    .flatten()
+}
+
 /// The right click on a tab of `window` taken from its input, if any: the panel and where it was.
 pub(crate) fn take_tab_menu(
     ctx: &Context,

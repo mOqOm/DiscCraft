@@ -21,6 +21,19 @@ const DIGITS: [Key; 9] = [
     Key::Num9,
 ];
 
+/// M6.1742: the most presses of one key a pass goes by ([`presses`]); more count as that many.
+pub(crate) const MOST_PRESSES: usize = 32;
+
+/// M6.1742: how many times `key` was pressed with `modifiers` (as egui matches them for
+/// [`egui::InputState::consume_key`]) this pass, each press and each repeat of a key held down, all taken from the input
+/// (at most [`MOST_PRESSES`]): presses made quickly one after another, which a busy window gets in one pass, go as far as
+/// pressed one by one. (`consume_key` takes them all and says only that there was one: they went as far as one.)
+pub(crate) fn presses(input: &mut egui::InputState, modifiers: Modifiers, key: Key) -> usize {
+    input
+        .count_and_consume_key(modifiers, key)
+        .min(MOST_PRESSES)
+}
+
 /// A key that moves among slides or rows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Step {
@@ -64,10 +77,14 @@ impl DiscCraftApp {
     /// order they are drawn, from the one it is in (else the one being worked in). Tab moves only inside the panel it is
     /// in, and F6 is Encore's Window ▸ Layers: nothing else took the keyboard into the panels. The panel takes it as it
     /// is drawn ([`Self::keyboard_to`]).
+    /// M6.1742: as many panels as presses (one however many times they were pressed in a pass).
     pub(crate) fn panel_step_keys(&mut self, ctx: &Context) {
         let back = Modifiers::COMMAND | Modifiers::SHIFT;
-        let back = ctx.input_mut(|input| input.consume_key(back, Key::F6));
-        if !back && !ctx.input_mut(|input| input.consume_key(Modifiers::COMMAND, Key::F6)) {
+        let (steps, back) = ctx.input_mut(|input| match presses(input, back, Key::F6) {
+            0 => (presses(input, Modifiers::COMMAND, Key::F6), false),
+            times => (times, true),
+        });
+        if steps == 0 {
             return;
         }
         let drawn = self.panel_bodies.iter();
@@ -87,8 +104,9 @@ impl DiscCraftApp {
             let active = self.active_panel?;
             panels.iter().position(|(panel, _)| *panel == active)
         });
-        let next = here.map_or(0, |here| here.saturating_add(1));
-        let next = panels.get(next).or(panels.first());
+        // From the last on to the first (and so on, for each press).
+        let next = here.map_or(steps.saturating_sub(1), |here| here.saturating_add(steps));
+        let next = next.checked_rem(panels.len()).and_then(|at| panels.get(at));
         self.keyboard_to = next.map(|(panel, _)| *panel);
     }
 
@@ -120,7 +138,12 @@ impl DiscCraftApp {
         });
         let chosen = wanted.and_then(|index| self.workspace_ids().into_iter().nth(index));
         if let Some(id) = chosen {
-            self.set_workspace(id);
+            if ctx.viewport_id() == egui::ViewportId::ROOT {
+                self.set_workspace(id);
+            } else {
+                // M6.1764: pressed in a panel's own window, while the panels are being drawn: after them.
+                self.workspace_to = Some(id);
+            }
         }
     }
 
@@ -139,8 +162,13 @@ impl DiscCraftApp {
         if !on_tile && !panel {
             return None;
         }
-        let step = pressed_step(ctx, &SLIDE_KEYS)?;
-        stepped(tiles, focused, step)
+        // (M6.1742: as many steps as presses.)
+        let (step, times) = pressed_step(ctx, &SLIDE_KEYS)?;
+        let mut at = focused;
+        for _ in 0..times {
+            at = Some(stepped(tiles, at, step)?);
+        }
+        at
     }
 
     /// The row the keys go to in the Project panel: `rows` are its rows as it lists them (M6.1197: a folder's row too;
@@ -158,7 +186,7 @@ impl DiscCraftApp {
         {
             return None;
         }
-        let step = pressed_step(ctx, &ROW_KEYS)?;
+        let (step, times) = pressed_step(ctx, &ROW_KEYS)?;
         let items: Vec<Selection> = rows
             .iter()
             .copied()
@@ -169,8 +197,9 @@ impl DiscCraftApp {
         let to = match (step, at) {
             (Step::First, _) | (Step::After, None) => 0,
             (Step::Last, _) | (Step::Before, None) => last,
-            (Step::Before | Step::Above, Some(at)) => at.saturating_sub(1),
-            (_, Some(at)) => at.saturating_add(1).min(last),
+            // (M6.1742: as many rows as presses.)
+            (Step::Before | Step::Above, Some(at)) => at.saturating_sub(times),
+            (_, Some(at)) => at.saturating_add(times).min(last),
             (_, None) => 0,
         };
         items.get(to).copied()
@@ -238,11 +267,13 @@ pub(crate) fn canvas_keys(response: &egui::Response) {
     hold_arrows(response);
     let pass = response.ctx.cumulative_pass_nr();
     let ctx = &response.ctx;
-    ctx.data_mut(|data| data.insert_temp(canvas_key(), (response.id, pass)));
+    let key = canvas_key(ctx);
+    ctx.data_mut(|data| data.insert_temp(key, (response.id, pass)));
 }
 
-fn canvas_key() -> egui::Id {
-    egui::Id::unique("disccraft panel canvas")
+/// (M6.1764: of the window. The keyboard is somewhere in each window, and the one drawn last hid the other's.)
+fn canvas_key(ctx: &Context) -> egui::Id {
+    egui::Id::unique("disccraft panel canvas").with(ctx.viewport_id())
 }
 
 /// The panel canvases drawn in the window's pass, the pass and where.
@@ -264,7 +295,8 @@ pub(crate) fn land_on_canvas(ctx: &Context, area: egui::Rect) -> bool {
         return false;
     };
     give_arrows(ctx, id);
-    ctx.data_mut(|data| data.insert_temp(canvas_key(), (id, pass)));
+    let key = canvas_key(ctx);
+    ctx.data_mut(|data| data.insert_temp(key, (id, pass)));
     true
 }
 
@@ -314,7 +346,8 @@ pub(crate) fn keyboard(ctx: &Context) -> Keyboard {
     let Some(focused) = ctx.memory(|memory| memory.focused()) else {
         return Keyboard::Free;
     };
-    let canvas = ctx.data(|data| data.get_temp::<(egui::Id, u64)>(canvas_key()));
+    let key = canvas_key(ctx);
+    let canvas = ctx.data(|data| data.get_temp::<(egui::Id, u64)>(key));
     if canvas.is_some_and(|(id, pass)| {
         id == focused && pass.saturating_add(1) >= ctx.cumulative_pass_nr()
     }) {
@@ -345,15 +378,17 @@ pub(crate) fn row_has_keys(ctx: &Context) -> bool {
     keyboard(ctx) == Keyboard::Row
 }
 
-/// The step of the first of `keys` pressed alone this pass (taken from the input: nothing behind uses it too).
-fn pressed_step(ctx: &Context, keys: &[(Key, Step)]) -> Option<Step> {
+/// The step of the first of `keys` pressed alone this pass (taken from the input: nothing behind uses it too), and how
+/// many times it was pressed (M6.1742: [`presses`]).
+fn pressed_step(ctx: &Context, keys: &[(Key, Step)]) -> Option<(Step, usize)> {
     ctx.input_mut(|input| {
         if !input.modifiers.is_none() {
             return None;
         }
-        keys.iter()
-            .find(|(key, _)| input.consume_key(Modifiers::NONE, *key))
-            .map(|(_, step)| *step)
+        keys.iter().find_map(|(key, step)| {
+            let times = presses(input, Modifiers::NONE, *key);
+            (times > 0).then_some((*step, times))
+        })
     })
 }
 
@@ -449,9 +484,24 @@ mod tests {
         assert_eq!(slide(&mut window, Key::End), Some(11));
         assert_eq!(slide(&mut window, Key::Home), Some(0));
 
-        // Another panel was pressed: the keys are its own.
+        // Another panel was pressed: the keys are its own (↓ is the viewer's alone). M6.1757: Page Down, → and End are not
+        // the Monitor's then either, as in Encore CS6 (docs/encore-behavior.md 9.163; M6.1749 had Page Down go to the next
+        // slide there and choose it in the viewer).
+        window.app.show_panel(Panel::Layers);
         window.app.active_panel = Some(Panel::Layers);
-        assert_eq!(slide(&mut window, Key::PageDown), Some(0));
+        let _ = window.settle();
+        assert!(window.app.panel_front(Panel::Layers));
+        assert!(window.app.panel_front(Panel::SlideshowViewer));
+        let show = crate::monitor_show::OnMonitor::Show(show);
+        let now = window.app.monitor_playhead(&window.ctx, show);
+        for key in [Key::ArrowDown, Key::PageDown, Key::ArrowRight, Key::End] {
+            assert_eq!(slide(&mut window, key), Some(0), "{key:?}");
+        }
+        let after = window.app.monitor_playhead(&window.ctx, show);
+        assert!(
+            (after - now).abs() < 1e-9,
+            "the Monitor's playhead: {now} {after}"
+        );
     }
 
     /// M6.1002: the arrows, Home and End go through the Project panel's list (its rows by name), and Shift+Ctrl+N makes
@@ -694,5 +744,189 @@ mod tests {
         assert_eq!(zoom(&window), Some(MonitorZoom::Percent(50)));
         let _ = press(&mut window, Key::Equals, command);
         assert_eq!(zoom(&window), Some(MonitorZoom::Percent(100)));
+    }
+
+    /// M6.1742: the keys of the slides and of the Project panel's rows pressed several times in one pass (quickly one after
+    /// another, which a busy window gets in one pass) go as far as pressed one by one. (Each went once.)
+    #[test]
+    fn the_keys_pressed_again_in_a_pass_choose_as_far() {
+        let mut window = Window::new();
+        let (show, assets) = pictures(&mut window);
+        window.app.select(Selection::Slideshow(show));
+        window.app.active_panel = Some(Panel::SlideshowViewer);
+        let _ = window.settle();
+        let slide = |window: &mut Window, key: Key, times: usize| {
+            let _ = window.press_times(key, Modifiers::NONE, times);
+            window.app.slide_focus.map(|(_, index)| index)
+        };
+        // (The first press without a slide chosen goes to the first.)
+        assert_eq!(slide(&mut window, Key::PageDown, 3), Some(2));
+        assert_eq!(slide(&mut window, Key::ArrowRight, 4), Some(6));
+        assert_eq!(slide(&mut window, Key::ArrowLeft, 2), Some(4));
+        assert_eq!(slide(&mut window, Key::PageUp, 9), Some(0));
+
+        window.app.select(Selection::Asset(assets[0]));
+        window.app.active_panel = Some(Panel::Project);
+        let _ = window.settle();
+        let _ = window.press_times(Key::ArrowDown, Modifiers::NONE, 2);
+        assert_eq!(window.app.selection, Selection::Asset(assets[2]));
+        let _ = window.press_times(Key::ArrowUp, Modifiers::NONE, 2);
+        assert_eq!(window.app.selection, Selection::Asset(assets[0]));
+    }
+
+    /// A timeline of video with chapters at 10, 20 and 30 s, and the menu that plays first with `buttons` buttons in a
+    /// column (at 100, 200, ... px), the first to the timeline's start and each other to the chapter after the one above,
+    /// shown in the Project Preview.
+    fn previewed_buttons(window: &mut Window, buttons: u64) {
+        let timeline = disccraft_project::TimelineId(window.timeline_with_video());
+        let project = &mut window.app.session.project;
+        for seconds in [10, 20, 30] {
+            let time = disccraft_project::Tick(seconds * SECOND);
+            project.add_chapter(timeline, time, None).unwrap();
+        }
+        let made = window.run("menu.create", json!({ "name": "Main" }));
+        let main = made["menu"].as_u64().unwrap();
+        let menus = &mut window.app.session.project.menus;
+        menus
+            .get_mut(&disccraft_project::MenuId(main))
+            .unwrap()
+            .buttons
+            .clear();
+        for chapter in 0..buttons {
+            let y = 100 * (chapter + 1);
+            let _ = window.run(
+                "menu.addButton",
+                json!({
+                    "menu": main,
+                    "label": "Go",
+                    "rect": { "x": 100, "y": y, "w": 200, "h": 40 },
+                    "target": { "timeline": timeline.0, "chapter": chapter },
+                }),
+            );
+        }
+        let project = &mut window.app.session.project;
+        project.settings.first_play = disccraft_project::Link::Menu {
+            id: disccraft_project::MenuId(main),
+            button: None,
+        };
+        window
+            .app
+            .select(Selection::Menu(disccraft_project::MenuId(main)));
+        window.app.open_project_preview(json!({}));
+        let _ = window.settle();
+    }
+
+    /// The button chosen on the menu that the preview shows.
+    fn chosen_button(window: &Window) -> Option<u8> {
+        window.app.preview.menu.as_ref().map(|menu| menu.button)
+    }
+
+    /// M6.1742: the preview's keys pressed several times in one pass go as far as pressed one by one: ↓ twice two buttons
+    /// down, Ctrl+→ twice two chapters on and Ctrl+← twice two back. (Each went once.)
+    #[test]
+    fn the_preview_keys_pressed_again_in_a_pass_go_as_far() {
+        let mut window = Window::new();
+        previewed_buttons(&mut window, 3);
+        let button = chosen_button;
+        let chapter = |window: &Window| window.app.preview.title.map(|(_, chapter)| chapter);
+        let (none, command) = (Modifiers::NONE, Modifiers::COMMAND);
+        assert_eq!(button(&window), Some(1));
+        let _ = window.press(Key::ArrowDown, none);
+        let one = button(&window);
+        let _ = window.press(Key::ArrowUp, none);
+        let _ = window.press_times(Key::ArrowDown, none, 2);
+        assert_eq!((one, button(&window)), (Some(2), Some(3)), "↓");
+        let _ = window.press(Key::Num1, none);
+        assert_eq!(chapter(&window), Some(1), "the timeline");
+        let _ = window.press_times(Key::ArrowRight, command, 2);
+        let on = chapter(&window);
+        let _ = window.press_times(Key::ArrowLeft, command, 2);
+        assert_eq!(
+            (on, chapter(&window)),
+            (Some(3), Some(1)),
+            "Ctrl+→ and Ctrl+←"
+        );
+    }
+
+    /// M6.1742: the arrow keys of the Monitor's remote, pressed several times in one pass, go as many buttons as pressed
+    /// one by one. (They went one.)
+    #[test]
+    fn the_monitors_remote_arrows_pressed_again_in_a_pass_go_as_far() {
+        let mut window = Window::new();
+        previewed_buttons(&mut window, 4);
+        // The Project Preview's window not drawn, the preview it opened is the Monitor's, and the keys the Monitor's
+        // remote's alone (the Monitor's arrows step no frames while it shows a preview).
+        window.app.project_preview = None;
+        window.app.show_panel(Panel::Monitor);
+        let _ = window.settle();
+        let none = Modifiers::NONE;
+        assert_eq!(chosen_button(&window), Some(1));
+        let _ = window.press_times(Key::ArrowDown, none, 3);
+        let down = chosen_button(&window);
+        let _ = window.press_times(Key::ArrowUp, none, 2);
+        assert_eq!((down, chosen_button(&window)), (Some(4), Some(2)));
+    }
+
+    /// M6.1747: with the Project Preview's window open and the Monitor shown, the remote's keys are the preview window's
+    /// alone: drawn inside the main window, ↓ goes one button down (it went two: the Monitor's greyed remote took it too);
+    /// as a window of its own, ↓ in the main window, the preview's behind it, moves no button (it went one down), and ↓ in
+    /// the preview's window goes one.
+    #[test]
+    fn the_remote_keys_are_the_preview_windows_alone() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+        let down = |pressed| egui::Event::Key {
+            key: Key::ArrowDown,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        // Drawn inside the main window.
+        let mut window = Window::new();
+        previewed_buttons(&mut window, 4);
+        window.app.show_panel(Panel::Monitor);
+        let _ = window.settle();
+        assert!(window.app.project_preview.is_some());
+        assert_eq!(chosen_button(&window), Some(1));
+        let _ = window.press(Key::ArrowDown, Modifiers::NONE);
+        assert_eq!(chosen_button(&window), Some(2), "inside the main window");
+        // A window of its own, which gets what is sent to it.
+        let mut window = Window::new();
+        let sent: Rc<RefCell<Vec<egui::Event>>> = Rc::default();
+        let to_it = Rc::clone(&sent);
+        window.ctx.set_embed_viewports(false);
+        egui::Context::set_immediate_viewport_renderer(move |ctx, viewport| {
+            let id = viewport.ids.this;
+            let events = if id == egui::ViewportId::from_hash_of(crate::project_preview::BAR_WINDOW)
+            {
+                std::mem::take(&mut *to_it.borrow_mut())
+            } else {
+                Vec::new()
+            };
+            let mut input = egui::RawInput {
+                viewport_id: id,
+                events,
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1280.0, 720.0),
+                )),
+                ..Default::default()
+            };
+            let _ = input.viewports.insert(id, egui::ViewportInfo::default());
+            let mut draw = viewport.viewport_ui_cb;
+            // (Nothing is painted: its textures go nowhere.)
+            ctx.run_ui(input, |ui| draw(ui)).textures_delta.clear();
+        });
+        previewed_buttons(&mut window, 4);
+        window.app.show_panel(Panel::Monitor);
+        let _ = window.settle();
+        assert!(window.app.project_preview.is_some());
+        assert_eq!(chosen_button(&window), Some(1));
+        let _ = window.press(Key::ArrowDown, Modifiers::NONE);
+        assert_eq!(chosen_button(&window), Some(1), "↓ in the main window");
+        sent.borrow_mut().extend([down(true), down(false)]);
+        let _ = window.settle();
+        assert_eq!(chosen_button(&window), Some(2), "↓ in the preview's window");
     }
 }

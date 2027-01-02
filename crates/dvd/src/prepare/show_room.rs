@@ -10,7 +10,7 @@
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 
-use disccraft_project::{BdVideo, DiscKind, Project, Slideshow};
+use disccraft_project::{BdVideo, Project, Slideshow};
 use disccraft_transcode::hd::{HdCodec, HdOptions};
 use disccraft_transcode::slideshow::{ShowRoom, show_room, show_room_hd};
 
@@ -80,28 +80,14 @@ pub(super) fn sd_shows_less(project: &Project, budget: &Budget) -> i64 {
         let slides = slideshow_inputs(project, show).ok()?;
         show_room(&slides, show_transition(show), (&options, fields)).ok()
     };
-    let dvd = project.settings.kind == DiscKind::Dvd;
-    shows_less(project, f64::from(rate) / 8.0, &|show| {
-        let room = room(show);
-        let (video, made) = match made(show) {
-            Some(bytes) => (bytes, true),
-            None => (room.map(|room| room.most_bytes(rate))?, false),
-        };
-        // (On a DVD, a pack of each group: [`GROUP_PACK`].)
-        let packs = match (dvd, room) {
-            (true, Some(room)) => room.groups.saturating_add(room.black_groups),
-            _ => 0,
-        };
-        Some((video.saturating_add(packs.saturating_mul(GROUP_PACK)), made))
+    // (M6.1658 counted a pack more for each group of a DVD's show, for what the last packs of its VOBU leave empty: the
+    // multiplexing counts that of each VOBU since M6.1703, [`super::mux_bytes`]. A show of a slide of 5 seconds and 55 of
+    // black, 101 groups, had come out 112,798 bytes larger than its streams were counted with it.)
+    shows_less(project, f64::from(rate) / 8.0, &|show| match made(show) {
+        Some(bytes) => Some((bytes, true)),
+        None => Some((room(show)?.most_bytes(rate), false)),
     })
 }
-
-/// M6.1658: what a DVD's show takes beside its streams in each group of pictures, more than the estimate's multiplexing
-/// counts ([`super::mux_bytes`], which counts full packs): a pack, for the last video and sound packs of the group's VOBU,
-/// which are filled only in part. Of small pictures it was seen: a show of a slide of 5 seconds and 55 of black (101
-/// groups, a VOBU each) came out 112,798 bytes larger than its streams were counted with it, of 60 seconds of 6 slides of
-/// a test pattern (102 groups) 47,338 bytes.
-const GROUP_PACK: u64 = 2048;
 
 /// The bytes of video the estimate counts less for the slideshows of a Blu-ray whose titles are encoded (HD, or SD as
 /// H.264) than `hd`'s target rate gives their seconds, as the budget counts them (with what the encoder makes more of it,

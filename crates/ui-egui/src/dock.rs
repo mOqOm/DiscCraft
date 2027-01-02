@@ -224,6 +224,7 @@ impl DiscCraftApp {
             actions: Vec::new(),
             maximize: None,
             windows: Vec::new(),
+            in_windows: Vec::new(),
         };
         let mut area = DockArea::new(
             tl!("Panels"),
@@ -298,6 +299,7 @@ impl DiscCraftApp {
             actions: Vec::new(),
             maximize: None,
             windows: Vec::new(),
+            in_windows: Vec::new(),
         };
         for (panel, bar) in bars {
             // M6.1308: the Tools panel's strip has none, as in Encore.
@@ -1058,6 +1060,8 @@ struct DiscContent<'a> {
     maximize: Option<Panel>,
     /// このパスで中身を描いた、パネルの OS の窓（M9.55）。
     windows: Vec<egui::ViewportId>,
+    /// M6.1764: the panels this pass drew in such windows.
+    in_windows: Vec<Panel>,
 }
 
 impl DiscContent<'_> {
@@ -1078,6 +1082,8 @@ impl DiscContent<'_> {
         crate::framework::give_back_escape(ui.ctx());
         crate::list_keys::begin_pass(ui.ctx());
         let ctx = ui.ctx().clone();
+        // M6.1764: and the tools' keys and the workspaces' (they did nothing here).
+        self.app.tool_keys(&ctx);
         if !self.app.modal_open {
             let pasted = crate::actions::pasted_text(&ctx);
             let pressed = crate::actions::pressed_actions(&ctx);
@@ -1085,6 +1091,7 @@ impl DiscContent<'_> {
                 self.app.pasted_text = pasted;
             }
             self.app.queued_actions.extend(pressed);
+            self.app.workspace_keys(&ctx);
         }
         let window = ctx.viewport_id();
         if let Some((panel, at)) = crate::framework::take_tab_menu(&ctx, window)
@@ -1093,6 +1100,22 @@ impl DiscContent<'_> {
             self.app.tab_menu = Some((window, panel, at, true));
         }
         self.tab_menu(ui);
+    }
+
+    /// M6.1764: whether each panel in front in `panel`'s window (a window of its own) was drawn in this pass.
+    fn drew_last_of_window(&self, panel: Panel) -> bool {
+        let layout = self.app.dock.layout();
+        let window = layout
+            .floating
+            .iter()
+            .find(|window| window.contains(&panel));
+        window.is_none_or(|window| {
+            window
+                .groups()
+                .iter()
+                .filter_map(|group| group.panels.get(group.active))
+                .all(|front| self.in_windows.contains(front))
+        })
     }
 
     /// タブの右クリックのメニュー（`WindowInputs` が取った右クリックで開く）: そのパネルのパネルのメニューと同じ
@@ -1274,6 +1297,12 @@ impl DockPanels<Panel> for DiscContent<'_> {
         if window != egui::ViewportId::ROOT {
             // M6.1186: a panel in a window of its own marks the keyboard there (the main window does so last).
             crate::accessible::mark_focus(ui.ctx());
+            // M6.1764: the Monitor's keys pressed there, after the panels of the window (theirs come first), as in the
+            // main window: that reads only its own input, so they did nothing here.
+            self.in_windows.push(*panel);
+            if self.drew_last_of_window(*panel) {
+                self.app.step_frames_by_keys(ui.ctx());
+            }
         }
         // 中身は枠いっぱい: フローティングにしたパネルも枠の大きさになる。
         ui.allocate_rect(rect, Sense::hover());
@@ -1672,6 +1701,7 @@ mod tests {
             actions: Vec::new(),
             maximize: None,
             windows: Vec::new(),
+            in_windows: Vec::new(),
         };
         let button = egui::Rect::from_min_size(egui::pos2(900.0, 10.0), egui::vec2(18.0, 16.0));
         assert_eq!(

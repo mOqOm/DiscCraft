@@ -347,6 +347,22 @@ pub(crate) fn built_black_bytes(
     after.saturating_add(super::gap_black_bytes(project, timeline, counted))
 }
 
+/// M6.1703: the GOPs of the black [`built_black_bytes`] counts ([`super::black_gops`]: each a VOBU of a DVD, or part of
+/// one).
+pub(crate) fn built_black_gops(project: &Project, timeline: &Timeline) -> u64 {
+    if crate::encodes_title(project, timeline) {
+        return 0;
+    }
+    let standard = project.settings.standard;
+    if let Some((frames, chapters)) = black_for_sound(project, timeline) {
+        return super::black_gops((frames, &chapters), standard);
+    }
+    let after = black_after(project, timeline).map_or(0, |(_, frames, chapters)| {
+        super::black_gops((frames, &chapters), standard)
+    });
+    after.saturating_add(super::gap_black_gops(project, timeline))
+}
+
 /// M6.1647: the black video files a build of `project` makes in `cache_dir` for its timelines of sound alone and after their
 /// videos (in the disc's shape), by their names, with their bytes ([`black_bytes`]). M6.1650: none for a title the Blu-ray
 /// build encodes (it was given one of sound alone, and made its own black in the title's coding).

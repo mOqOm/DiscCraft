@@ -581,8 +581,11 @@ impl DiscCraftApp {
             .chain(texts.map(|(index, rect)| (LayerRow::Text(index), rect)))
             .chain(buttons.map(|(index, rect)| (LayerRow::Button(index), rect)));
         let mut pressed = None;
+        // M6.1702: a button of a locked button set of the menu's PSD is locked too.
+        let held = self.locked_psd_buttons(menu);
         for (number, (row, rect)) in objects.enumerate() {
             let (hidden, locked, _) = layer_state(menu, row);
+            let locked = locked || matches!(row, LayerRow::Button(index) if held.contains(&index));
             if hidden {
                 continue;
             }
@@ -742,6 +745,11 @@ enum PsdClick {
     ShowButton((usize, usize)),
     /// The eye of a layer that is no button set nor page (M6.1261): the layer's id, and whether it is to be hidden.
     LayerEye(u32, bool),
+    /// M6.1702: the lock of a layer or group (no `(=n)` layer in a button set): the layer's id, and whether it is to be
+    /// locked, as Encore's lock column flips it (docs/encore-behavior.md 9.159).
+    LayerLock(u32, bool),
+    /// M6.1702: a locked layer, or one in a locked group: nothing is chosen, as in Encore.
+    Held,
     /// M6.1331: with the direct selection tool, a layer that is no group: choose it (adding it to the chosen layers, or
     /// taking it away), as Encore's Direct Selection does, with the button over the set it is in.
     Layer(u32, bool),
@@ -772,6 +780,85 @@ impl DiscCraftApp {
         let mut named = tree.as_ref().clone();
         name_replacement_layers(&mut named, &replacements);
         Some((path, std::sync::Arc::new(named)))
+    }
+
+    /// M6.1702: the buttons of `menu` whose button set of its PSD is locked (as the menu sets the locks, else as the PSD
+    /// has them): Encore's Selection tool does not pick them, nor does Select All, though the Menus panel chooses them
+    /// (docs/encore-behavior.md 9.159). M6.1706 (9.160): a locked group around the set, a `(#)` page, does not count.
+    /// Empty for a menu not made from a PSD, or one that cannot be read.
+    pub(crate) fn locked_psd_buttons(&self, menu: &Menu) -> Vec<usize> {
+        let project = &self.session.project;
+        let Some(path) = menu
+            .background
+            .document()
+            .and_then(|asset| project.assets.get(&asset))
+            .map(|asset| asset.path.as_str())
+            .filter(|path| path.to_ascii_lowercase().ends_with(".psd"))
+        else {
+            return Vec::new();
+        };
+        let Some(tree) = kept_psd_tree_with(path, &disccraft_menu::layer_sets(menu)) else {
+            return Vec::new();
+        };
+        let page = menu
+            .psd_page
+            .filter(|page| *page != disccraft_project::NO_PSD_PAGE)
+            .map_or(0, usize::from);
+        let mut sets = Vec::new();
+        locked_sets(menu, &tree, (page, false), &mut sets);
+        if sets.is_empty() {
+            return Vec::new();
+        }
+        let owners = disccraft_menu::psd_set_owners(project, menu, page);
+        sets.iter()
+            .filter_map(|number| match owners.get(*number) {
+                Some(PsdSetOwner::Button(index)) => Some(*index),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// M6.1702: lets go of the layers of the PSD of `menu` chosen with the Direct Selection tool that are locked now, as
+    /// the tool does not pick a locked layer, and of the buttons over the sets only they are in; what else is chosen stays.
+    /// M6.1707: on every pass ([`DiscCraftApp::validate_selection`]), however they were locked (Edit ▸ Redo of a lock,
+    /// Edit ▸ Undo of an unlock, a lock the control channel set, a PSD taken in again with its own locks): only a click on
+    /// a lock in the Layers panel let go of them, and the arrow keys, a drag and Object ▸ Align or Distribute of all that
+    /// was chosen then moved the texts, images and buttons chosen with them and not the layers, which the engine refuses.
+    /// Locked as the engine refuses to move them: the locked bottom layer (the Layers panel's row chooses it) stays.
+    pub(crate) fn let_go_of_locked_psd_layers(&mut self, menu: MenuId) {
+        let chosen = self.chosen_psd_layers(menu);
+        if chosen.is_empty() {
+            return;
+        }
+        let Some(found) = self.session.project.menu(menu) else {
+            return;
+        };
+        let Some(boxes) = crate::psd_layer_tool::layer_boxes(&self.session.project, found) else {
+            return;
+        };
+        let locked = |id: u32| {
+            boxes.find(id).is_some_and(|layer| {
+                !disccraft_menu::psd_bottom_locked(found, layer)
+                    && disccraft_menu::psd_locks_lock(found, &layer.locks)
+            })
+        };
+        if !chosen.iter().any(|id| locked(*id)) {
+            return;
+        }
+        let set_of = |id: u32| boxes.find(id).and_then(|layer| layer.set);
+        let (gone, kept): (Vec<u32>, Vec<u32>) = chosen.iter().partition(|id| locked(**id));
+        let kept_sets: Vec<u32> = kept.iter().filter_map(|id| set_of(*id)).collect();
+        let gone_sets: Vec<u32> = (gone.iter())
+            .filter_map(|id| set_of(*id))
+            .filter(|set| !kept_sets.contains(set))
+            .collect();
+        let gone_buttons: Vec<usize> = (found.buttons.iter().enumerate())
+            .filter(|(_, button)| button.psd_layer.is_some_and(|set| gone_sets.contains(&set)))
+            .map(|(index, _)| index)
+            .collect();
+        self.selected_buttons
+            .retain(|index| !gone_buttons.contains(index));
+        self.selected_psd_layers = kept;
     }
 
     /// The Layers panel of a menu made from a PSD (M10.47): what DiscCraft added to the page in the viewer (its texts,
@@ -854,6 +941,7 @@ impl DiscCraftApp {
                 id: None,
                 name: BACKGROUND.to_owned(),
                 visible: true,
+                locked: false,
                 group: false,
                 page: None,
                 button: None,
@@ -939,6 +1027,10 @@ impl DiscCraftApp {
             // M6.1261: the eye of a layer that is no button set nor page is the menu's own, as in Encore, where a
             // button's highlight (a `(=n)` layer in its set) has none either.
             let highlight = node.is_highlight() && psd_owning_button(tree, &row.path).is_some();
+            // M6.1702: the PSD's lock of a layer or group, as the menu sets it (Encore's lock column: none on a
+            // button's highlight, nor on the layers of a locked group, which are locked with it).
+            let psd_locked = !highlight && background.is_none() && node_locked(&menu, node);
+            let held = psd_locked || in_locked_group(&menu, tree, &row.path);
             let eye = PsdEye {
                 visible: node
                     .id
@@ -948,13 +1040,20 @@ impl DiscCraftApp {
                     .id
                     .filter(|_| node.button.is_none() && node.page.is_none() && !highlight),
                 locked: background.is_some(),
+                psd_locked,
+                locks: node.id.filter(|_| !highlight && background.is_none()),
+                held,
             };
             let direct = self.tool == crate::menu_text::Tool::DirectSelection;
-            let choice = psd_row_choice(tree, &row.path, node, direct);
+            let choice = if held {
+                PsdClick::Held
+            } else {
+                psd_row_choice(tree, &row.path, node, direct)
+            };
             let chosen = node
                 .id
                 .is_some_and(|id| !node.group && self.chosen_psd_layers(viewed).contains(&id));
-            keyed.push(PsdKeyRow::Tree(choice, node.button));
+            keyed.push(PsdKeyRow::Tree(choice, node.button.filter(|_| !held)));
             if let Some(click) = self.psd_row(
                 ui,
                 &mut keys,
@@ -1070,6 +1169,21 @@ impl DiscCraftApp {
                     self.choose_psd_layers(&found, &boxes, picked);
                 }
             }
+            mark @ (PsdClick::LayerEye(..) | PsdClick::LayerLock(..)) => {
+                self.psd_layer_mark(viewed, &mark);
+            }
+            PsdClick::Held => {}
+            PsdClick::Menu => {
+                self.select(Selection::Menu(viewed));
+                self.show_panel(Panel::MenuViewer);
+            }
+        }
+    }
+
+    /// A click on the eye of a layer of the PSD of the menu `viewed` in its Layers panel, or (M6.1702) on its lock:
+    /// shows or hides it, locks or unlocks it on that menu, and says so in the status bar.
+    fn psd_layer_mark(&mut self, viewed: MenuId, mark: &PsdClick) {
+        match *mark {
             PsdClick::LayerEye(layer, hide) => {
                 let params = json!({"menu": viewed.0, "layer": layer, "hidden": hide});
                 if self.run_command("menu.setPsdLayerHidden", params).is_some() {
@@ -1079,10 +1193,17 @@ impl DiscCraftApp {
                     );
                 }
             }
-            PsdClick::Menu => {
-                self.select(Selection::Menu(viewed));
-                self.show_panel(Panel::MenuViewer);
+            PsdClick::LayerLock(layer, lock) => {
+                let params = json!({"menu": viewed.0, "layer": layer, "locked": lock});
+                if self.run_command("menu.setPsdLayerLocked", params).is_some() {
+                    self.status = tlf!(
+                        "Layer {state}",
+                        state = if lock { tl!("locked") } else { tl!("unlocked") }
+                    );
+                    self.let_go_of_locked_psd_layers(viewed);
+                }
             }
+            _ => {}
         }
     }
 
@@ -1149,6 +1270,11 @@ impl DiscCraftApp {
         if eye_state.locked {
             // M6.1305: Encore's lock on the background's layer, which cannot be taken off.
             glyph(lock, Icon::Lock, faint);
+        } else if eye_state.psd_locked {
+            // M6.1702: the PSD's lock, or the menu's, which a click takes off (faint on a layer without an id, whose
+            // lock no menu sets).
+            let flips = eye_state.locks.is_some();
+            glyph(lock, Icon::Lock, if flips { color } else { faint });
         }
         if node.button.is_some() {
             let mark = Rect::from_center_size(mark.center(), EYE_MARK);
@@ -1184,7 +1310,11 @@ impl DiscCraftApp {
         let response = paint_name(ui, response, icon_rect.max.x, &node.name, tint).item(|| {
             let marks = joined(
                 if hidden { tl!("hidden") } else { "" },
-                if eye_state.locked { tl!("locked") } else { "" },
+                if eye_state.locked || eye_state.psd_locked {
+                    tl!("locked")
+                } else {
+                    ""
+                },
             );
             let chosen = selected || shown;
             Item::branch(
@@ -1203,12 +1333,22 @@ impl DiscCraftApp {
         if !response.clicked() {
             return None;
         }
+        // M6.1702: a click on the lock locks or unlocks the layer (Encore's lock column, both ways).
+        if let Some(layer) = eye_state.locks
+            && pressed_on(&response, lock)
+        {
+            return Some(PsdClick::LayerLock(layer, !eye_state.psd_locked));
+        }
         if let Some(button) = node.button {
             if pressed_on(&response, eye) {
                 // M6.1277: a click on a set's eye changes nothing, nor chooses the button, as in Encore; a button hidden
                 // by it before shows again.
                 let hidden = state.is_some_and(|(hidden, _)| hidden);
                 return hidden.then_some(PsdClick::ShowButton(button));
+            }
+            // M6.1702: a locked set (or one in a locked group) chooses nothing.
+            if eye_state.held {
+                return None;
             }
             let add = ui.input(|i| i.modifiers.shift || i.modifiers.command);
             return Some(PsdClick::Button(button, add));
@@ -1220,6 +1360,11 @@ impl DiscCraftApp {
         }
         if let Some(page) = node.page {
             return Some(PsdClick::ShowPage(page));
+        }
+        // M6.1702: a locked layer (or one in a locked group) chooses nothing, as in Encore (docs/encore-behavior.md
+        // 9.158, 9.159).
+        if eye_state.held {
+            return None;
         }
         if let Some(id) = node
             .id
@@ -1256,14 +1401,77 @@ pub(crate) fn psd_eye_at(name: egui::Pos2, depth: usize) -> egui::Pos2 {
     pos2(name.x - before_name + COLUMN * 0.5, name.y)
 }
 
+/// M6.1702: where the lock of a row of a PSD's layer tree is, as [`psd_eye_at`] the eye (for the tests).
+#[cfg(test)]
+pub(crate) fn psd_lock_at(name: egui::Pos2, depth: usize) -> egui::Pos2 {
+    let eye = psd_eye_at(name, depth);
+    pos2(eye.x + COLUMN, eye.y)
+}
+
 /// The eye of a row of a PSD's layer tree (M6.1261): whether the menu shows the layer (its own eye, or the PSD's), and
 /// the layer's id when a click flips it (a layer that is no button set nor page, and has an id). M6.1305: and whether
-/// the row shows a lock ([`psd_background`]).
+/// the row shows the background's lock ([`psd_background`]). M6.1702: whether it shows the PSD's lock as the menu sets
+/// it ([`node_locked`]), the layer's id when a click on the lock flips it, and whether a click on the row chooses
+/// nothing (the layer, or a group it is in, locked).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct PsdEye {
     visible: bool,
     flips: Option<u32>,
     locked: bool,
+    psd_locked: bool,
+    locks: Option<u32>,
+    held: bool,
+}
+
+/// M6.1702: whether `menu` locks the layer `node` of its PSD: as it sets the lock ([`Menu::psd_layer_lock`]), else as
+/// the PSD has it (Encore's lock column, docs/encore-behavior.md 9.159).
+pub(crate) fn node_locked(menu: &Menu, node: &PsdTreeNode) -> bool {
+    node.id
+        .and_then(|id| menu.psd_layer_lock(id))
+        .unwrap_or(node.locked)
+}
+
+/// M6.1702: whether the row at `path` of `tree` is in a group `menu` locks ([`node_locked`]): its layers are locked with
+/// it, as Encore's Direct Selection picks none (docs/encore-behavior.md 9.159), though they show no lock. M6.1706
+/// (9.160): a button set, and a layer in one, only by the set's lock: a locked `(#)` page locks its other layers, while
+/// Encore picks its sets and their layers all the same.
+fn in_locked_group(menu: &Menu, tree: &[PsdTreeNode], path: &[usize]) -> bool {
+    if psd_node(tree, path).is_some_and(|node| node.button.is_some()) {
+        return false;
+    }
+    for length in (1..path.len()).rev() {
+        let Some(outer) = path.get(..length).and_then(|outer| psd_node(tree, outer)) else {
+            continue;
+        };
+        if node_locked(menu, outer) {
+            return true;
+        }
+        if outer.button.is_some() {
+            return false;
+        }
+    }
+    false
+}
+
+/// M6.1702: the numbers of the button sets of page `page` (0: the top level's) among `nodes` that `menu` locks, or that
+/// are in a group it locks (`held`: `nodes` are in one), onto `out`. M6.1706 (docs/encore-behavior.md 9.160): a set by
+/// its own lock only (Encore picks the sets of a locked `(#)` page).
+fn locked_sets(
+    menu: &Menu,
+    nodes: &[PsdTreeNode],
+    (page, held): (usize, bool),
+    out: &mut Vec<usize>,
+) {
+    for node in nodes {
+        let locked = (held && node.button.is_none()) || node_locked(menu, node);
+        if locked
+            && let Some((found, number)) = node.button
+            && found == page
+        {
+            out.push(number);
+        }
+        locked_sets(menu, &node.children, (page, locked), out);
+    }
 }
 
 /// M6.1305: how Encore's Layers panel shows the bottom layer of a menu's PSD (docs/encore-behavior.md 9.18): the
@@ -1541,6 +1749,7 @@ mod tests {
             id: None,
             name: name.to_owned(),
             visible: true,
+            locked: false,
             group: !children.is_empty(),
             page: None,
             button: None,

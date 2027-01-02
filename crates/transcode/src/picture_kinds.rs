@@ -537,16 +537,35 @@ fn look(path: &Path) -> Option<Found> {
     }
 }
 
-/// [`look`], with what it finds remembered.
+/// [`look`], with what it finds remembered. M6.1779: unless the file changed meanwhile ([`crate::media_cache::Before`]: a
+/// recording still being written).
 pub(crate) fn look_and_remember(path: &Path) -> (Vec<(f64, f64)>, Arc<LongGroups>) {
+    let before = crate::media_cache::Before::of(path);
     let (parts, long) = look(path).unwrap_or_default();
-    crate::media_cache::remember(FACT, path, &text(&parts));
+    if !before.still(path) {
+        return (parts, Arc::new(long));
+    }
+    crate::media_cache::remember(fact_of(path), path, &text(&parts));
     (parts, long_groups::remember(path, long))
 }
 
 /// The remembered fact where a file's pictures are of another kind. (M6.1503: "2", every key picture of an MP4 or Matroska
 /// file looked at: one looked at before is looked at again.)
 const FACT: &str = "other pictures 2";
+
+/// M6.1772: that of a program or transport stream: what the versions before remembered of one was what some of its key
+/// pictures said (in each run with the media cache, the reading of its index saw nothing: [`crate::kinds_seen`]). It is
+/// looked at again, once ([`crate::ts_index::kinds_seen`] reads the file through for it).
+const STREAM_FACT: &str = "other pictures 3";
+
+/// The fact of `path`'s: [`STREAM_FACT`] or [`FACT`].
+fn fact_of(path: &Path) -> &'static str {
+    if crate::ts_probe::looks_like_ts(path) || crate::ts_probe::looks_like_ps(path) {
+        STREAM_FACT
+    } else {
+        FACT
+    }
+}
 
 /// M6.1503: whether what [`look`] finds of `path`, which is not known, is not waited for by this thread ([`crate::NoWait`]:
 /// the window's): it is looked for on a thread of its own then ([`look_at_kinds`]), and [`crate::not_waited`] counts it. Its
@@ -566,10 +585,12 @@ pub(crate) fn not_waited_for(path: &Path) -> bool {
 /// stream's is found as its GOPs are read ([`crate::read_groups_ahead`]).
 #[must_use]
 pub fn look_at_kinds(path: &Path) -> bool {
-    if crate::media_cache::fact(FACT, path).is_some() || crate::mpeg2_groups::is_elementary(path) {
+    if crate::media_cache::fact(fact_of(path), path).is_some()
+        || crate::mpeg2_groups::is_elementary(path)
+    {
         return false;
     }
-    crate::media_cache::find_fact(path, FACT, |path| {
+    crate::media_cache::find_fact(path, fact_of(path), |path| {
         let _ = look_and_remember(path);
     })
 }
@@ -577,13 +598,13 @@ pub fn look_at_kinds(path: &Path) -> bool {
 /// M6.1503: whether the video of `path` is being looked at ([`look_at_kinds`]).
 #[must_use]
 pub fn looking_at_kinds(path: &Path) -> bool {
-    crate::media_cache::finding(path, FACT)
+    crate::media_cache::finding(path, fact_of(path))
 }
 
 /// M6.1503: whether that of any file is ([`looking_at_kinds`]): the window looks again shortly.
 #[must_use]
 pub fn looking_at_any_kinds() -> bool {
-    crate::media_cache::finding_any(FACT)
+    crate::media_cache::finding_any(FACT) || crate::media_cache::finding_any(STREAM_FACT)
 }
 
 /// `parts` as a fact's text, and back.
@@ -632,11 +653,13 @@ pub fn other_kinds(path: &Path) -> Arc<[(f64, f64)]> {
         .flatten();
     let parts = match groups {
         Some(groups) => Arc::clone(&groups.others),
-        None => match crate::media_cache::fact(FACT, path).and_then(|text| parts_in(&text)) {
-            Some(remembered) => Arc::from(remembered),
-            None if not_waited_for(path) => return Arc::from([]),
-            None => Arc::from(look_and_remember(path).0),
-        },
+        None => {
+            match crate::media_cache::fact(fact_of(path), path).and_then(|text| parts_in(&text)) {
+                Some(remembered) => Arc::from(remembered),
+                None if not_waited_for(path) => return Arc::from([]),
+                None => Arc::from(look_and_remember(path).0),
+            }
+        }
     };
     if let Ok(mut known) = KNOWN.lock() {
         let _ = known

@@ -525,7 +525,8 @@ A video compression method. DVD video is MPEG-2 (a DVD also takes MPEG-1), and o
 *多重化*
 
 Combining video, audio, and subtitles into a single continuous data stream for the disc. This is part of the build
-process, and the disc usage calculation includes the overhead added by multiplexing (about 2% on a DVD).
+process, and the disc usage calculation includes the overhead added by multiplexing (about 2 to 7% on a DVD, more at
+lower bit rates).
 
 → [14.3 Disc Info](14-build.md#143-disc-info) · Related: [Build](#build)
 

@@ -35,6 +35,7 @@ mod demux;
 mod demux_mkv;
 mod demux_mp4;
 mod dts_track;
+mod mended_ac3;
 pub use dts_track::{DtsTrack, disc_dts, of_track as dts_of_track};
 mod film_pace;
 mod for_image;
@@ -42,9 +43,12 @@ pub use for_image::VobsForImage;
 mod h264_cut;
 mod h264_open;
 mod kept_hrd;
-pub use kept_hrd::{H264Misfit, h264_misfit, hrd_rewritten};
+pub use kept_hrd::{H264Misfit, h264_mended, h264_misfit, hrd_rewritten};
 #[doc(hidden)]
-pub use kept_hrd::{forget_h264_looks_for_tests, h264_looks_for_tests, slow_h264_looks_for_tests};
+pub use kept_hrd::{
+    forget_h264_looks_for_tests, h264_looks_for_tests, h264_mend_reads_for_tests,
+    h264_mends_for_tests, slow_h264_looks_for_tests, slow_h264_mends_for_tests,
+};
 mod join_pictures;
 pub mod sei_times;
 pub use join_pictures::{PicturePart, join_pictures};
@@ -61,7 +65,7 @@ pub use vobsub::vobsub_streams;
 mod prepare;
 mod project_look;
 mod read_again;
-pub use project_look::{ProjectLook, clip_walks};
+pub use project_look::{ProjectLook, asset_walks, clip_walks};
 pub use read_again::{CHANGED, FileStamp, GONE, ReadAgain, Watched};
 mod preview;
 mod sup;
@@ -74,6 +78,13 @@ pub use demux::{
     mpeg2_fits_bd, narrow_h264_width, narrow_mpeg2_width, video_fits_bd,
 };
 pub use demux_mkv::H264Samples;
+#[doc(hidden)]
+pub use demux_mkv::{
+    fail_matroska_reads_for_tests, matroska_read_throughs, matroska_reads_for_tests,
+    slow_matroska_reads_for_tests,
+};
+/// M6.1769: the form of a Dolby Digital stream (its channels, rate and sampling rate) an [`Ac3Change`] tells.
+pub use disccraft_transcode::Ac3Form;
 pub use disccraft_transcode::OneLook;
 pub use h264_cut::{
     CutPoints, Encoded, TrimmedClip, TrimmedPassthrough, bd_cut_points, cut_index_dir,
@@ -81,6 +92,13 @@ pub use h264_cut::{
 pub use h264_open::{fits_a_buffer, fits_the_buffer};
 /// M6.1658: the cache the estimates look for rendered slideshows in.
 pub use prepare::ShowsIn;
+/// M6.1694: for the tests of that alone.
+#[doc(hidden)]
+pub use prepare::UncountedFileSystem;
+/// M6.1712: the rate of an SD Blu-ray's title of another format.
+pub use prepare::hd_on_sd_title_bitrate;
+/// M6.1769: where the Dolby Digital of a file changes its form in what a disc plays of it.
+pub use prepare::{Ac3Change, DamagedSound, ac3_change, damaged_sound};
 pub use prepare::{
     BdLongGop, BdMisfit, ClipOverRoom, DvdMisfit, Estimate, HdBudget, LAYER0_MAX_SECTORS,
     LayerEstimate, LongGop, OverRoom, PaceMisfit, PlayedIn, TimelineRate, TooMuchSound,
@@ -88,12 +106,12 @@ pub use prepare::{
     bd_big_buffer_in, bd_long_gops, bd_misfit, bd_mpeg2_long_gop, bd_player_misfit,
     bd_player_misfit_in, bd_player_misfits, chosen_field_order, clips_over_room,
     container_gop_starts, dvd_mismatch, encode_hd_slideshow, estimate, file_still_looked_at,
-    frames_anew, hd_budget, hd_default_kbps, hd_menu_kbps, hd_slideshow_rendered, is_put_on_time,
-    is_too_much_sound, long_gop_cuts, long_gops, made_fields, mux_bytes, pace_misfits,
-    plays_other_kinds, rooms_too_small, sound_frames_at, sound_made_bytes, sound_only_frames,
-    sound_only_seconds, still_looked_at, taken_out_bytes, timeline_rates, title_room_kbps,
-    too_much_sound, transcode_status, transcoded_video, video_fits_as_is, video_fits_bluray_as,
-    video_fits_bluray_but_for_kinds, video_fits_disc, with_black_for_sound,
+    frames_anew, hd_budget, hd_budgets, hd_default_kbps, hd_menu_kbps, hd_slideshow_rendered,
+    is_put_on_time, is_too_much_sound, long_gop_cuts, long_gops, made_fields, mux_bytes,
+    pace_misfits, plays_other_kinds, rooms_too_small, sound_frames_at, sound_made_bytes,
+    sound_only_frames, sound_only_seconds, still_looked_at, taken_out_bytes, timeline_rates,
+    title_room_kbps, too_much_sound, transcode_status, transcoded_video, video_fits_as_is,
+    video_fits_bluray_as, video_fits_bluray_but_for_kinds, video_fits_disc, with_black_for_sound,
 };
 pub use prepare::{
     CHAPTER_TAIL_FRAMES, audio_clip_end_frame, black_after_video, built_black_seconds,
@@ -144,11 +162,16 @@ pub use disccraft_transcode::close_media_in;
 /// M6.1563: lets the readers of the files converted since the last time go, with the pictures they decoded ahead: see
 /// `disccraft_transcode::let_go_of_converted_pictures`.
 pub use disccraft_transcode::let_go_of_converted_pictures;
+/// M6.1394: works out on a thread of its own how long the sound of a video plays (whether it plays on after its
+/// pictures), and tells whether that is being worked out. M6.1725: the control channel waits for it before a command
+/// marks a file so.
+pub use disccraft_transcode::look_at_sound_end;
 /// M6.1416: whether a media file is open (its length known), opening it on a thread of its own, and whether it is still
 /// being opened so. M6.1660: what the window asks of a file's headers, asked ahead of it on a thread of its own, and whether
 /// it is open as media.
 pub use disccraft_transcode::{
-    Ahead, ask_ahead, asked_ahead, asking_ahead, media_open, probe_ready, warm, warming,
+    Ahead, ask_ahead, asked_ahead, asked_count, asking_ahead, media_open, probe_ready,
+    wait_for_asked, warm, warming,
 };
 /// M6.1367: a thread that does not wait for what is worked out of media files on threads of their own (the window's), and
 /// whether an MPEG-2 video's GOPs are being read. M6.1399: an edit put off while they are, and those it found unread.
@@ -473,7 +496,7 @@ pub use prepare::slide_motion;
 pub use prepare::transition_kind as slide_transition;
 /// M6.1286: the renderer's options of a transition, which the preview draws with as the build does.
 pub use prepare::transition_options as slide_transition_options;
-pub use prepare::{revert_transcodes, undecodable_videos, with_clip_sounds};
+pub use prepare::{revert_transcodes, revert_transcodes_of, undecodable_videos, with_clip_sounds};
 pub use prepare::{show_black, shown_black, viewed_slideshow};
 
 /// File ▸ Render ▸ Slideshow: transcodes the slideshows (`only`: one of them) into `cache_dir`, at the rate the
@@ -1273,7 +1296,9 @@ pub(crate) fn load_slideshow_title(
     standard: VideoStandard,
     prepared: &prepare::PreparedTitle,
 ) -> Result<source::LoadedTitle, DvdError> {
-    let (video, video_data) = source::load_video(&prepared.video_path)?;
+    let video_path = &prepared.video_path;
+    let (video, video_data) =
+        source::load_video(video_path, source::input_bytes(project, video_path))?;
 
     validate_video(&video, standard)?;
     let first_pts = first_pts(&video)?;
@@ -1288,7 +1313,7 @@ pub(crate) fn load_slideshow_title(
         soundtrack,
         first_pts,
         source::audio_language(project),
-        project.settings.kind,
+        project,
     )?];
 
     // Encore's "Create Subtitle": the name of each slide that asks for it, shown while the slide is up.

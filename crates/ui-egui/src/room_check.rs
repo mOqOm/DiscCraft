@@ -34,9 +34,14 @@ impl DiscCraftApp {
         };
         let sizes = Sizes {
             disc: usage.estimated_bytes,
+            file_system: usage.file_system_bytes,
             menus: usage.menu_bytes,
             timeline: &|id| usage.timelines.get(&id.0).copied().unwrap_or(0),
-            made_anew: &|asset| self.transcode.get(&asset.0) == Some(&TranscodeState::Untranscoded),
+            // (M6.1711: but what it makes again in the place of what is there.)
+            made_anew: &|asset| {
+                self.transcode.get(&asset.0) == Some(&TranscodeState::Untranscoded)
+                    && !self.made_again.contains(&asset.0)
+            },
             taken_out: self.taken_out,
         };
         let cache = disccraft_build::cache_dir(&options);
@@ -220,6 +225,39 @@ mod tests {
         );
         let again = window.app.build_writes();
         assert_eq!(again.get(1), Some(&(cache, 0)), "{again:?}");
+    }
+
+    /// M6.1711: the room the window asks for before a Blu-ray's build counts the title of a video the build converts, but
+    /// none of one whose conversion in the cache it makes again in its place (`asset.transcodeStatus`'s "madeAgain": over
+    /// its bit rate, where the drive has the room now), as the build takes that one away first.
+    #[test]
+    fn the_room_asked_for_counts_none_of_what_is_made_again_in_its_place() {
+        use serde_json::json;
+        let dir = disccraft_test_support::TempDir::new("room-made-again").unwrap();
+        let path = dir.join("film.m2v");
+        crate::evening_tests::video(&path, 2);
+        let mut window = Window::new();
+        window.app.language = Language::En;
+        let (asset, timeline) = crate::evening_tests::film(&mut window, &path, 0);
+        // (An HD Blu-ray's title, which the build encodes itself.)
+        let settings = &mut window.app.session.project.settings;
+        settings.kind = disccraft_project::DiscKind::BluRay;
+        settings.bd_video = disccraft_project::BdVideo::Hd1080i59;
+        window.app.build_path = dir.join("Out").to_string_lossy().into_owned();
+        let usage = window.app.usage.as_mut().unwrap();
+        usage.timelines.insert(timeline.0, 1_000_000);
+        let asked = |window: &mut Window, again: bool| {
+            window.app.apply_transcode(&json!({
+                "assets": [{ "asset": asset.0, "status": "untranscoded", "madeAgain": again }],
+                "takenOutBytes": 0,
+            }));
+            window.app.build_writes().get(1).map(|(_, bytes)| *bytes)
+        };
+        assert_eq!(
+            (asked(&mut window, false), asked(&mut window, true)),
+            (Some(1_000_000), Some(0))
+        );
+        assert!(window.app.made_again.contains(&asset.0));
     }
 
     /// M6.1304: as Encore's, a DVD build of a project with a pop-up menu first says the DVD is built without it; Cancel

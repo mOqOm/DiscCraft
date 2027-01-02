@@ -54,7 +54,9 @@ disccraft-cli --version
   Continue** in the window. So is a disc of the other kind made before in the folder `--out` builds in (a DVD's
   `VIDEO_TS` and `AUDIO_TS` where a Blu-ray is built, a Blu-ray's `BDMV` and `CERTIFICATE` where a DVD is: `warning:
   ‹folder› holds a DVD made before (VIDEO_TS) beside the Blu-ray built there: …`): the build leaves it as it is
-  ([14.6](14-build.md#146-about-output)). When the disc that came out is larger than the project's capacity, a warning
+  ([14.6](14-build.md#146-about-output)). An image of the other kind at the `--iso` file is not replaced: the build stops at
+  its start with an error (`… the image there is a DVD's, which a Blu-ray Disc build does not replace …`), as in the window
+  ([14.2](14-build.md#142-destination)); one of the same kind is replaced. When the disc that came out is larger than the project's capacity, a warning
   after the build says so with both sizes (`warning: the disc was made, but takes 4800000000 bytes, more than the
   4700000000 bytes of the disc chosen: …`); the disc stays, and the build ends well (exit code 0). When DiscCraft chose
   the bit rate of video on it, a note says what lower rate makes it fit (`note: building again with --fit lowers the bit
@@ -103,10 +105,17 @@ disccraft-cli --version
   >   access unit delimiter and slices of each picture and where a player can start (a parameter set changes only
   >   where an IDR picture starts anew), the profile and the level's limits, the pictures a decoder keeps (and that
   >   their number and the size of a frame stay the same where a part of a title starts while pictures wait to be
-  >   shown), the buffer the stream says it needs (said all through the stream, or nowhere), the times (every picture
-  >   up to an IDR picture is shown before those from it on, and pictures are as far apart as a fixed frame rate
+  >   shown), the buffer the stream says it needs (said all through the stream, or nowhere; where a parameter set
+  >   says another, it is counted on with that one from there, as H.264 C.1.1 does, and a warning says where), the
+  >   times (every picture up to an IDR picture is shown before those from it on, and pictures are as far apart as a fixed frame rate
   >   says), and the buffers the packets go through as they arrive. For each stream file it prints what the video is, how fast it
-  >   comes and how full the buffers get. (In a DVD it checks nothing more.)
+  >   comes and how full the buffers get. In a DVD it reads the video of every VOB to its end, and checks each sequence header
+  >   against the video attributes of its VOBS (the disc's menus' for `VIDEO_TS.VOB`, a title set's menus' for `VTS_xx_0.VOB`,
+  >   its titles' for `VTS_xx_1.VOB` on): the picture size, the aspect ratio, the frame rate, and MPEG-1 or MPEG-2. A size that
+  >   is none of a DVD's and another aspect ratio, frame rate or coding are errors; another of a DVD's sizes (352 or 704 across
+  >   where the attributes say 720) is a warning, and so is a sequence header that changes from the one before it. For each
+  >   VOBS it prints what its attributes say, how many pictures and sequence headers it has, and the pictures of each kind of
+  >   sequence header.
   > - A folder that holds both a DVD (`VIDEO_TS`) and a Blu-ray (`BDMV`), as a Blu-ray built where a DVD was leaves it,
   >   is checked as the DVD-Video, or as the Blu-ray with `--format bd` (`--format` changes nothing for a folder or an
   >   image of one disc). A warning `two-discs` says that both are there and which of them was checked, as the
@@ -136,6 +145,10 @@ disccraft-cli --version
   previous interrupted write might exist on a blank DVD+R DL), and for rewritable discs, the sizes that the drive can
   format them to. Nothing is written. Use this to check what remains on a
   disc that failed to write (Windows. `recorders` and `burn` are described in [Building](14-build.md#14-building)).
+- `recorders`, `burn`, `verify` and `disc-info` are Windows only for now. On macOS and Linux they say
+  `` writing discs is not available on this system yet: build a folder (`build --out`) or a disc image (`build --iso`), and write it to a disc with other software ``
+  (`recorders` with exit code 0, the others with 1). Build with `build --out` or `build --iso`, and write the result
+  with other disc-writing software.
 - `exec`, `run`, `build`, `disc-label` and `mcp` (without `--bridge`) keep what they learn of media files (their
   lengths, their indexes, the sound taken out of them; how large the video of a menu whose still picture plays under a
   sound is) in the window's media cache, so that neither the next run nor the

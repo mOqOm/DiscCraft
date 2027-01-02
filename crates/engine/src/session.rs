@@ -1130,23 +1130,23 @@ mod tests {
         let dir = disccraft_test_support::TempDir::new("session-newer")?;
         let path = dir.join("Newer.dcproj");
         let mut file =
-            serde_json::json!({ "format": "disccraft-project", "version": 4, "project": {} });
+            serde_json::json!({ "format": "disccraft-project", "version": 5, "project": {} });
         std::fs::write(&path, file.to_string())?;
         let error = Session::open(&path).err().unwrap_or_default();
         assert_eq!(
             error,
             format!(
-                "{}: saved by a newer version of DiscCraft (unsupported project schema version: 4)",
+                "{}: saved by a newer version of DiscCraft (unsupported project schema version: 5)",
                 path.display()
             )
         );
-        file["savedBy"] = Value::from("0.1.0-alpha.32");
+        file["savedBy"] = Value::from("0.1.0-alpha.33");
         std::fs::write(&path, file.to_string())?;
         let error = Session::open(&path).err().unwrap_or_default();
         assert_eq!(
             error,
             format!(
-                "{}: saved by DiscCraft 0.1.0-alpha.32, newer than this DiscCraft {} (unsupported project schema version: 4)",
+                "{}: saved by DiscCraft 0.1.0-alpha.33, newer than this DiscCraft {} (unsupported project schema version: 5)",
                 path.display(),
                 disccraft_project::version::text()
             )

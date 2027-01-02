@@ -29,7 +29,7 @@ pub(crate) struct LayerBoxes {
 }
 
 impl LayerBoxes {
-    fn find(&self, id: u32) -> Option<&disccraft_photo::PsdLayerBox> {
+    pub(crate) fn find(&self, id: u32) -> Option<&disccraft_photo::PsdLayerBox> {
         self.layers.iter().find(|layer| layer.id == id)
     }
 }
@@ -305,7 +305,8 @@ impl DiscCraftApp {
 
     /// Whether the tool picks `layer` on `menu`'s page: it shows there, and is no layer of a set that went with its
     /// deleted button nor a locked bottom layer (M6.1512: the PSD's Background, or the one a motion video takes the
-    /// place of: [`disccraft_menu::psd_layer_locked`]).
+    /// place of: [`disccraft_menu::psd_layer_locked`]), nor locked in Photoshop or the Layers panel, or in a group
+    /// locked so (M6.1702, docs/encore-behavior.md 9.159).
     fn layer_pickable(menu: &Menu, layer: &disccraft_photo::PsdLayerBox) -> bool {
         layer.shown
             && layer
@@ -1033,10 +1034,11 @@ impl DiscCraftApp {
                     (egui::Modifiers::SHIFT, BIG_STEP),
                     (egui::Modifiers::NONE, 1),
                 ] {
-                    if input.consume_key(held, key) {
-                        dx += x * step;
-                        dy += y * step;
-                    }
+                    // (M6.1742: as many as presses.)
+                    let times = crate::panel_keys::presses(input, held, key);
+                    let times = i64::try_from(times).unwrap_or(0);
+                    dx += x * step * times;
+                    dy += y * step * times;
                 }
             }
         });
@@ -1275,6 +1277,238 @@ mod tests {
         window.app.undo();
         window.app.undo();
         assert_eq!(place(&window, star), None);
+    }
+
+    /// M6.1702, Encore CS6 2026-12-30 (docs/encore-behavior.md 9.159): a click on the lock of a row of the Layers panel
+    /// locks the layer or group of the menu's PSD (one step, "Change Layer Lock"), and a click on it again unlocks it;
+    /// the row of a locked layer (or of one in a locked group) chooses nothing; the Selection tool's click and marquee
+    /// and Select All leave the button of a locked button set out (one whose art alone is locked is picked); the Direct
+    /// Selection tool picks no layer of a locked group, nor one locked. Before, the lock column did nothing on a PSD's
+    /// layers, and every one was picked.
+    #[test]
+    fn a_locked_psd_layer_or_set_is_not_picked() {
+        #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
+        use crate::app::Selection;
+        use crate::menu_text::Tool;
+        use disccraft_project::{MenuId, Rect};
+        use serde_json::json;
+
+        let dir = disccraft_test_support::TempDir::new("psd-layer-locks").unwrap();
+        let psd = crate::sweep_tests::write_menu_psd(&dir);
+        let mut window = crate::ui_test::Window::new();
+        let imported = window.run("menu.import", json!({ "path": psd.to_string_lossy() }));
+        let menu = MenuId(imported["menu"].as_u64().unwrap());
+        window.app.select(Selection::Menu(menu));
+        window.app.show_panel(crate::workspace::Panel::MenuViewer);
+        window.app.show_panel(crate::workspace::Panel::Layers);
+        let _ = window.settle();
+        let tree = disccraft_menu::psd_layer_tree(&psd).unwrap();
+        let id_of = |name: &str| {
+            tree.iter()
+                .find(|node| node.name == name)
+                .unwrap()
+                .id
+                .unwrap()
+        };
+        let (decor, next_set) = (id_of("Decor"), id_of("(+) Next"));
+        let menu_now = |window: &crate::ui_test::Window| {
+            window.app.session.project.menu(menu).unwrap().clone()
+        };
+        let index = |window: &crate::ui_test::Window, name: &str| {
+            menu_now(window)
+                .buttons
+                .iter()
+                .position(|button| button.name == name)
+                .unwrap()
+        };
+        let (play, next) = (index(&window, "Play"), index(&window, "Next"));
+        let screen = |window: &crate::ui_test::Window, [x, y, w, h]: [u16; 4]| {
+            window.on_menu_canvas(Rect { x, y, w, h })
+        };
+        // Where the row of the Layers panel named `name` has its lock, and its name.
+        let row = |window: &crate::ui_test::Window, name: &str| {
+            let rect = window
+                .shown
+                .iter()
+                .find(|(text, _)| text == name)
+                .map(|(_, rect)| *rect)
+                .unwrap_or_else(|| panic!("{name} not listed"));
+            let lock = crate::layers_panel::psd_lock_at(egui::pos2(rect.min.x, rect.center().y), 0);
+            (lock, rect.center())
+        };
+        let primary = egui::PointerButton::Primary;
+
+        // The locks of Decor (a group) and of Next's set: one step each.
+        let steps = window.app.session.undo_depth();
+        let (lock, _) = row(&window, "Decor");
+        let _ = window.click_at(lock, primary);
+        assert_eq!(menu_now(&window).psd_layer_lock(decor), Some(true));
+        assert_eq!(window.app.session.undo_label(), Some("Change Layer Lock"));
+        let (lock, _) = row(&window, "(+) Next");
+        let _ = window.click_at(lock, primary);
+        assert_eq!(menu_now(&window).psd_layer_lock(next_set), Some(true));
+        assert_eq!(window.app.session.undo_depth(), steps + 2);
+
+        // The row of Next's set chooses nothing; Play's chooses Play.
+        let (_, name) = row(&window, "(+) Next");
+        let _ = window.click_at(name, primary);
+        assert!(
+            window.app.selected_buttons.is_empty(),
+            "{:?}",
+            window.app.selected_buttons
+        );
+        let (_, name) = row(&window, "(+) Play");
+        let _ = window.click_at(name, primary);
+        assert_eq!(window.app.selected_buttons, [play]);
+
+        // The Selection tool: a click on Next picks nothing, its marquee and Select All Play alone.
+        window.app.tool = Tool::Selection;
+        window.app.selected_buttons.clear();
+        let at = screen(&window, [420, 330, 10, 10]).center();
+        let _ = window.click_at(at, primary);
+        assert!(!window.app.selected_buttons.contains(&next));
+        let (from, to) = (
+            screen(&window, [20, 300, 1, 1]).center(),
+            screen(&window, [700, 375, 1, 1]).center(),
+        );
+        let _ = window.drag(from, to);
+        assert_eq!(window.app.selected_buttons, [play]);
+        window.app.selected_buttons.clear();
+        window.app.select_all_buttons();
+        assert_eq!(window.app.selected_buttons, [play]);
+
+        // The Direct Selection tool: neither the star (in Decor) nor Next's bar, but the layer under them (the PSD's
+        // bottom one, which has a transparency channel), as Encore picks it.
+        window.app.tool = Tool::DirectSelection;
+        window.app.selected_buttons.clear();
+        let background = id_of("Background");
+        for at in [[60, 60, 10, 10], [420, 330, 10, 10]] {
+            let at = screen(&window, at).center();
+            let _ = window.click_at(at, primary);
+            assert_eq!(window.app.selected_psd_layers, [background], "{at:?}");
+            assert!(window.app.selected_buttons.is_empty());
+        }
+
+        // Decor's lock again: unlocked as the PSD has it, nothing kept; the star is picked. Undo locks it again.
+        let (lock, _) = row(&window, "Decor");
+        let _ = window.click_at(lock, primary);
+        assert_eq!(menu_now(&window).psd_layer_lock(decor), None);
+        let at = screen(&window, [60, 60, 10, 10]).center();
+        let _ = window.click_at(at, primary);
+        let star = tree
+            .iter()
+            .find(|node| node.name == "Decor")
+            .and_then(|decor| decor.children.first())
+            .and_then(|star| star.id)
+            .unwrap();
+        assert_eq!(window.app.selected_psd_layers, [star]);
+        window.app.undo();
+        assert_eq!(menu_now(&window).psd_layer_lock(decor), Some(true));
+    }
+
+    /// M6.1706, Encore CS6 2026-12-30 (docs/encore-behavior.md 9.160): a locked `(#)` page of the menu's PSD does not lock
+    /// its button sets: the Selection tool's click and marquee, Select All, the rows of the Layers panel and the Direct
+    /// Selection tool pick them and their layers as in an unlocked page (a locked set in it is still left out). Before,
+    /// they picked nothing in a locked page (M6.1702 counted every locked group around a set).
+    #[test]
+    fn a_locked_page_does_not_lock_its_button_sets() {
+        #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
+        use crate::app::Selection;
+        use crate::menu_text::Tool;
+        use disccraft_project::{MenuId, Rect};
+        use serde_json::json;
+
+        let dir = disccraft_test_support::TempDir::new("psd-page-lock").unwrap();
+        let psd = crate::sweep_tests::write_menu_psd(&dir);
+        let mut window = crate::ui_test::Window::new();
+        let imported = window.run("menu.import", json!({ "path": psd.to_string_lossy() }));
+        let top = MenuId(imported["menu"].as_u64().unwrap());
+        let pages = window.app.session.project.menu_pages(top);
+        assert_eq!(pages.len(), 2, "{pages:?}");
+        let page = pages[1];
+        let locked = window.run(
+            "menu.setPsdLayerLocked",
+            json!({ "menu": page.0, "name": "(#) Episodes", "locked": true }),
+        );
+        assert!(locked.get("error").is_none(), "{locked}");
+        window.app.select(Selection::Menu(page));
+        window.app.show_panel(crate::workspace::Panel::MenuViewer);
+        window.app.show_panel(crate::workspace::Panel::Layers);
+        let _ = window.settle();
+        let menu_now = |window: &crate::ui_test::Window| {
+            window.app.session.project.menu(page).unwrap().clone()
+        };
+        let index = |name: &str| {
+            menu_now(&window)
+                .buttons
+                .iter()
+                .position(|button| button.name == name)
+                .unwrap_or_else(|| panic!("no {name}: {:?}", menu_now(&window).buttons))
+        };
+        let (episode, back) = (index("Episode 1"), index("Back"));
+        let screen = |window: &crate::ui_test::Window, [x, y, w, h]: [u16; 4]| {
+            window.on_menu_canvas(Rect { x, y, w, h })
+        };
+        let primary = egui::PointerButton::Primary;
+        let mut seen = Vec::new();
+
+        // The Selection tool's click, marquee and Select All.
+        window.app.tool = Tool::Selection;
+        window.app.selected_buttons.clear();
+        let _ = window.click_at(screen(&window, [150, 215, 10, 10]).center(), primary);
+        seen.push(window.app.selected_buttons.clone());
+        window.app.selected_buttons.clear();
+        let (from, to) = (
+            screen(&window, [20, 150, 1, 1]).center(),
+            screen(&window, [700, 470, 1, 1]).center(),
+        );
+        let _ = window.drag(from, to);
+        let mut marquee = window.app.selected_buttons.clone();
+        marquee.sort_unstable();
+        seen.push(marquee);
+        window.app.selected_buttons.clear();
+        window.app.select_all_buttons();
+        let mut all = window.app.selected_buttons.clone();
+        all.sort_unstable();
+        seen.push(all);
+
+        // The row of Episode 1's set in the Layers panel.
+        window.app.selected_buttons.clear();
+        let _ = window.settle();
+        let row = window
+            .shown
+            .iter()
+            .find(|(text, _)| text == "(+) Episode 1")
+            .map(|(_, rect)| rect.center())
+            .unwrap();
+        let _ = window.click_at(row, primary);
+        seen.push(window.app.selected_buttons.clone());
+        let mut wanted = vec![episode, back];
+        wanted.sort_unstable();
+        assert_eq!(
+            seen,
+            [vec![episode], wanted.clone(), wanted, vec![episode]],
+            "click, marquee, Select All, the row"
+        );
+
+        // The Direct Selection tool picks Episode 1's bar, not the layer under it.
+        let tree = disccraft_menu::psd_layer_tree(&psd).unwrap();
+        let bar = tree
+            .iter()
+            .find(|node| node.name == "(#) Episodes")
+            .and_then(|group| {
+                group
+                    .children
+                    .iter()
+                    .find(|node| node.name == "(+) Episode 1")
+            })
+            .and_then(|set| set.children.first())
+            .and_then(|bar| bar.id)
+            .unwrap();
+        window.app.tool = Tool::DirectSelection;
+        window.app.selected_buttons.clear();
+        let _ = window.click_at(screen(&window, [150, 215, 10, 10]).center(), primary);
+        assert_eq!(window.app.selected_psd_layers, [bar]);
     }
 
     /// M6.1386 (docs/encore-behavior.md 9.79): Edit ▸ Copy with a layer of the menu's PSD chosen with the direct

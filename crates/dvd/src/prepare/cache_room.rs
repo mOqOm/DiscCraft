@@ -20,12 +20,11 @@ use disccraft_project::{
 use super::{
     AudioKind, Budget, CACHE_VERSION, DtsTrack, FNV_OFFSET, OneLook, TrackPart, TranscodeStatus,
     absolute_path_string, ac3_sequence, ac3_soundtrack_version, asset_gop_starts, asset_path,
-    asset_wide, audio_status, black_after_video, budget, budget_probe, cache_key, chosen_ac3_kbps,
-    clip_sizes, clip_sound_seconds, closed_up, container_ac3, converted_ac3_rate,
-    converted_lpcm_bitrate, cut_ac3_name, cut_ticks, cut_wav_name, decoded_sound_key, delay_frames,
-    delayed_ac3_name, dvd_mp2, fnv1a64, held_probe, is_joined, modified_time, sound_past_pictures,
-    timeline_budget, track_converted_channels, track_kind, video_status, wants_pcm,
-    with_clip_sounds,
+    audio_status, black_after_video, budget, budget_probe, cache_key, chosen_ac3_kbps, clip_sizes,
+    clip_sound_seconds, closed_up, container_ac3, converted_ac3_rate, converted_lpcm_bitrate,
+    cut_wav_name, decoded_sound_key, dvd_mp2, fnv1a64, held_probe, is_joined, modified_time,
+    sound_past_pictures, timeline_budget, track_converted_channels, track_kind, video_status,
+    wants_pcm, with_clip_sounds,
 };
 
 /// The files a build makes in its cache, by their names, and their bytes, about: each once.
@@ -201,7 +200,8 @@ fn own_sound_made(
     }
     // (A video that goes on the disc as it is has its sound taken out with it: [`super::taken_out_bytes`]. One of several
     // clips, or trimmed, is joined, and its sound is an audio track of its own: [`with_clip_sounds`].)
-    let converted = video_status(project, path, None, None) == TranscodeStatus::Untranscoded;
+    let converted =
+        video_status(project, (path, false), None, &|| None) == TranscodeStatus::Untranscoded;
     if !converted
         || timeline
             .video_trims
@@ -214,11 +214,13 @@ fn own_sound_made(
         return;
     };
     let gop_starts = asset_gop_starts(project, path);
+    // M6.1713: its own title's conversion's (at its 16:9 or 4:3): a second title of the video at the other was counted as
+    // the first's, once.
     let Ok(key) = cache_key(
         project,
         path,
-        rates,
-        (asset_wide(project, path), &gop_starts),
+        &timeline_budget(project, timeline, rates),
+        (timeline.wide(&project.settings), &gop_starts),
     ) else {
         return;
     };
@@ -350,27 +352,7 @@ fn one_clip(
     match kind {
         // Dolby Digital stays as it is: its frames of the part, and silent frames of its own form in front.
         AudioKind::Ac3 => {
-            let rate = disccraft_transcode::ac3_sound(path, 0)
-                .map_or(0, |form| form.kbps.saturating_mul(1000));
-            if trimmed {
-                made.add(
-                    &cut_ac3_name(&key, cut_ticks(part)),
-                    None,
-                    at_rate(played, rate),
-                );
-            }
-            if track.start > 0 {
-                // The first frame kept of a trimmed clip starts up to a frame after its in point, which adds a frame of
-                // silence or not.
-                let part_key = TrackPart::key(track, &key);
-                let frames = delay_frames(samples);
-                let names = [frames, frames.saturating_add(1)]
-                    .map(|frames| delayed_ac3_name(&part_key, frames));
-                let latest = if trimmed { &names[..] } else { &names[..1] };
-                if !latest.iter().any(|name| made.file(name).is_file()) {
-                    made.add(&names[0], None, at_rate(delay + played, rate));
-                }
-            }
+            let _ = joined_ac3(project, track, made);
         }
         // (DTS a disc carries is taken out above; other DTS is refused.)
         AudioKind::Dts => {}
@@ -419,22 +401,27 @@ fn one_clip(
     }
 }
 
+/// Counts the Dolby Digital that `track`'s clips of AC-3 files are joined into by their frames
+/// ([`super::ac3_clip_sequence`]). `false`: they are not.
+fn joined_ac3(project: &Project, track: &AudioTrack, made: &mut Made<'_>) -> bool {
+    match ac3_sequence(project, track, made.cache_dir) {
+        Ok(Some(joined)) => {
+            if !joined.out.is_file() {
+                let bytes = joined.bytes();
+                let _ = made.files.entry(joined.out).or_insert(bytes);
+            }
+            true
+        }
+        Ok(None) => false,
+        Err(_) => true,
+    }
+}
+
 /// M6.1483's count of a track of several clips, of another sound stream than its file's first, or of FLAC: the Dolby
 /// Digital joined by its frames, else each clip's file that is converted decoded, and what is made of them.
 fn converted_clips(project: &Project, track: &AudioTrack, made: &mut Made<'_>) {
-    if !track.more.is_empty() && track.stream == 0 {
-        match ac3_sequence(project, track, made.cache_dir) {
-            Ok(Some(joined)) if joined.out.is_file() => return,
-            Ok(Some(joined)) => {
-                let _ = made
-                    .files
-                    .entry(joined.out.clone())
-                    .or_insert(joined.bytes());
-                return;
-            }
-            Ok(None) => {}
-            Err(_) => return,
-        }
+    if !track.more.is_empty() && track.stream == 0 && joined_ac3(project, track, made) {
+        return;
     }
     // The clips' files that are decoded, when that is not in the cache yet: each once (M6.1639: it was counted for each
     // clip of it), as long as it plays.
@@ -495,43 +482,56 @@ fn converted_clips(project: &Project, track: &AudioTrack, made: &mut Made<'_>) {
 /// M6.1530: what a build of `project` (a DVD, or an SD Blu-ray's titles of MPEG-2) converts into `cache_dir` of the videos
 /// that are not on the disc as they are and not in the cache yet, bytes, about: the whole of each file at the rate it is
 /// converted at (a timeline that plays a part of it has all of it converted, and cuts the part out of that), once however
-/// many timelines play it. The titles a Blu-ray encodes itself are counted by the room a build needs, each title's.
+/// many timelines play it so (M6.1713: once for each conversion of it, [`super::conversions_of`]). The titles a Blu-ray
+/// encodes itself are counted by the room a build needs, each title's.
 #[must_use]
 pub fn converted_video_bytes(project: &Project, cache_dir: &Path) -> u64 {
+    // (M6.1736: none of a Blu-ray that encodes all its titles itself, without the SD budget it does not take.)
+    if !joins_titles(project) {
+        return 0;
+    }
     let _look = OneLook::new();
+    // (M6.1717: the timelines that play each file found once, [`super::conversions_of`].)
+    let _same = crate::ProjectLook::new(project);
     let Ok(budget) = budget(project) else {
         return 0;
     };
     let probe = held_probe(project, &budget_probe);
     let mut made = Made::new(cache_dir);
+    let mut paths = std::collections::BTreeSet::new();
     for timeline in project.timelines.values() {
         if crate::encodes_title(project, timeline) {
             continue;
         }
-        let own = timeline_budget(project, timeline, &budget);
         // M6.1639: and the videos that play in place of its parental chapters, each converted as a title of its own: a
         // DVD's 6-second one, 4.2 MB there that were not counted.
         let extended = crate::parental::with_alternatives(project, timeline);
         for video in extended.as_ref().unwrap_or(timeline).videos() {
             let found = project.assets.get(&video);
-            let Some(asset) = found.filter(|asset| asset.kind == AssetKind::Video) else {
-                continue;
-            };
-            let media = asset.media_file();
-            let path: &Path = &media;
-            let status = video_status(project, path, Some(cache_dir), Some(&budget));
-            if status != TranscodeStatus::Untranscoded {
-                continue;
+            if let Some(asset) = found.filter(|asset| asset.kind == AssetKind::Video) {
+                let _ = paths.insert(asset.media_file().into_owned());
             }
-            let Ok(seconds) = probe(path) else {
-                continue;
-            };
-            let fixed = super::fixed_video_bitrate(project, video);
-            let rate = fixed.map_or(own.video_bitrate, |fixed| fixed.min(budget.max_average));
-            let _ = made
-                .files
-                .entry(path.to_path_buf())
-                .or_insert(at_rate(seconds, rate));
+        }
+    }
+    for path in &paths {
+        // (Not one that goes on the disc as it is.)
+        if video_status(project, (path, false), None, &|| None) != TranscodeStatus::Untranscoded {
+            continue;
+        }
+        let Ok(seconds) = probe(path) else {
+            continue;
+        };
+        // M6.1713: each of its conversions that is not there (a second title's at 16:9 or 4:3, a clip's at its timeline's
+        // rate), by its name: one of a video in two titles at 4:3 and 16:9 was counted, and none of either once one was
+        // there; one of a clip of a timeline of several whose first video has a rate of its own at each build.
+        for conversion in super::conversions_of(project, path, &budget) {
+            if !super::cached(cache_dir, &conversion.key, "m2v") {
+                let name = format!("{}.m2v", conversion.key);
+                let _ = made
+                    .files
+                    .entry(made.file(&name))
+                    .or_insert(at_rate(seconds, conversion.rate));
+            }
         }
     }
     made.total()

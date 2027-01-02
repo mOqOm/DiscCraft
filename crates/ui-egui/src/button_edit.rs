@@ -516,18 +516,21 @@ impl DiscCraftApp {
             .unwrap_or_default()
     }
 
-    /// 編集 ▸ すべてを選択。
+    /// 編集 ▸ すべてを選択。M6.1702: PSD の鍵のかかったボタンセット（鍵のかかったグループの中のものも）のボタンは
+    /// 選ばない（Encore と同じ。docs/encore-behavior.md 9.159）。
     pub(crate) fn select_all_buttons(&mut self) {
         let Some(menu) = self.edit_menu_target() else {
             return;
         };
-        let count = self
-            .session
-            .project
-            .menu(menu)
-            .map_or(0, |menu| menu.buttons.len());
-        if count > 0 {
-            self.set_button_selection(menu, (0..count).collect());
+        let Some(found) = self.session.project.menu(menu) else {
+            return;
+        };
+        let held = self.locked_psd_buttons(found);
+        let all: Vec<usize> = (0..found.buttons.len())
+            .filter(|index| !held.contains(index))
+            .collect();
+        if !all.is_empty() {
+            self.set_button_selection(menu, all);
         }
     }
 
@@ -604,10 +607,11 @@ impl DiscCraftApp {
                 (egui::Key::ArrowDown, 0, 1),
             ] {
                 let modifiers = input.modifiers;
-                if input.consume_key(modifiers, key) {
-                    dx += x * step;
-                    dy += y * step;
-                }
+                // (M6.1742: as many as presses.)
+                let times = crate::panel_keys::presses(input, modifiers, key);
+                let times = i32::try_from(times).unwrap_or(0);
+                dx += x * step * times;
+                dy += y * step * times;
             }
         });
         if dx == 0 && dy == 0 {

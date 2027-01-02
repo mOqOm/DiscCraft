@@ -435,6 +435,83 @@ fn the_buffer_the_stream_says_is_run() {
     });
 }
 
+/// M6.1734: what an encoder's rounding makes of the times its messages say, a tick of the 90 kHz clock their first delays
+/// are said in, is no error: the last bit of a picture that comes less than a tick after it is decoded, a first delay a tick
+/// longer than the buffer fills in. More is, as before (each was an error).
+#[test]
+fn a_tick_of_rounding_is_no_error() {
+    // The bits of the first picture when it is `large` bytes, against the 2,000,000 its first delay of half a second at 4
+    // Mbit/s lets in: 4 bytes more (one a slice) are 8 µs later, and a tick is 11.1 µs. (One buffering period: the next
+    // one's would come too soon after so large a picture.)
+    let late = |large| Stream {
+        large: (0, large),
+        pictures: 12,
+        ..Stream::default()
+    };
+    let bits = |large| {
+        let stream = late(large);
+        let (pts, dts, data) = stream.units().swap_remove(0);
+        let mut avc = Avc::default();
+        avc.take((pts, dts), &data, &mut Found::default());
+        avc.coded.first().map_or(0, |coded| coded.picture.bits)
+    };
+    let over = (60_000..400_000)
+        .step_by(4)
+        .find(|large| bits(*large) > 2_000_000);
+    let over = over.unwrap();
+    assert_eq!(late(over - 4).problems(), NONE);
+    assert_eq!(late(over).problems(), NONE, "less than 8 µs late");
+    finds(&["the last of its", "comes 0.0"], |stream| {
+        *stream = late(over + 12);
+    });
+    // The buffer of 4 Mbit fills in a second at 4 Mbit/s (90,000).
+    let delay = |delay| {
+        let problems = Stream {
+            delay,
+            sum: delay,
+            ..Stream::default()
+        }
+        .problems();
+        problems
+            .into_iter()
+            .filter(|problem| problem.contains("a first delay of"))
+            .count()
+    };
+    assert_eq!((delay(90_000), delay(90_001), delay(90_002)), (0, 0, 1));
+}
+
+/// M6.1734: what a build asks of a stream's own messages before it keeps them ([`super::H264Messages`]) is what the disc's
+/// check finds of the buffer and the times, the errors alone.
+#[test]
+fn a_build_hears_the_errors_of_the_buffer_and_the_times() {
+    let errors = |stream: &Stream| {
+        let mut messages = super::H264Messages::default();
+        for (pts, dts, data) in stream.units() {
+            messages.take((pts, dts), &data);
+        }
+        let errors = messages.errors().into_iter();
+        errors.map(|problem| format!("[{}] {}: {}", problem.kind, problem.object, problem.message))
+    };
+    assert_eq!(errors(&Stream::default()).collect::<Vec<_>>(), NONE);
+    for change in [
+        (|stream: &mut Stream| stream.large = (0, 320_000)) as fn(&mut Stream),
+        |stream| (stream.delay, stream.sum) = (99_000, 99_000),
+        |stream| stream.late = Some(7),
+        |stream| stream.shown = (0, 1),
+    ] {
+        let mut stream = Stream::default();
+        change(&mut stream);
+        // (The check finds more of some: how the pictures are shown, which is not of the buffer.)
+        let told: Vec<String> = errors(&stream).collect();
+        let found = stream.problems();
+        assert!(!told.is_empty());
+        assert!(
+            told.iter().all(|told| found.contains(told)),
+            "{told:#?} of {found:#?}"
+        );
+    }
+}
+
 /// M6.1172: two recordings one after another, each with the buffer its own parameter set says: 2 Mbit, which 4 Mbit/s fill in
 /// 45,000, and twice that.
 #[test]
@@ -461,7 +538,8 @@ fn each_picture_goes_by_its_own_buffer() {
         sum: 46_000,
         ..Stream::default()
     };
-    assert_eq!(problems(&small, &large), NONE);
+    // (M6.1773: where it changes, a warning.)
+    assert_eq!(problems(&small, &large), [CHANGES_TO_4]);
     let wrong = Stream {
         size: 125_000,
         ..large.clone()
@@ -473,6 +551,114 @@ fn each_picture_goes_by_its_own_buffer() {
         "{told:?}"
     );
 }
+
+/// M6.1773: the warning where the buffer 4 Mbit/s fill goes from 2 Mbit to 4.
+const CHANGES_TO_4: &str = "its parameter set says 4.0 Mbit/s and a buffer of 4.0 Mbit, that of the picture before 4.0 Mbit/s and a buffer of 2.0 Mbit: H.264 lets the buffer change where the parameter set does (C.1.1), and it is counted so; whether a Blu-ray player does is not known";
+
+/// M6.1773: 24 pictures, the first 12 of `first` and the others of `second`, each part from an IDR picture with its own
+/// parameter sets: each picture's times (90 kHz) and bytes.
+fn joined(first: &Stream, second: &Stream) -> Vec<(i64, i64, Vec<u8>)> {
+    let units = (0..24).map(|number| {
+        let of = if number < 12 { first } else { second };
+        let at = 90_000 + number as i64 * TICKS;
+        (at + of.shown.1 * TICKS, at, of.picture(number))
+    });
+    units.collect()
+}
+
+/// The problems (all of them) of `units` by their messages, without the buffers of the packets.
+fn problems_of(units: &[(i64, i64, Vec<u8>)]) -> Vec<String> {
+    let (mut avc, mut found) = (Avc::default(), Found::default());
+    for (pts, dts, data) in units {
+        avc.take((*pts, *dts), data, &mut found);
+    }
+    avc.check(&mut found);
+    let mut out = Out::default();
+    found.report("clip", &mut out);
+    let problems = out.problems.iter();
+    problems
+        .map(|problem| format!("[{}] {}: {}", problem.kind, problem.object, problem.message))
+        .collect()
+}
+
+/// 2 Mbit/s and a buffer of 2 Mbit, then 40 Mbit/s and 30 Mbit whose first picture is 400,000 bytes (recordings of their own
+/// HRDs one after another).
+fn slow_then_fast() -> (Stream, Stream) {
+    let slow = Stream {
+        rate: 31_250,
+        size: 125_000,
+        ..Stream::default()
+    };
+    let fast = Stream {
+        large: (12, 400_000),
+        ..of_a_disc()
+    };
+    (slow, fast)
+}
+
+/// M6.1773: where the parameter set says another buffer, the check counts on with it, as H.264 C.1.1 does: a larger buffer
+/// from when the first bit of its first picture comes. It said that the 2 Mbit of the one before had to hold 3.6 Mbit
+/// (with the 3.2 of the larger one's first picture, which came before the last of the other is decoded). A warning says
+/// where it changes.
+/// What is wrong still is (a first delay longer than the time from when the picture before it was in, C.3), and a build
+/// that asks hears of the change (M6.1771: it writes one buffer then).
+#[test]
+fn the_buffer_goes_on_by_each_parameter_set() {
+    let (slow, fast) = slow_then_fast();
+    let changes = "[buffer] picture 13 (0.48 s): its parameter set says 40.0 Mbit/s and a buffer of 30.0 Mbit, that of the picture before 2.0 Mbit/s and a buffer of 2.0 Mbit: H.264 lets the buffer change where the parameter set does (C.1.1), and it is counted so; whether a Blu-ray player does is not known";
+    assert_eq!(problems_of(&joined(&slow, &fast)), [changes]);
+    // (The other way, it goes to the smaller one once the first picture is taken out; a first delay longer than the
+    // 0.54 seconds since the last of the picture before it was in is an error, as it was.)
+    let (slow, fast) = (
+        Stream {
+            large: (0, 60_000),
+            ..slow
+        },
+        Stream {
+            large: (0, 60_000),
+            ..fast
+        },
+    );
+    let back = [CHANGES_BACK];
+    assert_eq!(problems_of(&joined(&fast, &slow)), back);
+    let late = Stream {
+        delay: 60_000,
+        sum: 60_000,
+        ..slow.clone()
+    };
+    let wanted = "a first delay of 60000, 48527.3 after the picture before it was in (NAL units)";
+    let told = problems_of(&joined(&fast, &late));
+    let said = format!("[buffer] picture 13 (0.48 s): {wanted}");
+    assert!(
+        told.iter().any(|problem| problem.starts_with(&said)),
+        "{told:#?}"
+    );
+    let told = heard(&joined(&fast, &late));
+    let error = |problem: &crate::Problem| {
+        problem.severity == crate::Severity::Error && problem.message.starts_with(wanted)
+    };
+    assert!(told.iter().any(error), "{told:#?}");
+    // (And a build hears of the change alone.)
+    let told = heard(&joined(&slow, &fast));
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert!(
+        told[0]
+            .message
+            .starts_with("its parameter set says 40.0 Mbit/s")
+    );
+}
+
+/// What a build hears of `units` ([`super::H264Messages::errors`]).
+fn heard(units: &[(i64, i64, Vec<u8>)]) -> Vec<crate::Problem> {
+    let mut messages = super::H264Messages::default();
+    for (pts, dts, data) in units {
+        messages.take((*pts, *dts), data);
+    }
+    messages.errors()
+}
+
+/// M6.1773: the warning where the buffer goes from 40 Mbit/s and 30 Mbit to 2 Mbit/s and 2 Mbit.
+const CHANGES_BACK: &str = "[buffer] picture 13 (0.48 s): its parameter set says 2.0 Mbit/s and a buffer of 2.0 Mbit, that of the picture before 40.0 Mbit/s and a buffer of 30.0 Mbit: H.264 lets the buffer change where the parameter set does (C.1.1), and it is counted so; whether a Blu-ray player does is not known";
 
 /// The problems of 36 pictures, the first and the last 12 of `outer` and those between of `inner`, each from an IDR picture
 /// with its own parameter sets.
@@ -759,11 +945,15 @@ impl Clip {
 
     /// The clip of `stream`, each picture's packets `ahead` (27 MHz) before it is decoded at the earliest.
     fn new(stream: &Stream, apart: i64, ahead: i64) -> Self {
-        let units = stream.units();
+        Self::of(stream.units(), &|_| apart, ahead)
+    }
+
+    /// The clip of `units`, the packets of each (by its number) `apart`.
+    fn of(units: Vec<(i64, i64, Vec<u8>)>, apart: &dyn Fn(usize) -> i64, ahead: i64) -> Self {
         let mut clip = Self {
             data: Vec::new(),
             now: 0,
-            apart,
+            apart: apart(0),
             clock: units[0].1 * 300 - ahead,
         };
         // A pointer, and a program map with the video alone.
@@ -771,7 +961,8 @@ impl Clip {
         map.extend([0x1B, 0xF0, 0x11, 0xF0, 0, 0, 0, 0, 0]);
         clip.packet(0x100, true, false, &map);
         let mut clocked = -PICTURE;
-        for (pts, dts, data) in units {
+        for (number, (pts, dts, data)) in units.into_iter().enumerate() {
+            clip.apart = apart(number);
             clip.now = clip.now.max(dts * 300 - ahead - clip.clock);
             let time = |mark: u8, time: i64| {
                 [
@@ -874,6 +1065,96 @@ fn packets_that_come_faster_than_the_stream_says_fill_the_transport_buffer() {
             .any(|problem| problem.contains("bytes in the transport buffer of 512")),
         "{problems:#?}"
     );
+}
+
+/// The problems of a disc whose clip DiscCraft's multiplexer made of `stream`, without those of the rest of the disc.
+fn multiplexed(stream: &Stream) -> Vec<String> {
+    let units = stream.units().into_iter().enumerate();
+    let units = units.map(|(number, (pts, dts, data))| disccraft_m2tsmux::EsUnit {
+        pts: u64::try_from(pts).unwrap(),
+        dts: u64::try_from(dts).unwrap(),
+        data,
+        random_access: number.is_multiple_of(stream.group),
+    });
+    let video = disccraft_m2tsmux::EsInput {
+        pid: disccraft_m2tsmux::VIDEO_PID,
+        kind: disccraft_m2tsmux::StreamKind::H264Video,
+        units: units.collect(),
+    };
+    let mut data = Vec::new();
+    let config = disccraft_m2tsmux::MuxConfig::default();
+    let layout = disccraft_m2tsmux::mux_m2ts(&[video], &config, &mut data).unwrap();
+    assert_eq!(layout.late_packets, 0);
+    let clip = Clip {
+        data,
+        now: 0,
+        apart: 0,
+        clock: 0,
+    };
+    clip.problems()
+}
+
+/// M6.1767: the multiplexer sends H.264 that says 4 Mbit/s no faster than its transport buffer empties (4.8 Mbit/s), as the
+/// check counts it: the buffer never holds more than its 512 bytes. (The packets came at the stream's 48 Mbit/s, and
+/// filled it.) H.264 that says less than it takes (64 kbit/s) is sent as before, and the check says so.
+#[test]
+fn what_the_multiplexer_sends_keeps_to_the_transport_buffer() {
+    let problems = multiplexed(&of_a_disc_saying(62_500));
+    let over = |problems: &[String]| {
+        let mut problems = problems.iter();
+        problems.any(|problem| problem.contains("bytes in the transport buffer of 512"))
+    };
+    assert!(!over(&problems), "{problems:#?}");
+    let problems = multiplexed(&of_a_disc_saying(1_000));
+    assert!(over(&problems), "{problems:#?}");
+}
+
+/// M6.1773: the packets of a clip whose parameter set goes from 2 Mbit/s to 40 (and its buffer from 2 Mbit to 30), sent no
+/// faster than each part's transport buffer empties (1.2 times its rate: 2.0 Mbit/s of packets, then 40), go through the
+/// buffers of each from the first packet of its first picture on (H.222.0 2.14.3.1 by the HRD parameters, as C.1.1 changes
+/// them). The check went by the first part's all through: it found the transport buffer full, and the large first picture
+/// of the second part late in a buffer of 2 Mbit. The other way, the second part is sent as slow, and only then.
+#[test]
+fn the_packets_go_through_the_buffers_of_each_parameter_set() {
+    let (slow, fast) = slow_then_fast();
+    let apart = |number: usize| if number < 12 { 20_000 } else { FAST };
+    let clip = Clip::of(joined(&slow, &fast), &apart, SECOND / 2);
+    let changes = "[buffer] picture 13 (0.48 s): its parameter set says 40.0 Mbit/s";
+    let problems = clip.problems();
+    assert_eq!(problems.len(), 1, "{problems:#?}");
+    assert!(problems[0].starts_with(changes), "{problems:#?}");
+    let said = clip.report().streams[0].lines.join("\n");
+    assert!(said.contains(" of 30.0 Mbit at the most"), "{said}");
+    let (slow, fast) = (
+        Stream {
+            large: (0, 60_000),
+            ..slow
+        },
+        Stream {
+            large: (0, 60_000),
+            ..fast
+        },
+    );
+    let back = |number: usize| if number < 12 { FAST } else { 20_000 };
+    let clip = Clip::of(joined(&fast, &slow), &back, SECOND / 2);
+    assert_eq!(clip.problems(), [CHANGES_BACK]);
+    // (The second part as fast as the first: its transport buffer is full.)
+    let clip = Clip::of(joined(&fast, &slow), &|_| FAST, SECOND / 2);
+    let problems = clip.problems();
+    assert!(
+        problems
+            .iter()
+            .any(|problem| problem.contains("bytes in the transport buffer of 512")),
+        "{problems:#?}"
+    );
+}
+
+/// [`Stream::default`] at `rate` (64 bit/s).
+fn of_a_disc_saying(rate: u32) -> Stream {
+    Stream {
+        rate,
+        ..Stream::default()
+    }
 }
 
 #[test]

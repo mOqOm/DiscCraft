@@ -10,10 +10,12 @@
 //! (as in M6.869 and M6.1106).
 
 use std::sync::{Mutex, OnceLock, PoisonError};
+use std::thread::JoinHandle;
 
 use rayon::{ThreadPool, ThreadPoolBuilder};
 
 static RAISE: OnceLock<fn()> = OnceLock::new();
+static RAISE_STARTED: OnceLock<fn(&JoinHandle<()>)> = OnceLock::new();
 
 /// Sets what lets the system serve the calling thread before the program's others (the platform's; without one the threads
 /// stay as they are). To be set before the first [`in_front`].
@@ -21,10 +23,25 @@ pub fn set_raise(raise: fn()) {
     let _ = RAISE.set(raise);
 }
 
+/// Sets what lets the system serve a thread that was just started before the program's others, from the thread that started
+/// it (the platform's; without one [`raise_started`] does nothing).
+pub fn set_raise_started(raise: fn(&JoinHandle<()>)) {
+    let _ = RAISE_STARTED.set(raise);
+}
+
 /// Has the system serve the calling thread before the program's others, where it can: for a thread that shows or plays.
 pub fn raise() {
     if let Some(raise) = RAISE.get() {
         raise();
+    }
+}
+
+/// M6.1698: has the system serve `thread`, which the calling thread has just started to show or play, before the program's
+/// others, where it can. A thread is served as any other until it runs and raises itself ([`raise`]): on a busy processor
+/// that was up to 0.67 s, for a playback made ready to go on where another ends.
+pub fn raise_started(thread: &JoinHandle<()>) {
+    if let Some(raise) = RAISE_STARTED.get() {
+        raise(thread);
     }
 }
 
@@ -41,7 +58,23 @@ fn threads() -> Option<ThreadPool> {
     ThreadPoolBuilder::new()
         .num_threads((crate::machine::threads() / 4).clamp(2, 8))
         .thread_name(|index| format!("disccraft-shown-{index}"))
-        .start_handler(|_| raise())
+        // M6.1698: raised as they are started, by the thread that asks for them and waits for its picture, not only once
+        // each first runs.
+        .spawn_handler(|thread| {
+            let mut started = std::thread::Builder::new();
+            if let Some(name) = thread.name() {
+                started = started.name(name.to_owned());
+            }
+            if let Some(size) = thread.stack_size() {
+                started = started.stack_size(size);
+            }
+            let started = started.spawn(move || {
+                raise();
+                thread.run();
+            })?;
+            raise_started(&started);
+            Ok(())
+        })
         .build()
         .ok()
 }
@@ -63,7 +96,7 @@ pub fn in_front<R: Send>(work: impl FnOnce() -> R + Send) -> R {
 
 #[cfg(test)]
 mod tests {
-    use super::{KEPT, free, in_front, set_raise};
+    use super::{KEPT, free, in_front, set_raise, set_raise_started, threads};
     use std::cell::Cell;
     use std::sync::{Mutex, PoisonError};
     use std::time::Duration;
@@ -80,6 +113,39 @@ mod tests {
         let (one, other) = in_front(|| rayon::join(|| RAISED.get(), || RAISED.get()));
         assert!(one && other);
         assert!(!RAISED.get(), "this thread is as it was");
+    }
+
+    /// M6.1698: the threads for what is shown come first as they are started, raised by the thread that asks for them: a
+    /// thread is served as any other until it first runs, and one started for a playback made ready on a busy processor
+    /// waited so.
+    #[test]
+    fn the_threads_for_what_is_shown_are_raised_as_they_start() {
+        static STARTED: Mutex<Vec<(Option<String>, std::thread::ThreadId)>> =
+            Mutex::new(Vec::new());
+        set_raise_started(|thread| {
+            let name = thread.thread().name().map(str::to_owned);
+            let by = std::thread::current().id();
+            STARTED
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push((name, by));
+        });
+        let pool = threads().unwrap();
+        let here = std::thread::current().id();
+        let raised: Vec<_> = STARTED
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, by)| *by == here)
+            .map(|(name, _)| name.clone())
+            .collect();
+        assert!(pool.current_num_threads() >= 2);
+        assert_eq!(raised.len(), pool.current_num_threads(), "{raised:?}");
+        let shown = |name: &Option<String>| {
+            name.as_deref()
+                .is_some_and(|name| name.starts_with("disccraft-shown-"))
+        };
+        assert!(raised.iter().all(shown), "{raised:?}");
     }
 
     /// Pictures of one file, whose decoder each has for itself while it shares out its work, are made at the same time: a

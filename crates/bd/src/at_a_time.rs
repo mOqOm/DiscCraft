@@ -96,6 +96,8 @@ mod tests {
     use super::*;
     use std::time::Duration;
 
+    /// M6.1722: what each worker began, by itself: which worker says first that it began one depends on how busy the PC
+    /// is (one that took the 11th could say so after another that took the 10th had: r186's check of all the tests).
     #[test]
     fn what_is_made_comes_in_the_items_order() {
         let items: Vec<u64> = (0..12).collect();
@@ -107,7 +109,10 @@ mod tests {
                 (&items, &order),
                 workers,
                 &|item, progress| {
-                    begun.lock().unwrap().push(*item);
+                    begun
+                        .lock()
+                        .unwrap()
+                        .push((std::thread::current().id(), *item));
                     progress(item * 10);
                     std::thread::sleep(Duration::from_millis(1 + item % 3));
                     Ok(item * 2)
@@ -119,7 +124,28 @@ mod tests {
             told.sort_unstable();
             let wanted: Vec<(usize, u64)> = (0..12).map(|at| (at, at as u64 * 10)).collect();
             assert_eq!(told, wanted);
-            assert_eq!(begun.into_inner().unwrap()[0], 11);
+            let begun = begun.into_inner().unwrap();
+            let mut of_each: Vec<(std::thread::ThreadId, Vec<u64>)> = Vec::new();
+            for (worker, item) in &begun {
+                match of_each.iter_mut().find(|(of, _)| of == worker) {
+                    Some((_, items)) => items.push(*item),
+                    None => of_each.push((*worker, vec![*item])),
+                }
+            }
+            // One at a time, all in their order; each of the four takes them in their order, one of them the 11th first.
+            let firsts: Vec<u64> = of_each.iter().map(|(_, items)| items[0]).collect();
+            let in_order =
+                (of_each.iter()).all(|(_, items)| items.windows(2).all(|two| two[0] > two[1]));
+            let mut all: Vec<u64> = begun.iter().map(|(_, item)| *item).collect();
+            all.sort_unstable();
+            assert_eq!(
+                (in_order, firsts.contains(&11), all),
+                (true, true, (0..12).collect::<Vec<_>>()),
+                "{workers} at a time: {of_each:?}"
+            );
+            if workers == 1 {
+                assert_eq!(firsts, [11]);
+            }
         }
     }
 

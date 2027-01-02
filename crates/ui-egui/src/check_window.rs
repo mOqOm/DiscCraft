@@ -137,10 +137,24 @@ impl CheckCategory {
             "subtitleSpacing" => Self::SubtitleSpacing,
             "sourceTooLarge" | "sourceNotCopied" | "optionNeedsHd" => Self::Media,
             "playbackType" => Self::PlaybackType,
-            "assetOffline" | "missingAsset" | "unsupportedMedia" | "undecodableVideo"
-            | "unreadableFile" | "undecodedSound" | "partOfDts" | "soundLeftOut" | "romContent"
-            | "flacLpcm" | "longGop" | "bdLongGop" | "bdBigBuffer" | "bdKeptFrames"
-            | "bdOwnTimes" | "picturesLeftOut" | "gopShortened" => Self::Media,
+            "assetOffline"
+            | "missingAsset"
+            | "unsupportedMedia"
+            | "undecodableVideo"
+            | "unreadableFile"
+            | "undecodedSound"
+            | "partOfDts"
+            | "soundLeftOut"
+            | "romContent"
+            | "flacLpcm"
+            | "longGop"
+            | "bdLongGop"
+            | "bdBigBuffer"
+            | "bdKeptFrames"
+            | "bdOwnTimes"
+            | "picturesLeftOut"
+            | "gopShortened"
+            | "dolbyDigitalDamaged" => Self::Media,
             "tooManyAudio" | "tooManySubtitles" | "tooManyTitles" | "noTitles" => {
                 Self::StreamLimits
             }
@@ -918,6 +932,8 @@ pub(crate) fn problem_text(problem: &ProblemView) -> String {
             "The title plays without the {kinds} sound of its video, which DiscCraft cannot decode.",
             kinds = sound_kinds(&problem.message, " without the ")
         ),
+        // M6.1780.
+        "dolbyDigitalDamaged" => damaged_text(&problem.message),
         "romContent" => tlf!(
             "The ROM content cannot go on the disc: {message}",
             message = problem.message
@@ -979,11 +995,13 @@ pub(crate) fn problem_text(problem: &ProblemView) -> String {
                 needed = crate::build_panel::format_bytes(needed),
                 capacity = crate::build_panel::format_bytes(capacity)
             ),
-            // The estimate itself failed for want of room: its reason.
-            _ => tlf!(
-                "The project does not fit on the disc: {message}",
-                message = problem.message
-            ),
+            // The estimate itself failed for want of room: its reason (M6.1712: in words, where it is the video's room).
+            _ => too_long_words(&problem.message).unwrap_or_else(|| {
+                tlf!(
+                    "The project does not fit on the disc: {message}",
+                    message = problem.message
+                )
+            }),
         },
         // M6.1569: of a disc that was built (not in the project's check).
         "discTooLarge" => match numbers(&problem.message)[..] {
@@ -1208,6 +1226,25 @@ fn sound_kinds<'a>(message: &'a str, before: &str) -> &'a str {
     words_between(message, before, " sound")
 }
 
+/// Dolby Digital that is damaged where a title plays it (M6.1780, `dolbyDigitalDamaged`).
+fn damaged_text(message: &str) -> String {
+    let seconds = words_between(message, " of the file (", " seconds");
+    if message.contains(" places from ") {
+        tlf!(
+            "Its Dolby Digital is damaged in {n} places from {time} of the file ({seconds} seconds in all): the disc is silent there. If that sound matters, use another recording or file of it that is not damaged there.",
+            n = number_after(message, " Dolby Digital in "),
+            time = words_between(message, " places from ", " of the file"),
+            seconds = seconds
+        )
+    } else {
+        tlf!(
+            "Its Dolby Digital is damaged at {time} of the file ({seconds} seconds): the disc is silent there. If that sound matters, use another recording or file of it that is not damaged there.",
+            time = words_between(message, " Dolby Digital at ", " of the file"),
+            seconds = seconds
+        )
+    }
+}
+
 /// The words of `message` from `before` up to `after`.
 fn words_between<'a>(message: &'a str, before: &str, after: &str) -> &'a str {
     message
@@ -1347,6 +1384,37 @@ fn numbers(message: &str) -> Vec<u64> {
         .split(|c: char| !c.is_ascii_digit())
         .filter_map(|digits| digits.parse().ok())
         .collect()
+}
+
+/// M6.1712: the estimate's stop for want of room for the video that is converted ("the timelines are too long for the disc
+/// capacity (12 s at 0 kbit/s; at least 1000 kbit/s is needed)", and the HD titles' "… in HD (…)" and "… with HD titles
+/// (… of HD at …)"), in the window's words: the rate left for that video, or that the rest of the disc leaves it none, and
+/// the least it needs. The Project Check, the status bar and **Build Failed** said the engine's English, with a rate below
+/// 0 where nothing was left ("(12 s at -1340 kbit/s)").
+pub(crate) fn too_long_words(message: &str) -> Option<String> {
+    let (_, told) = message.split_once(" too long for the disc capacity")?;
+    let (_, told) = told.split_once('(')?;
+    let seconds = numbers(told).first().copied()?;
+    let rate = number_after(told, " at ");
+    let least = number_after(told, "; at least ");
+    if least == 0 {
+        return None;
+    }
+    let least = crate::transcode_settings::mbps_text(u32::try_from(least).unwrap_or(u32::MAX));
+    // (Less than would show as 0.1 Mbps is none.)
+    if rate < 50 {
+        return Some(tlf!(
+            "The sound, the menus and the rest of the disc leave no room for the video to convert ({seconds} s), which needs {least} at least. Take something off the disc, or choose a larger one.",
+            seconds = seconds,
+            least = least
+        ));
+    }
+    Some(tlf!(
+        "The video to convert ({seconds} s) would have {rate} on this disc, less than the {least} it needs at least. Take something off the disc, or choose a larger one.",
+        seconds = seconds,
+        rate = crate::transcode_settings::mbps_text(u32::try_from(rate).unwrap_or(u32::MAX)),
+        least = least
+    ))
 }
 
 /// A bit rate in bits per second, as megabits.
@@ -1768,6 +1836,50 @@ mod tests {
         assert_eq!(dvd_with, format!("{dvd} {subtitles}"));
     }
 
+    /// M6.1712: a disc that leaves the video it converts too little room, or none, says so in the window's words, with no
+    /// rate below 0: in the Project Check, in the status bar (the estimate after an edit) and in **Build Failed**. They
+    /// said the engine's English, which had a rate below 0 where nothing was left ("(12 s at -1340 kbit/s)").
+    #[test]
+    fn a_disc_without_room_for_its_converted_video_says_so() {
+        set_current(Language::Ja);
+        let none = "invalid: the timelines are too long for the disc capacity (12 s at 0 kbit/s; at least 1000 kbit/s is \
+                    needed)";
+        let little = "invalid: the timelines are too long for the disc capacity (3600 s at 900 kbit/s; at least 1000 \
+                      kbit/s is needed)";
+        let hd = "invalid: the titles are too long for the disc capacity with HD titles (600 s of HD at 0 kbit/s; at \
+                  least 3000 kbit/s is needed)";
+        let problem = |message: &str| {
+            super::problem_text(&ProblemView {
+                severity: "error".to_owned(),
+                code: "capacityExceeded".to_owned(),
+                message: message.to_owned(),
+            })
+        };
+        let told = [none, little, hd].map(|message| {
+            [
+                problem(message),
+                crate::undecoded::error_words(message),
+                crate::build_failure::words_of(message).unwrap_or_default(),
+            ]
+        });
+        let [none, little, hd] = told.map(|[check, status, build]| {
+            assert_eq!((&status, &build), (&check, &check));
+            check
+        });
+        assert_eq!(
+            [none, little, hd],
+            [
+                "音、メニューなど、ディスクのほかのものが場所を取り、変換するビデオ（12 秒）の入る所が残りません（少なくとも 1 Mbps 要ります）。ディスクに入れるものを減らすか、大きいディスクを選んでください。",
+                "変換するビデオ（3600 秒）は、このディスクでは 0.9 Mbps にしかならず、少なくとも要る 1 Mbps に足りません。ディスクに入れるものを減らすか、大きいディスクを選んでください。",
+                "音、メニューなど、ディスクのほかのものが場所を取り、変換するビデオ（600 秒）の入る所が残りません（少なくとも 3 Mbps 要ります）。ディスクに入れるものを減らすか、大きいディスクを選んでください。",
+            ]
+        );
+        // (Another stop of the estimate keeps its reason.)
+        let other =
+            problem("invalid: the menus and the subtitles take more than the disc capacity leaves");
+        assert!(other.contains("the menus and the subtitles"), "{other}");
+    }
+
     /// Every problem the engine reports shows in the window's words, not its English message (M15.30); the
     /// capacity problems keep their sizes.
     #[test]
@@ -2015,6 +2127,14 @@ mod tests {
                 "timeline 2 plays without the DTS sound of its video, which DiscCraft cannot decode",
             ),
             (
+                "dolbyDigitalDamaged",
+                "asset 2 has damaged Dolby Digital at 00;00;04;00 of the file (0.03 seconds): the disc is silent there. If that sound matters, use another recording or file of it that is not damaged there",
+            ),
+            (
+                "dolbyDigitalDamaged",
+                "asset 2 has damaged Dolby Digital in 3 places from 00;00;04;00 of the file (2.02 seconds in all): the disc is silent there. If that sound matters, use another recording or file of it that is not damaged there",
+            ),
+            (
                 "tooMuchSound",
                 "timeline 2 has sound of 9216000 bits per second (audio track 1: 4608000, audio track 2: 4608000), and a DVD has room for less than 7680000 beside video that is converted: use Dolby Digital in place of PCM, or fewer audio tracks, or PCM of fewer channels",
             ),
@@ -2050,9 +2170,13 @@ mod tests {
         // (The estimate itself failed: its numbers are seconds and a bit rate.)
         let text = super::problem_text(&view(
             "capacityExceeded",
-            "invalid: the timelines are too long for the disc capacity (36000 s at 900 kbit/s)",
+            "invalid: the timelines are too long for the disc capacity (36000 s at 900 kbit/s; at least 1000 kbit/s is \
+             needed)",
         ));
-        assert!(text.contains("36000 s") && !text.contains('B'), "{text}");
+        assert!(
+            text.contains("36000 ") && text.contains("0.9 Mbps"),
+            "{text}"
+        );
         // M6.867: the numbers of the chapters, not of the timeline.
         for (code, message, numbers) in [
             (
@@ -2158,6 +2282,17 @@ mod tests {
                 "soundLeftOut",
                 "timeline 7 plays without the DTS / MLP sound of its video, which DiscCraft cannot decode",
                 "DTS / MLP",
+            ),
+            // M6.1780.
+            (
+                "dolbyDigitalDamaged",
+                "asset 7 has damaged Dolby Digital in 3 places from 00;00;04;00 of the file (2.02 seconds in all): the disc is silent there. If that sound matters, use another recording or file of it that is not damaged there",
+                "00;00;04;00 から 3 か所で、Dolby Digital が壊れています（合わせて 2.02 秒）",
+            ),
+            (
+                "dolbyDigitalDamaged",
+                "asset 7 has damaged Dolby Digital at 00;00;04;00 of the file (0.03 seconds): the disc is silent there. If that sound matters, use another recording or file of it that is not damaged there",
+                "00;00;04;00 で、Dolby Digital が壊れています（0.03 秒）",
             ),
         ] {
             let text = super::problem_text(&view(code, message));

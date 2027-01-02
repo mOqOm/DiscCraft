@@ -23,7 +23,8 @@ Encore's defaults by default. Commonly used items:
 - **File ▸ Preview / Check Project… / Build ▸ Folder… / Image…**
 - **Edit ▸ Preferences…**, **Edit ▸ History ▸** (rewind multiple operations from the list of undoable actions)
 - **Object ▸** (Convert to Button / Convert to Replacement Layer / Convert to Object, Create Subpicture, Thread Text into New Frame / Remove Text Threading, Specify Link…,
-  Drop Shadow…, Flip, Rotate, Arrange, Align, Distribute)
+  Drop Shadow…, Flip, Rotate, Arrange, Align, Distribute; grey with a panel other than the Menu Viewer or the Layers
+  panel in use, as in Encore: click the Menu Viewer to use them, [9.2](09-menus.md#92-buttons))
 - **Menu ▸** (New Menu, Create Chapter Index, Replace Menu…, Add New Page, Edit Menu Color Set…, Set User Operations…, Save
   Menu as File…, Save Menu as Template…, Set End Action…)
 - **Timeline ▸** (New Timeline / New Slideshow / New Chapter Playlist, add and remove tracks, import and export
@@ -111,7 +112,7 @@ By default, panels are arranged as follows.
   >   that mutes audio) and **Open Build Output**; at the far right, the current time in orange.
   > - When the Monitor is narrow, speed, Open Build Output, and subtitle buttons hide in that order.
   > - Below the bar is a scrubber with chapter flags.
-  > - Home / End moves the playhead to the start / end.
+  > - Home / End moves the playhead to the start / the last frame (as in Encore).
   > - Moving the playhead while the Monitor plays plays on from there, as in Encore (while it is dragged the playback
   >   waits, and plays on once the playhead stays put a moment with the button held, or once the button is let go).
   >   Adding or deleting a clip, an audio clip or a slide stops the playback, and so does moving a video clip (the
@@ -154,7 +155,7 @@ By default, panels are arranged as follows.
   >
   > - Clips display filenames including extensions (e.g., 00001.m2ts). Below them are thumbnails for the clip start and
   >   each chapter point, arranged up to the next thumbnail (for clips fading in from black, the first visible frame is
-  >   shown).
+  >   shown), and at the end of the last clip its last frame, at the end of its trim (a still clip's picture).
   > - Thumbnails are generated in the background. While playing in the Monitor, generation waits (to keep playback
   >   smooth). Generated thumbnails are cached, so they appear immediately when reopening the project.
   > - Chapter points are numbered flags (starting from 1) in the band below the ruler ticks.
@@ -165,7 +166,8 @@ By default, panels are arranged as follows.
   > - Arrows with no destination (◂ at the timeline start) appear dimmed.
   > - Header rows are a lighter gray than the timeline.
   > - Orange timecodes (here and in Monitor) are Encore-style hot text: Drag horizontally to move the playhead one frame
-  >   per pixel; click to type a timecode (Enter to go there, Esc to cancel).
+  >   per pixel; click to type a timecode (Enter to go there, Esc to cancel). As in Encore, the playhead goes past the end
+  >   of the timeline too (up to 24;00;00;00), and so does a click or a drag on the ruler.
 - **Slideshow Viewer**: List and reorder slides, set scaling and transitions.
 
 ![Project Panel](../images/en/screen/project-panel.png)
@@ -180,6 +182,8 @@ Tabs can be dragged to reorder, move to other groups, split, or float. A floatin
 can go outside DiscCraft's window or onto another monitor (drag its tab onto a group to dock it again). Close tabs with
 middle-click or ×. Reopening from the **Window** menu restores their previous location. Right-clicking a tab opens a
 menu with the Panel Menu's items plus **Close Other Panels in Frame**. Layouts are automatically saved per workspace.
+Keys pressed in a floating window ([chapter 19](19-shortcuts.md)) do what they do with the panel in DiscCraft's window;
+only Alt for the menu bar and Ctrl+F6 to the next panel are to be pressed in DiscCraft's window.
 
 The **≡** at the right end of each group's tab strip opens the Panel Menu: **Undock Panel**, **Undock Frame** (for the
 whole group), **Close Panel**, **Close Frame**, **Maximize Frame** (the group fills the window; click again, now showing

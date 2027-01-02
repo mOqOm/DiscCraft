@@ -33,6 +33,13 @@ pub fn raise_this_thread(yes: bool) {
 /// be called before anything plays.
 pub fn decode_what_is_shown_first() {
     disccraft_transcode::front::set_raise(|| raise_this_thread(true));
+    disccraft_transcode::front::set_raise_started(raise_thread);
+}
+
+/// M6.1698: has `thread`, which plays or shows, come before the program's others from now on, from another thread: before
+/// it first runs, when it was just started.
+fn raise_thread(thread: &std::thread::JoinHandle<()>) {
+    imp::raise_thread(thread);
 }
 
 /// Has the system not slow the program with the number `process` (the system's process id) down to save power from now on:
@@ -178,6 +185,25 @@ mod imp {
         }
     }
 
+    pub(super) fn raise_thread(thread: &std::thread::JoinHandle<()>) {
+        use std::os::windows::io::AsRawHandle;
+        let handle = thread.as_raw_handle() as isize;
+        // SAFETY: the handle is the thread's own, which `thread` keeps open while it is borrowed here (also after the thread
+        // ended); nothing else is passed but a documented number.
+        unsafe {
+            SetThreadPriority(handle, HIGHEST);
+        }
+    }
+
+    /// The priority of `thread` (`THREAD_PRIORITY_*`).
+    #[cfg(test)]
+    pub(super) fn priority_of(thread: &std::thread::JoinHandle<()>) -> i32 {
+        use std::os::windows::io::AsRawHandle;
+        let handle = thread.as_raw_handle() as isize;
+        // SAFETY: as in `raise_thread`; the function only reads the thread's priority.
+        unsafe { GetThreadPriority(handle) }
+    }
+
     /// The size of a [`PowerThrottling`], as the functions take it.
     const SIZE: u32 = size_of::<PowerThrottling>() as u32;
 
@@ -249,6 +275,8 @@ mod imp {
 
     pub(super) fn raise_this_thread(_yes: bool) {}
 
+    pub(super) fn raise_thread(_thread: &std::thread::JoinHandle<()>) {}
+
     pub(super) fn full_speed(_process: u32) -> bool {
         false
     }
@@ -260,7 +288,9 @@ mod imp {
 
 #[cfg(all(test, windows))]
 mod tests {
-    use super::{at_full_speed, full_speed, give_way, imp, is_at_full_speed, raise_this_thread};
+    use super::{
+        at_full_speed, full_speed, give_way, imp, is_at_full_speed, raise_this_thread, raise_thread,
+    };
 
     /// M6.1342: the execution speed's throttling is turned off for the program asked for; there is none with the number 0.
     #[test]
@@ -335,5 +365,22 @@ mod tests {
         raise_this_thread(false);
         assert!(give_way(false));
         assert_eq!(imp::now(), (imp::NORMAL, imp::USUAL));
+    }
+
+    /// M6.1698: a thread that was just started comes first, raised by the thread that started it.
+    #[test]
+    fn a_thread_is_raised_by_the_one_that_started_it() {
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let (tell, told) = std::sync::mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            let _ = wait.recv();
+            let _ = tell.send(imp::now().1);
+        });
+        assert_eq!(imp::priority_of(&thread), imp::USUAL);
+        raise_thread(&thread);
+        assert_eq!(imp::priority_of(&thread), imp::HIGHEST);
+        go.send(()).unwrap();
+        assert_eq!(told.recv().unwrap(), imp::HIGHEST);
+        thread.join().unwrap();
     }
 }

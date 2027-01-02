@@ -304,7 +304,7 @@ fn display_place(
 }
 
 /// The preview's window: the picture with the bar under it, or the bar alone.
-const BAR_WINDOW: &str = "disccraft_project_preview";
+pub(crate) const BAR_WINDOW: &str = "disccraft_project_preview";
 /// The window of the picture that fills a display.
 const FULL_SCREEN_WINDOW: &str = "disccraft_project_preview_fullscreen";
 
@@ -1631,24 +1631,34 @@ impl DiscCraftApp {
         if ui.ctx().memory(|memory| memory.focused().is_some()) {
             return;
         }
-        if let Some(larger) = preview_zoom_key(ui)
+        let steps = preview_zoom_key(ui);
+        if steps != 0
             && let Some(open) = self.project_preview.as_mut()
         {
-            open.zoom = stepped_zoom(open.zoom, larger);
+            // (M6.1742: a step for each press.)
+            for _ in 0..steps.unsigned_abs() {
+                open.zoom = stepped_zoom(open.zoom, steps > 0);
+            }
         }
         if !self.preview.open {
             return;
         }
         let command = egui::Modifiers::COMMAND;
+        // (M6.1742: a chapter for each press.)
         let chapter = [
             (egui::Key::ArrowLeft, "previous"),
             (egui::Key::ArrowRight, "next"),
         ]
         .into_iter()
-        .find(|(key, _)| ui.input_mut(|input| input.consume_key(command, *key)))
-        .map(|(_, key)| key);
-        if let Some(key) = chapter.filter(|_| self.preview.title.is_some()) {
-            self.press_preview_key(key);
+        .map(|(key, name)| {
+            let times = ui.input_mut(|input| crate::panel_keys::presses(input, command, key));
+            (name, times)
+        })
+        .find(|(_, times)| *times > 0);
+        if let Some((key, times)) = chapter.filter(|_| self.preview.title.is_some()) {
+            for _ in 0..times {
+                self.press_preview_key(key);
+            }
         }
         let pressed = |key| ui.input(|input| !input.modifiers.command && input.key_pressed(key));
         let digit = [
@@ -1690,7 +1700,21 @@ impl DiscCraftApp {
         });
         let space = pressed(egui::Key::Space);
         if let Some(key) = remote {
-            self.press_remote(key);
+            // M6.1742: an arrow for each press (as a remote's pressed one by one); the others once.
+            let arrow = match key {
+                RemoteKey::Up => Some(egui::Key::ArrowUp),
+                RemoteKey::Down => Some(egui::Key::ArrowDown),
+                RemoteKey::Left => Some(egui::Key::ArrowLeft),
+                RemoteKey::Right => Some(egui::Key::ArrowRight),
+                _ => None,
+            };
+            let times = arrow.map_or(1, |arrow| {
+                let times = ui.input(|input| input.num_presses(arrow));
+                times.clamp(1, crate::panel_keys::MOST_PRESSES)
+            });
+            for _ in 0..times {
+                self.press_remote(key);
+            }
         } else if space && self.preview.title.is_some() {
             if self.preview_paused {
                 self.preview_paused = false;
@@ -1787,21 +1811,29 @@ impl DiscCraftApp {
     }
 }
 
-/// Whether a key that makes the preview's picture larger (`Some(true)`) or smaller was pressed: Ctrl+= and Ctrl+-, or
-/// + and - alone (the numeric keypad's, as egui tells no keypad from the main keys).
-fn preview_zoom_key(ui: &Ui) -> Option<bool> {
+/// How many steps larger (positive) or smaller the keys pressed this pass make the preview's picture: Ctrl+= and Ctrl+-,
+/// or `+` and `-` alone (the numeric keypad's, as egui tells no keypad from the main keys). M6.1742: a step for each press
+/// (it was one step however many times they were pressed in a pass, and the first of the keys pressed said which way).
+fn preview_zoom_key(ui: &Ui) -> i32 {
     let (command, none) = (egui::Modifiers::COMMAND, egui::Modifiers::NONE);
     [
-        (command, egui::Key::Equals, true),
-        (command, egui::Key::Plus, true),
-        (none, egui::Key::Plus, true),
-        (command, egui::Key::Minus, false),
-        (none, egui::Key::Minus, false),
+        (command, egui::Key::Equals, 1),
+        (command, egui::Key::Plus, 1),
+        (none, egui::Key::Plus, 1),
+        (command, egui::Key::Minus, -1),
+        (none, egui::Key::Minus, -1),
     ]
     .into_iter()
-    .find(|(modifiers, key, _)| ui.input_mut(|input| input.consume_key(*modifiers, *key)))
-    .map(|(_, _, larger)| larger)
+    .map(|(modifiers, key, step)| {
+        let times = ui.input_mut(|input| crate::panel_keys::presses(input, modifiers, key));
+        step * i32::try_from(times).unwrap_or(0)
+    })
+    .sum::<i32>()
+    .clamp(-MOST_ZOOMS, MOST_ZOOMS)
 }
+
+/// M6.1742: the most steps of [`preview_zoom_key`] a pass goes (more than [`PREVIEW_ZOOMS`] has).
+const MOST_ZOOMS: i32 = 16;
 
 /// The magnification of [`PREVIEW_ZOOMS`] next to `zoom`, larger or smaller.
 fn stepped_zoom(zoom: MonitorZoom, larger: bool) -> MonitorZoom {
@@ -2456,6 +2488,54 @@ mod popup_tests {
 }
 
 #[cfg(test)]
+mod zoom_key_tests {
+    use egui::{Key, Modifiers};
+
+    /// M6.1742: the preview's zoom keys pressed several times in one pass (quickly one after another, which a busy window
+    /// gets in one pass) are as many steps, the two ways adding up, at most `MOST_ZOOMS`. (They were a step, the way of the
+    /// first key found.)
+    #[test]
+    fn the_zoom_keys_pressed_again_in_a_pass_are_as_many_steps() {
+        let steps = |keys: &[(Modifiers, Key)]| {
+            let ctx = egui::Context::default();
+            let events = keys
+                .iter()
+                .flat_map(|(modifiers, key)| {
+                    [true, false].map(|pressed| egui::Event::Key {
+                        key: *key,
+                        physical_key: None,
+                        pressed,
+                        repeat: false,
+                        modifiers: *modifiers,
+                    })
+                })
+                .collect();
+            let input = egui::RawInput {
+                events,
+                ..Default::default()
+            };
+            let mut found = 0;
+            let mut output = ctx.run_ui(input, |ui| found = super::preview_zoom_key(ui));
+            output.textures_delta.clear();
+            found
+        };
+        let (none, command) = (Modifiers::NONE, Modifiers::COMMAND);
+        assert_eq!(steps(&[(none, Key::Plus)]), 1);
+        assert_eq!(steps(&[(none, Key::Plus); 3]), 3);
+        assert_eq!(
+            steps(&[
+                (command, Key::Equals),
+                (command, Key::Minus),
+                (none, Key::Minus)
+            ]),
+            -1
+        );
+        assert_eq!(steps(&[(none, Key::Minus); 20]), -super::MOST_ZOOMS);
+        assert_eq!(steps(&[]), 0);
+    }
+}
+
+#[cfg(test)]
 mod pad_tests {
     use super::pad_part;
     use crate::monitor::RemoteKey;
@@ -2813,9 +2893,22 @@ mod rendered_menu_tests {
         assert_eq!(device.played.lock().unwrap().opened, 1);
     }
 
+    /// The players' workers of the files whose path has the mark in it wait before they open them, until this goes (also when
+    /// the test fails before it lets them).
+    struct HeldOpens(&'static str);
+
+    impl Drop for HeldOpens {
+        fn drop(&mut self) {
+            disccraft_engine::hold_player_opens_for_tests(self.0, false);
+        }
+    }
+
     /// M6.1673: the preview closed closes the files of the build's cache that it played (a menu rendered there). They
     /// stayed open until DiscCraft quit, also after File ▸ New, and on Windows the cache's folder (of a project not saved
-    /// yet, the disc's folder it is in) could not be renamed, moved or deleted, nor its drive taken out.
+    /// yet, the disc's folder it is in) could not be renamed, moved or deleted, nor its drive taken out. M6.1733: and so does
+    /// the worker of a play of the menu made ready to come next that opens the file only after that (held so, as on a busy
+    /// computer), once it ends: it kept the file open. (M6.1751: moved once every worker of the file ended, not only the one
+    /// held: a closed preview does not wait for them, and each reads the file until it ends, late on a busy computer.)
     #[test]
     fn the_preview_closed_lets_go_of_what_it_played_from_the_cache() {
         let dir = disccraft_test_support::TempDir::new("preview-lets-go").unwrap();
@@ -2842,6 +2935,9 @@ mod rendered_menu_tests {
             play.shown()?;
             play.path.clone()
         };
+        let mark = "preview-lets-go";
+        // (Its workers are counted from here on.)
+        disccraft_engine::hold_player_opens_for_tests(mark, false);
         window.app.open_project_preview(json!({}));
         let _ = window.settle();
         let _ = window.click("Render");
@@ -2852,6 +2948,25 @@ mod rendered_menu_tests {
         }
         let rendered = shown(&window).expect("the rendered menu played");
         assert!(rendered.starts_with(&disc), "{}", rendered.display());
+        // (A play of it made ready now, whose worker waits to open it.)
+        disccraft_engine::hold_player_opens_for_tests(mark, true);
+        let held = HeldOpens(mark);
+        window
+            .app
+            .preview_motion
+            .as_mut()
+            .unwrap()
+            .ready_from(0.0, Some(48_000));
+        let waited = |done: &dyn Fn((u64, u64)) -> bool| {
+            let started = Instant::now();
+            while !done(disccraft_engine::held_player_opens_for_tests(mark))
+                && started.elapsed() < disccraft_test_support::LONGEST_WAIT
+            {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            disccraft_engine::held_player_opens_for_tests(mark)
+        };
+        let _ = waited(&|(holding, _)| holding > 0);
 
         let ctx = window.ctx.clone();
         window.app.close_project_preview_window(&ctx);
@@ -2860,6 +2975,32 @@ mod rendered_menu_tests {
         }
         assert!(window.app.preview_motion.is_none());
         assert!(!disccraft_transcode::media_open(&rendered));
+        drop(held);
+        let (holding, ended) = waited(&|(holding, ended)| ended >= holding);
+        assert_eq!(
+            (
+                holding > 0,
+                ended,
+                disccraft_transcode::media_open(&rendered)
+            ),
+            (true, holding, false),
+            "the file opened after the preview closed is open"
+        );
+        // (The play that was shown, and one the preview had made ready itself, may still read it: let go of, not ended.)
+        let started = Instant::now();
+        while disccraft_engine::player_workers_for_tests(mark) > 0
+            && started.elapsed() < disccraft_test_support::LONGEST_WAIT
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            (
+                disccraft_engine::player_workers_for_tests(mark),
+                disccraft_transcode::media_open(&rendered)
+            ),
+            (0, false),
+            "the workers of the closed preview's plays ended, and the file is closed"
+        );
         let moved = dir.join("moved");
         std::fs::rename(&disc, &moved).expect("the disc's folder with the cache in it moved");
         std::fs::rename(&moved, &disc).unwrap();
@@ -3188,11 +3329,16 @@ mod left_off_tests {
     /// in a menu.
     #[test]
     fn menu_in_a_menu_goes_back_to_the_title() {
-        use egui::accesskit::Action;
         for kind in ["dvd", "bluRay"] {
             for key in [None, Some(egui::Key::Insert)] {
                 let dir = disccraft_test_support::TempDir::new("preview-menu-in-menu").unwrap();
-                let (mut window, _, _, _) = window(dir.path(), kind, false);
+                let (mut window, film, _, _) = window(dir.path(), kind, false);
+                // M6.1795: the film plays again and again: back in it, it plays on, and on a busy computer the two seconds
+                // left of it were over before the window was looked at (it went on to where a title without an end action
+                // does).
+                let again =
+                    json!({ "timeline": film.0, "target": { "timeline": film.0, "chapter": 0 } });
+                let _ = window.run("timeline.setEndAction", again);
                 window.app.open_project_preview(json!({}));
                 window.ctx.enable_accesskit();
                 let _ = window.settle();
@@ -3200,7 +3346,7 @@ mod left_off_tests {
                     if let Some(key) = key {
                         crate::menu_bar_tests::key(window, key);
                     } else {
-                        window.ask("Menu", Action::Click);
+                        window.press_button("Menu");
                     }
                     let _ = window.pass(Vec::new());
                 };
@@ -3231,12 +3377,35 @@ mod left_off_tests {
         }
     }
 
+    /// M6.1795: a test that presses the preview's Menu button presses that one, not the menu bar's Menu or the Monitor's,
+    /// in whatever order assistive technology was told of them. (It took the last one: now and then, on a busy computer, the
+    /// menu bar's, and the preview stayed where it was.)
+    #[test]
+    fn the_button_a_test_presses_does_not_depend_on_the_order() {
+        for other_way in [false, true] {
+            let dir = disccraft_test_support::TempDir::new("preview-pressed").unwrap();
+            let (mut window, _, _, _) = window(dir.path(), "dvd", false);
+            window.app.open_project_preview(json!({}));
+            window.ctx.enable_accesskit();
+            window.app.send_remote(RemoteKey::Enter);
+            // (Paused: the title does not play to its end meanwhile.)
+            window.app.preview_paused = true;
+            let _ = window.settle();
+            let shown = |window: &Window| window.app.preview_info_lines()[0].1.clone();
+            assert_eq!(shown(&window), "Film", "{other_way}");
+            if other_way {
+                window.told_in_another_order();
+            }
+            window.press_button("Menu");
+            assert_eq!(shown(&window), "Main", "{other_way}");
+        }
+    }
+
     /// M6.1659: the preview's buttons and keys do nothing where the disc prohibits them, also on a paused title, which stays
     /// paused; they work where it does not. Before, Stop closed the preview, Pause paused, the others went on, and a
     /// prohibited Menu key said that the timeline had no menu.
     #[test]
     fn what_the_disc_prohibits_does_nothing_in_the_window() {
-        use egui::accesskit::Action;
         let dir = disccraft_test_support::TempDir::new("preview-prohibited").unwrap();
         let (mut window, film, main, _) = window(dir.path(), "dvd", false);
         let ops = [
@@ -3286,9 +3455,9 @@ mod left_off_tests {
                     let preview = window.app.project_preview.as_mut().unwrap();
                     preview.chapter_text = "2".to_owned();
                     let _ = window.settle();
-                    window.ask(name, Action::Click);
+                    window.press_button(name);
                 } else {
-                    window.ask(name, Action::Click);
+                    window.press_button(name);
                 }
                 let stays = window.app.preview_paused && window.app.preview.title.is_some();
                 if stays != prohibited || prohibited && window.app.status != before {
@@ -3299,7 +3468,7 @@ mod left_off_tests {
             window.app.open_project_preview(json!({}));
             window.app.send_remote(RemoteKey::Enter);
             let _ = window.pass(Vec::new());
-            window.ask("Pause", Action::Click);
+            window.press_button("Pause");
             if window.app.preview.title.is_some() && window.app.preview_paused == prohibited {
                 wrong.push("Pause".to_owned());
             }

@@ -294,7 +294,14 @@ fn run_usage(session: &mut Session, _params: &Value) -> CommandResult {
         .timelines
         .values()
         .map(|timeline| {
-            let sizes = disccraft_dvd::clip_sizes(&session.project, timeline, e.video_bitrate);
+            // (M6.1712: an SD Blu-ray's title of another format at the rate it is encoded at.)
+            let project = &session.project;
+            let rate = if e.hd_on_sd_bitrate > 0 && disccraft_dvd::hd_on_sd(project, timeline) {
+                disccraft_dvd::hd_on_sd_title_bitrate(project, timeline, e.hd_on_sd_bitrate)
+            } else {
+                e.video_bitrate
+            };
+            let sizes = disccraft_dvd::clip_sizes(&session.project, timeline, rate);
             serde_json::json!({
                 "timeline": timeline.id.0,
                 "videos": sizes.videos,
@@ -318,6 +325,8 @@ fn run_usage(session: &mut Session, _params: &Value) -> CommandResult {
         "fittedBytes": e.fitted_bytes,
         // M6.498: what multiplexing adds (in estimatedBytes), and a DVD9's layers at a manual layer break.
         "muxBytes": e.mux_bytes,
+        // M6.1694: what the file system and the navigation files take (in estimatedBytes).
+        "fileSystemBytes": e.file_system_bytes,
         "layers": e.layers.map(|layers| serde_json::json!({
             "layer0Bytes": layers.layer0_bytes,
             "layer0MaxBytes": layers.layer0_max,

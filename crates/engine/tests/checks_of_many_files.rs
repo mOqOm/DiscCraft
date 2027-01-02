@@ -178,6 +178,57 @@ fn a_projects_files_are_not_opened_again_by_its_checks() {
     assert_eq!(first, again);
 }
 
+/// M6.1722: so they do with the cache of the build they speak of there, of videos converted all the same (a rate of their
+/// own on a DVD) and of those an HD Blu-ray's build encodes itself: the keys of what the build makes of them open none of
+/// the files again. They asked each file whether its sound had channels misplaced, which opened one without sound again
+/// each time, and (an HD title's) what its pixels are, which opened each again.
+#[test]
+fn the_keys_of_what_a_build_makes_open_no_file_again() {
+    let _alone = ALONE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let dir = TempDir::new("checks-of-many").unwrap();
+    let mut project = many_timelines(&dir);
+    let assets: Vec<_> = project.assets.keys().copied().collect();
+    for asset in assets {
+        project.set_asset_transcode(asset, Some(4_000)).unwrap();
+    }
+    let mut hd = project.clone();
+    hd.settings.kind = DiscKind::BluRay;
+    hd.settings.bd_video = disccraft_project::BdVideo::Hd720p23;
+    // (Encoded by the Blu-ray's build itself: a Blu-ray preset of their own.)
+    for found in hd.assets.values_mut() {
+        found.bluray_transcode = Some(disccraft_project::BlurayTranscode {
+            kbps: 8_000,
+            max_kbps: 12_000,
+            preset: String::new(),
+            quality: disccraft_project::BEST_QUALITY,
+            mode: disccraft_project::TranscodeMode::Vbr,
+        });
+    }
+    until_read(&project);
+    let opened_again = |project: &Project, name: &str| {
+        let build = dir.join(name);
+        std::fs::create_dir_all(build.join("disccraft-cache")).unwrap();
+        let first = refreshed(project, &build);
+        let opened = disccraft_transcode::files_opened();
+        let again = refreshed(project, &build);
+        let untranscoded = (again[2]["assets"].as_array().into_iter().flatten())
+            .filter(|asset| asset["status"] == "untranscoded")
+            .count();
+        (
+            disccraft_transcode::files_opened() - opened,
+            untranscoded,
+            first == again,
+        )
+    };
+    assert_eq!(
+        (opened_again(&project, "dvd"), opened_again(&hd, "hd")),
+        ((0, FILES, true), (0, FILES, true)),
+        "files opened again, untranscoded, the same answers"
+    );
+}
+
 /// M6.1431, a measurement: `DISCCRAFT_CHECK_FILES` files (200) put in a project as the window has them, read as it reads
 /// them while the first check is made, then checked again once they are read, and once more. How many times the files
 /// were opened in each, and how long each took.

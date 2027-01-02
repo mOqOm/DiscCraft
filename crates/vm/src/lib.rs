@@ -36,8 +36,8 @@ pub use model::{
     TitleSetModel, load_video_ts, load_video_ts_from,
 };
 pub use verify::{
-    DiscFormat, Problem, Severity, StreamFacts, VerifyReport, counted, verify_disc, verify_disc_as,
-    verify_files, verify_files_as, verify_streams, verify_streams_as,
+    DiscFormat, H264Messages, Problem, Severity, StreamFacts, VerifyReport, counted, verify_disc,
+    verify_disc_as, verify_files, verify_files_as, verify_streams, verify_streams_as,
 };
 
 /// Errors returned by the DVD VM simulator.

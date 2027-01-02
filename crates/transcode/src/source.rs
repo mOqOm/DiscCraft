@@ -9,7 +9,7 @@ use filmcraft_media::reader::open_reader;
 use filmcraft_media::{FrameRequest, MediaError, MediaInfo, MediaKind, MediaSource, SharedReader};
 use filmcraft_time::{FrameRate, Tick};
 
-use crate::file_start::CutStart;
+use crate::file_start::{CutStart, Nearest};
 use crate::frame_grid::Shown;
 use crate::moved_sound::Moved;
 use crate::pulldown::{self, Timeline};
@@ -33,6 +33,8 @@ pub(crate) struct Source {
     shown: Option<Shown>,
     /// M6.838: where the pictures start, for a file cut just before one of them.
     cut: Option<CutStart>,
+    /// M6.1789: how much earlier they are shown on the disc it is converted for, when they start just after one of its own.
+    nearest: Option<Nearest>,
     /// M6.859: the length of the file with the sound after its picture's end, for one whose length was cut to that
     /// ([`to_its_picture_end`]).
     with_the_sound: Option<Tick>,
@@ -250,6 +252,7 @@ impl Source {
                     stream: 0,
                     shown: None,
                     cut: None,
+                    nearest: None,
                     with_the_sound: None,
                     same_times: None,
                     bright: None,
@@ -404,7 +407,15 @@ impl Source {
                     }));
                 }
             }
-            None => self.shown = Shown::of(&self.path, rate),
+            None => {
+                self.shown = Shown::of(&self.path, rate);
+                // (A file cut just before a picture has its own start.)
+                self.nearest = self
+                    .cut
+                    .is_none()
+                    .then(|| Nearest::of(&self.path, rate, self.shown.as_ref()))
+                    .flatten();
+            }
         }
         self
     }
@@ -427,9 +438,11 @@ impl Source {
     /// The time (100 ns units) the picture the file shows at `time` really has ([`Source::on_a_disc_of`]).
     pub(crate) fn own_time(&self, time: i64) -> i64 {
         let time = self.cut.map_or(time, |cut| cut.shown_at(time));
-        self.shown
+        let time = self
+            .shown
             .as_ref()
-            .map_or(time, |shown| shown.own_time(time))
+            .map_or(time, |shown| shown.own_time(time));
+        self.nearest.map_or(time, |nearest| nearest.shown_at(time))
     }
 
     /// How many sound streams the file has.
@@ -446,7 +459,9 @@ impl Source {
 
     /// How much later than it is asked to the source looks for its pictures by itself.
     pub(crate) fn looks_later(&self) -> i64 {
-        let of_its_own = self.shown.is_some() || self.cut.is_some_and(|cut| cut.looks_later());
+        let of_its_own = self.shown.is_some()
+            || self.nearest.is_some()
+            || self.cut.is_some_and(|cut| cut.looks_later());
         if of_its_own {
             crate::stream_fields::SLACK
         } else {
@@ -481,9 +496,17 @@ impl Source {
         Ok(Some((*nits, frame)))
     }
 
+    /// M6.1794: whether a disc's picture at `time` comes after the file's last one: of pictures shown a little earlier than
+    /// their times ([`Nearest`]), the last one ends as much earlier (it was shown for one more of the disc's).
+    pub(crate) fn is_over(&self, time: Tick) -> bool {
+        let time = self.nearest.map_or(time, |nearest| nearest.asked(time));
+        time >= self.info().duration
+    }
+
     /// Request one decoded video frame at `time`.
     pub(crate) fn video_frame(&self, time: Tick) -> Result<Arc<VideoFrame>, TranscodeError> {
         self.shows();
+        let time = self.nearest.map_or(time, |nearest| nearest.asked(time));
         let time = self.shown.as_ref().map_or(time, |shown| shown.asked(time));
         let time = self.cut.map_or(time, |cut| cut.asked(time));
         // With a timeline: the frame showing at `time`, asked for where FilmCraft's even spacing puts it. M6.769: with
@@ -727,6 +750,25 @@ impl Source {
             return Ok(source);
         }
         let slot = crate::media_cache::slot(&key);
+        // M6.1788: an edit the window puts off (`crate::PutOff`) does not open a program or transport stream, nor wait while
+        // another thread opens a file: it is put off until the file is open ([`put_off_for`]). The media reader reads all of a
+        // program or transport stream to open it, and of a recording whose Dolby Digital is taken out (its form changes, or
+        // its times waver: `crate::ts_audio::misplayed`), all of its sound too, one unit after the other: Timeline ▸ Add Audio
+        // Track… of a recording just imported read 248 MB of the 42 MB file on the window's thread when no other thread had
+        // begun to open it (M6.1428 put off only an edit whose file's own index was not made yet), and waited for the
+        // opening when one had.
+        if crate::puts_off() {
+            // (`None`: being opened.)
+            let open = match slot.try_lock() {
+                Ok(held) => Some(held.is_some()),
+                Err(std::sync::TryLockError::Poisoned(held)) => Some(held.into_inner().is_some()),
+                Err(std::sync::TryLockError::WouldBlock) => None,
+            };
+            let opening = open.is_none_or(|open| !open && is_read_through_to_open(path));
+            if opening && put_off_for(path) {
+                return Err(still_opened(path));
+            }
+        }
         let source = {
             // Held while the file is opened: a second caller waits for this one's source.
             let mut held = slot
@@ -900,6 +942,7 @@ impl Source {
             stream: 0,
             shown: None,
             cut: CutStart::of(path),
+            nearest: None,
             with_the_sound,
             same_times: None,
             bright: None,
@@ -1029,6 +1072,32 @@ fn opened_mpeg(
     // M6.1199: MPEG-2 as long as its pictures are shown.
     let timing = timing.map(|timing| by_its_fields(timing, file, path));
     Ok((media, timing, moved))
+}
+
+/// M6.1788: whether an edit the window puts off (`crate::PutOff`) is put off until the file at `path` is open: opened on a
+/// thread of its own (begun here; `crate::warming` is true of it meanwhile), the file noted as not read ([`crate::note_unread`]),
+/// and the edit made again once it is open. Not on another thread, nor when that thread cannot be begun (or the file is open by
+/// now): it is opened here then, as before.
+pub(crate) fn put_off_for(path: &Path) -> bool {
+    if !crate::puts_off() {
+        return false;
+    }
+    crate::media_cache::warm(path);
+    let begun = crate::media_cache::warming(path);
+    if begun {
+        crate::note_unread(path);
+    }
+    begun
+}
+
+/// M6.1788: the error of an opening put off ([`put_off_for`]).
+fn still_opened(path: &Path) -> TranscodeError {
+    TranscodeError::Decode(format!("{}: still being opened", path.display()))
+}
+
+/// M6.1788: whether the file at `path` is read through to be opened: a program or transport stream (by its first bytes).
+fn is_read_through_to_open(path: &Path) -> bool {
+    crate::ts_probe::looks_like_ts(path) || crate::ts_probe::looks_like_ps(path)
 }
 
 /// `frames` sample frames at `sample_rate` from `start` on, of sound that starts `by` later than `start` counts from

@@ -311,8 +311,9 @@ struct Focused {
     marked: bool,
 }
 
-fn focused_key() -> egui::Id {
-    egui::Id::unique("disccraft focused by hand")
+/// (M6.1764: of the window, as `crate::panel_keys`' canvas.)
+fn focused_key(ctx: &egui::Context) -> egui::Id {
+    egui::Id::unique("disccraft focused by hand").with(ctx.viewport_id())
 }
 
 fn note_focus(response: &egui::Response, what: &Item) {
@@ -347,13 +348,15 @@ fn note_focus_of(response: &egui::Response, hand: Hand) {
         seen: response.interact_rect,
         marked: false,
     };
-    ctx.data_mut(|data| data.insert_temp(focused_key(), found));
+    let key = focused_key(ctx);
+    ctx.data_mut(|data| data.insert_temp(key, found));
 }
 
 /// M6.1187: what the widget `id` with the keyboard is, when it is drawn by hand and was seen in this pass of the window
 /// or the one before (the window's keys are read before its panels are drawn).
 pub(crate) fn hand_drawn(ctx: &egui::Context, id: egui::Id) -> Option<Hand> {
-    let found = ctx.data(|data| data.get_temp::<Focused>(focused_key()))?;
+    let key = focused_key(ctx);
+    let found = ctx.data(|data| data.get_temp::<Focused>(key))?;
     let recent = found.pass.saturating_add(1) >= ctx.cumulative_pass_nr();
     (found.id == id && found.window == ctx.viewport_id() && recent).then_some(found.hand)
 }
@@ -508,7 +511,8 @@ pub(crate) fn note_keys(input: &egui::RawInput, ctx: &egui::Context) {
 /// while the keyboard was used last ([`keyboard_used`]): egui's own widgets show their focus so too.
 pub(crate) fn mark_focus(ctx: &egui::Context) {
     let used = keyboard_used(ctx);
-    let Some(mut found) = ctx.data(|data| data.get_temp::<Focused>(focused_key())) else {
+    let key = focused_key(ctx);
+    let Some(mut found) = ctx.data(|data| data.get_temp::<Focused>(key)) else {
         return;
     };
     let here = found.window == ctx.viewport_id() && found.pass == ctx.cumulative_pass_nr();
@@ -516,7 +520,7 @@ pub(crate) fn mark_focus(ctx: &egui::Context) {
         return;
     }
     found.marked = true;
-    ctx.data_mut(|data| data.insert_temp(focused_key(), found));
+    ctx.data_mut(|data| data.insert_temp(key, found));
     let line = egui::Stroke::new(crate::theme::HAIRLINE, crate::theme::FOCUS_OUTLINE);
     ctx.layer_painter(found.layer)
         .with_clip_rect(found.seen)
@@ -987,6 +991,33 @@ mod tests {
         assert!(!window.app.panel_front(Panel::Layers));
         let _ = window.press(Key::F6, Modifiers::NONE);
         assert!(window.app.panel_front(Panel::Layers));
+    }
+
+    /// M6.1742: Ctrl+F6 and Shift+Ctrl+F6 pressed several times in one pass (quickly one after another, which a busy
+    /// window gets in one pass) go as many panels as pressed one by one, on round from the last to the first. (They went
+    /// one.)
+    #[test]
+    fn ctrl_f6_pressed_again_in_a_pass_goes_as_many_panels() {
+        let dir = disccraft_test_support::TempDir::new("panel-keys-again").unwrap();
+        let mut window = window(&dir);
+        let drawn: Vec<Panel> = window
+            .app
+            .panel_bodies
+            .iter()
+            .map(|(panel, _)| *panel)
+            .collect();
+        assert!(drawn.len() > 3, "{drawn:?}");
+        let (on, back) = (Modifiers::COMMAND, Modifiers::COMMAND | Modifiers::SHIFT);
+        let _ = window.press_times(Key::F6, on, 3);
+        let three = window.app.active_panel;
+        let _ = window.press_times(Key::F6, back, 2);
+        let back_two = window.app.active_panel;
+        let _ = window.press_times(Key::F6, on, drawn.len());
+        assert_eq!(
+            (three, back_two, window.app.active_panel),
+            (Some(drawn[2]), Some(drawn[0]), Some(drawn[0])),
+            "{drawn:?}"
+        );
     }
 
     /// The rows (and tiles) told of in the body of `panel`, from the top: each one's id, name and whether it is chosen.
@@ -3569,6 +3600,262 @@ mod tests {
         assert_eq!(window.app.session.project.menus.len(), menus - 1);
     }
 
+    /// M6.1692 (Encore CS6, docs/encore-behavior.md 9.158): the Flowchart and the Monitor in use grey the Edit menu as
+    /// the Properties panel does (all but Undo, Redo, History and Preferences), with a menu chosen and copied, and the
+    /// keys of its grey rows do nothing there: Delete leaves the menu, Ctrl+V and Ctrl+D make no copy of it. A
+    /// right-click on the Monitor opens no menu, as Encore's.
+    #[test]
+    fn the_edit_menu_is_grey_in_the_flowchart_and_the_monitor() {
+        use crate::actions::Action as Row;
+        let dir = disccraft_test_support::TempDir::new("edit-in-flowchart").unwrap();
+        let (mut window, _, _, _, _) = two_picked_menus(&dir);
+        click_named_row(&mut window, "Picked A", "Menu", Modifiers::NONE);
+        window.app.active_panel = Some(Panel::Project);
+        window.app.queued_actions.push(Row::Copy);
+        let _ = window.settle();
+        let rows = |window: &Window| {
+            let mut rows = EditRows::default();
+            window.app.edit_menu(&mut rows);
+            rows.0
+        };
+        assert!(
+            rows(&window).contains(&(Row::Paste, true)),
+            "{:?}",
+            rows(&window)
+        );
+        let mut wrong = Vec::new();
+        for panel in [Panel::Flowchart, Panel::Monitor] {
+            window.app.show_panel(panel);
+            let _ = window.settle();
+            window.app.active_panel = Some(panel);
+            for (row, enabled) in rows(&window) {
+                let kept = matches!(row, Row::Undo | Row::Redo | Row::Preferences);
+                if enabled && !kept {
+                    wrong.push(format!("{panel:?}: {row:?} not grey"));
+                }
+            }
+            for (key, what) in [
+                (Key::Delete, "Delete"),
+                (Key::V, "Ctrl+V"),
+                (Key::D, "Ctrl+D"),
+            ] {
+                let menus = window.app.session.project.menus.len();
+                window.app.active_panel = Some(panel);
+                let held = if key == Key::Delete {
+                    Modifiers::NONE
+                } else {
+                    Modifiers::COMMAND
+                };
+                let _ = window.press(key, held);
+                let now = window.app.session.project.menus.len();
+                if now != menus {
+                    wrong.push(format!("{panel:?}: {what} made {menus} menus {now}"));
+                }
+            }
+        }
+        // The Monitor's picture right-clicked: no menu opens.
+        window.app.show_panel(Panel::Monitor);
+        let _ = window.settle();
+        let monitor = window
+            .app
+            .panel_bodies
+            .iter()
+            .find(|(panel, _)| *panel == Panel::Monitor)
+            .map(|(_, body)| body.center())
+            .unwrap();
+        let _ = window.click_at(monitor, egui::PointerButton::Secondary);
+        let opened: Vec<String> = window
+            .told()
+            .iter()
+            .filter(|(_, node)| {
+                matches!(
+                    node.role(),
+                    Role::MenuItem | Role::MenuItemCheckBox | Role::MenuItemRadio
+                ) && node.bounds().is_some_and(|bounds| bounds.y0 > 40.0)
+            })
+            .map(|(_, node)| node.label().unwrap_or("").to_owned())
+            .collect();
+        assert_eq!(window.app.active_panel, Some(Panel::Monitor));
+        assert!(opened.is_empty(), "the Monitor's right-click: {opened:?}");
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// M6.1692 (Encore CS6, docs/encore-behavior.md 9.158): a button chosen in the Menus panel in use is copied, not
+    /// cut nor duplicated: Edit ▸ Cut and Duplicate are grey there and do nothing, their keys neither (Copy works); in
+    /// the Menu Viewer in use they work as before.
+    #[test]
+    fn a_button_chosen_in_the_menus_panel_is_not_cut_nor_duplicated() {
+        use crate::actions::Action as Row;
+        let dir = disccraft_test_support::TempDir::new("menus-panel-buttons").unwrap();
+        let mut window = window(&dir);
+        let menu = window.app.viewer_menu().unwrap();
+        let count = |window: &Window| {
+            let menu = window.app.session.project.menu(menu);
+            menu.map(|menu| menu.buttons.len()).unwrap()
+        };
+        let rows = |window: &Window| {
+            let mut rows = EditRows::default();
+            window.app.edit_menu(&mut rows);
+            rows.0
+                .into_iter()
+                .filter(|(row, _)| matches!(row, Row::Cut | Row::Copy | Row::Duplicate))
+                .collect::<Vec<_>>()
+        };
+        window.app.show_panel(Panel::Menus);
+        let _ = window.settle();
+        let listed = rows_in(&window, Panel::Menus);
+        let first = listed
+            .iter()
+            .find(|(_, name, _)| !name.ends_with(", Menu"))
+            .unwrap();
+        window.ask_of(first.0, Action::Focus);
+        let _ = window.press(Key::Home, Modifiers::NONE);
+        assert_eq!(window.app.selected_buttons, [0]);
+        let before = count(&window);
+        let mut seen = Vec::new();
+        for panel in [Panel::Menus, Panel::MenuViewer] {
+            window.app.active_panel = Some(panel);
+            let shown = rows(&window);
+            let mut made = Vec::new();
+            // (As their keys and rows ask: the test window's Ctrl+X is no Cut event.)
+            for action in [Row::Duplicate, Row::Cut] {
+                window.app.active_panel = Some(panel);
+                window.app.queued_actions.push(action);
+                let _ = window.settle();
+                made.push(count(&window));
+                if count(&window) != before {
+                    let _ = window.press(Key::Z, Modifiers::COMMAND);
+                }
+                window.app.set_button_selection(menu, vec![0]);
+            }
+            seen.push((panel, shown, made));
+        }
+        assert_eq!(
+            seen,
+            [
+                (
+                    Panel::Menus,
+                    vec![
+                        (Row::Cut, false),
+                        (Row::Copy, true),
+                        (Row::Duplicate, false)
+                    ],
+                    vec![before, before]
+                ),
+                (
+                    Panel::MenuViewer,
+                    vec![(Row::Cut, true), (Row::Copy, true), (Row::Duplicate, true)],
+                    vec![before + 1, before - 1]
+                ),
+            ]
+        );
+    }
+
+    /// The Object menu's rows of actions and check rows, and whether each can be chosen (M6.1706).
+    #[derive(Default)]
+    struct ObjectRows(Vec<(crate::actions::Action, bool)>);
+
+    impl crate::menu_model::MenuSink for ObjectRows {
+        fn action(&mut self, action: crate::actions::Action, enabled: bool) {
+            self.0.push((action, enabled));
+        }
+        fn action_as(&mut self, _: &str, action: crate::actions::Action, enabled: bool) {
+            self.0.push((action, enabled));
+        }
+        fn check(&mut self, action: crate::actions::Action, _: bool) {
+            self.0.push((action, true));
+        }
+        fn check_if(&mut self, action: crate::actions::Action, _: bool, enabled: bool) {
+            self.0.push((action, enabled));
+        }
+        fn command(
+            &mut self,
+            _: String,
+            _: crate::menu_model::MenuCommand,
+            _: bool,
+            _: Option<bool>,
+        ) {
+        }
+        fn note(&mut self, _: &str) {}
+        fn separator(&mut self) {}
+        fn submenu(
+            &mut self,
+            _: &str,
+            _: bool,
+            build: &mut dyn FnMut(&mut dyn crate::menu_model::MenuSink),
+        ) {
+            build(self);
+        }
+    }
+
+    /// M6.1706 (Encore CS6, docs/encore-behavior.md 9.160): with two buttons chosen, every row of the Object menu is grey
+    /// while the Menus, Properties or Project panel is the one in use, and Align ▸ Top (its row, its key) and the arrow
+    /// keys move nothing; in the Menu Viewer and the Layers panel they work as before. Before, they worked from any
+    /// panel (also on a locked set of the menu's PSD chosen in the Menus panel, which Encore never moves).
+    #[test]
+    fn the_object_rows_work_in_the_menu_viewer_and_the_layers_panel_only() {
+        use crate::actions::Action as Row;
+        let dir = disccraft_test_support::TempDir::new("object-rows-panels").unwrap();
+        let mut window = window(&dir);
+        let menu = window.app.viewer_menu().unwrap();
+        let rects = |window: &Window| -> Vec<disccraft_project::Rect> {
+            let menu = window.app.session.project.menu(menu).unwrap();
+            menu.buttons.iter().map(|button| button.rect).collect()
+        };
+        assert!(rects(&window).len() >= 2, "{:?}", rects(&window));
+        let mut seen = Vec::new();
+        for panel in [
+            Panel::Menus,
+            Panel::Properties,
+            Panel::Project,
+            Panel::MenuViewer,
+            Panel::Layers,
+        ] {
+            window.app.set_button_selection(menu, vec![0, 1]);
+            window.app.active_panel = Some(panel);
+            let mut rows = ObjectRows::default();
+            window.app.object_items(&mut rows, Row::SpecifyLink.label());
+            let usable = rows.0.iter().filter(|(_, enabled)| *enabled).count();
+            let wanted = [
+                Row::AlignTop,
+                Row::AlignToSafeArea,
+                Row::SpecifyLink,
+                Row::BringToFront,
+            ]
+            .map(|row| {
+                rows.0
+                    .iter()
+                    .any(|(found, enabled)| *found == row && *enabled)
+            });
+            let before = rects(&window);
+            window.app.queued_actions.push(Row::AlignTop);
+            let _ = window.settle();
+            let aligned = rects(&window) != before;
+            if aligned {
+                let _ = window.press(Key::Z, Modifiers::COMMAND);
+            }
+            assert_eq!(rects(&window), before, "{panel:?}: undone");
+            window.app.set_button_selection(menu, vec![0, 1]);
+            window.app.active_panel = Some(panel);
+            let _ = window.press(Key::ArrowRight, Modifiers::NONE);
+            let nudged = rects(&window) != before;
+            if nudged {
+                let _ = window.press(Key::Z, Modifiers::COMMAND);
+            }
+            seen.push((panel, usable > 0, wanted, aligned, nudged));
+        }
+        assert_eq!(
+            seen,
+            [
+                (Panel::Menus, false, [false; 4], false, false),
+                (Panel::Properties, false, [false; 4], false, true),
+                (Panel::Project, false, [false; 4], false, true),
+                (Panel::MenuViewer, true, [true; 4], true, true),
+                (Panel::Layers, true, [true; 4], true, true),
+            ]
+        );
+    }
+
     /// M6.1269, as in Encore: a row dragged onto an item's row goes into the folder that item is in, and onto the
     /// empty part of the panel to the top level; what is made or imported while a folder is chosen goes into it, and
     /// beside the item chosen; File ▸ New ▸ Folder (Shift+Ctrl+N) is grey outside the Project panel.
@@ -4331,8 +4618,15 @@ mod tests {
     /// M6.1677, as in Encore CS6's Monitor (docs/encore-behavior.md 9.155): a subtitle or audio clip dragged along its
     /// track while the timeline plays takes the playhead to where it starts now, and the playback goes on from there; a
     /// video clip dragged stops it, and the playhead stays. (It went on from where it was.)
+    ///
+    /// M6.1738: where the playhead is after a drag is weighed against the time since: the playback goes on as time passes, and
+    /// the passes after a drag took 0.67 s on a busy computer, as long as the test's half a second (in the gate: "8.675333333333333
+    /// for 8.002", which is 8.002 and the time since the drag let go). And each drag is made from the timeline's start, as far
+    /// from where the clip goes as from the timeline's end (from where the one before took it, on a busy computer the playback
+    /// could come to the end before the next was let go).
     #[test]
     fn clips_moved_while_the_timeline_plays_take_the_playback_along() {
+        use std::time::Instant;
         let (dir, mut window, made) = several_clips();
         let id = made.timeline;
         for (name, shade) in [("first.png", 60_u8), ("second.png", 200)] {
@@ -4360,35 +4654,63 @@ mod tests {
                 .map(|(_, start, _)| start)
                 .unwrap()
         };
+        // A drag as `Window::drag` makes it; when it let go (before the pass that does).
+        let drag = |window: &mut Window, from: egui::Pos2, to: egui::Pos2| {
+            let button = |at, pressed| egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            let _ = window.pass(vec![egui::Event::PointerMoved(from), button(from, true)]);
+            for step in 1..=4_u8 {
+                let at = from + (to - from) * (f32::from(step) / 4.0);
+                let _ = window.pass(vec![egui::Event::PointerMoved(at)]);
+            }
+            let let_go = Instant::now();
+            let _ = window.pass(vec![button(to, false)]);
+            let _ = window.settle();
+            let_go
+        };
+        // The playhead as it plays on from `start` since `let_go` at the most (a frame shown is the one its time is in).
+        let played_on = |window: &Window, start: f64, let_go: Instant| {
+            let (here, since) = (at(window), let_go.elapsed().as_secs_f64());
+            assert!(
+                here > start - 0.5 && here < start + since + 0.1,
+                "{here} for {start}, {since:.3} s after it was let go"
+            );
+        };
+        // From the timeline's start, as it plays.
+        let from_the_start = |window: &mut Window| {
+            crate::timeline_view::set_playhead_seconds(&ctx, id, 0.0);
+            let _ = window.pass(Vec::new());
+            assert!(window.app.is_playing());
+            assert!(at(window) < 1.0, "back at {}", at(window));
+        };
         window.app.toggle_playback(&ctx);
         let _ = window.pass(Vec::new());
         assert!(window.app.playback.is_some());
         // Third (6 to 8 s), two seconds later.
+        from_the_start(&mut window);
         let from = clip_rect(&window, THIRD).center();
-        let _ = window.drag(from, from + by);
+        let let_go = drag(&mut window, from, from + by);
         let third = start_of(&mut window, "Third");
         assert!(third > 7.0, "moved to {third}");
         assert!(window.app.is_playing());
-        assert!(
-            (at(&window) - third).abs() < 0.5,
-            "{} for {third}",
-            at(&window)
-        );
+        played_on(&window, third, let_go);
         // The sound at 10 s, two seconds earlier.
+        from_the_start(&mut window);
         let from = nth_clip_rect(&window, FIRST_SOUND, 1).center();
-        let _ = window.drag(from, from - by);
+        let let_go = drag(&mut window, from, from - by);
         let sound = window.app.session.project.timeline(id).unwrap().audio[0]
             .more
             .first()
             .map_or(f64::NAN, |clip| f64::from(clip.start) * 1001.0 / 30_000.0);
         assert!(sound < 9.0, "moved to {sound}");
         assert!(window.app.is_playing());
-        assert!(
-            (at(&window) - sound).abs() < 0.5,
-            "{} for {sound}",
-            at(&window)
-        );
+        played_on(&window, sound, let_go);
         // The second picture, two seconds later: it stops where it is.
+        from_the_start(&mut window);
         let picture = on_canvas(&window, "Main, Timeline")
             .into_iter()
             .find(|(_, told, _)| told.starts_with("second"))
@@ -4401,8 +4723,11 @@ mod tests {
             ((bounds.x0 + bounds.x1) / 2.0) as f32,
             ((bounds.y0 + bounds.y1) / 2.0) as f32,
         );
+        let looked = Instant::now();
+        let _ = window.pass(Vec::new());
         let before = at(&window);
-        let _ = window.drag(from, from + by);
+        let _ = drag(&mut window, from, from + by);
+        let (here, since) = (at(&window), looked.elapsed().as_secs_f64());
         assert_eq!(
             window.app.session.undo_label(),
             Some("Move Video Clip"),
@@ -4410,9 +4735,1415 @@ mod tests {
         );
         assert!(!window.app.is_playing());
         assert!(
-            (at(&window) - before).abs() < 1.0,
-            "{before} -> {}",
+            here > before - 1.0 && here < before + since + 0.1,
+            "{before} -> {here}, {since:.3} s after"
+        );
+    }
+
+    /// M6.1740, as in Encore CS6's Monitor (docs/encore-behavior.md 9.105 and 9.155): the playhead put somewhere while the
+    /// timeline plays plays on from there however near that is to where it played: a frame stepped with ← and → (M6.1741: →
+    /// did not step where the timeline has no video), and with the
+    /// Monitor's Step Forward and Step Backward, Home 0.15 s back, the next chapter 0.2 s on and the previous one
+    /// 0.1 s back, the chapter opened from the Timelines panel, the next subtitle 0.15 s on and the previous one 0.1 s
+    /// back, a click on the Monitor's bar and on the ruler 0.15 s on, and Third (6 to 8 s) dragged 0.3 s later while it
+    /// plays from 6.5 s, to start at 6.3 s. (Within a quarter of a second of where it played, the playback went on from
+    /// where it played, and the playhead went back there.)
+    #[test]
+    fn a_playhead_put_near_where_it_plays_plays_on_from_there() {
+        let (_dir, mut window, made) = several_clips();
+        let id = made.timeline;
+        let ctx = window.ctx.clone();
+        let at = |window: &Window| crate::timeline_view::playhead_seconds(&window.ctx, id);
+        let (_, pps) = crate::timeline_view::view_scroll(&ctx, id).unwrap();
+        let frame = 1001.0 / 30_000.0;
+        // It plays from `from`.
+        let play_from = |window: &mut Window, from: f64| {
+            window.app.stop_playback();
+            crate::timeline_view::set_playhead_seconds(&ctx, id, from);
+            window.app.toggle_playback(&ctx);
+            let _ = window.pass(Vec::new());
+            let began = window.app.playback_from();
+            assert!(
+                began.is_some_and(|began| (began - from).abs() < 1e-9),
+                "from {began:?}"
+            );
+        };
+        // It plays on from `put`, where `what` put the playhead.
+        let plays_on = |window: &mut Window, what: &str, put: f64| {
+            let _ = window.settle();
+            assert!(window.app.is_playing(), "{what}: it plays");
+            let began = window.app.playback_from();
+            assert!(
+                began.is_some_and(|began| (began - put).abs() < 1e-6),
+                "{what}: it plays from {began:?}, put at {put}"
+            );
+        };
+        // The Monitor's button `name` pressed (a pass): where the playhead is then.
+        let press = |window: &mut Window, name: &str| {
+            let node = window
+                .told()
+                .iter()
+                .rev()
+                .find(|(_, node)| node.label() == Some(name))
+                .map(|(node, _)| *node)
+                .unwrap_or_else(|| panic!("no {name:?}"));
+            let request = egui::accesskit::ActionRequest {
+                action: Action::Click,
+                target_tree: egui::accesskit::TreeId::ROOT,
+                target_node: node,
+                data: None,
+            };
+            let _ = window.pass(vec![egui::Event::AccessKitActionRequest(request)]);
+            at(window)
+        };
+        // The key `key` pressed (a pass): where the playhead is then.
+        let key = |window: &mut Window, key: Key| {
+            let event = |pressed| egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            };
+            let _ = window.pass(vec![event(true), event(false)]);
+            at(window)
+        };
+        // A frame back with ←, and on with → (M6.1741: this timeline has no video).
+        play_from(&mut window, 2.0);
+        let put = key(&mut window, Key::ArrowLeft);
+        assert!(put < 2.1, "back to {put}");
+        plays_on(&mut window, "a frame with ←", put);
+        play_from(&mut window, 2.0);
+        let before = at(&window);
+        let put = key(&mut window, Key::ArrowRight);
+        assert!(put > before, "{before} -> {put}");
+        plays_on(&mut window, "a frame with →", put);
+        // A frame on and back with the Monitor's buttons.
+        play_from(&mut window, 2.0);
+        let before = at(&window);
+        let put = press(&mut window, tl!("Step Forward - Hold Alt for next GOP"));
+        assert!(put > before, "{before} -> {put}");
+        plays_on(&mut window, "Step Forward", put);
+        play_from(&mut window, 2.0);
+        let put = press(
+            &mut window,
+            tl!("Step Backward - Hold Alt for previous GOP"),
+        );
+        assert!(put < 2.1, "back to {put}");
+        plays_on(&mut window, "Step Backward", put);
+        // Home, from 0.15 s.
+        play_from(&mut window, 0.15);
+        let put = key(&mut window, Key::Home);
+        assert!(put.abs() < 1e-9, "to {put}");
+        plays_on(&mut window, "Home", put);
+        // The button `name` pressed as it plays from `from`, to `to`: again from `from` when it played past `to` before the
+        // button was pressed (on a busy computer).
+        let press_to = |window: &mut Window, from: f64, name: &str, to: f64| {
+            let started = std::time::Instant::now();
+            loop {
+                play_from(window, from);
+                let put = press(window, name);
+                if (put - to).abs() < 1e-6 {
+                    break;
+                }
+                assert!(
+                    started.elapsed() < disccraft_test_support::LONGEST_WAIT,
+                    "{name}: to {put}, not {to}"
+                );
+            }
+        };
+        // The next chapter, at frame 72 (from frame 66).
+        let chapter = 72.0 * frame;
+        let ticks = crate::timeline_view::seconds_to_ticks(chapter);
+        let _ = window.run(
+            "timeline.addChapter",
+            json!({ "timeline": id.0, "time": ticks }),
+        );
+        press_to(&mut window, 66.0 * frame, tl!("Next Chapter"), chapter);
+        plays_on(&mut window, "Next Chapter", chapter);
+        // The previous chapter (its start) from frame 75, and that chapter opened.
+        play_from(&mut window, 75.0 * frame);
+        let put = press(&mut window, tl!("Previous Chapter"));
+        assert!((put - chapter).abs() < 1e-6, "to {put}");
+        plays_on(&mut window, "Previous Chapter", put);
+        play_from(&mut window, 75.0 * frame);
+        window.app.open_chapter(&ctx, id, 1);
+        assert!(
+            (at(&window) - chapter).abs() < 1e-6,
+            "opened at {}",
             at(&window)
+        );
+        plays_on(&mut window, "the chapter opened", chapter);
+        // The next subtitle (Again, at 3 s: its first frame) from 2.85 s, and the previous one (its start) from 3.1 s.
+        let again = 90.0 * frame;
+        press_to(&mut window, 2.85, tl!("Next Subtitle"), again);
+        plays_on(&mut window, "Next Subtitle", again);
+        play_from(&mut window, 3.1);
+        let back = press(&mut window, tl!("Previous Subtitle"));
+        assert!((back - again).abs() < 1e-6, "to {back}");
+        plays_on(&mut window, "Previous Subtitle", back);
+        // A click on the Monitor's bar, 0.15 s on from 4 s.
+        play_from(&mut window, 4.0);
+        let end = window
+            .app
+            .monitor_seconds(crate::monitor_show::OnMonitor::Timeline(id));
+        let (_, bar) = window
+            .told()
+            .iter()
+            .find(|(_, node)| node.role() == Role::Slider && node.label() == Some("Playhead"))
+            .expect("the Monitor's bar");
+        let bar = bar.bounds().unwrap();
+        let click = egui::pos2(
+            (bar.x0 + (bar.x1 - bar.x0) * 4.15 / end) as f32,
+            ((bar.y0 + bar.y1) / 2.0) as f32,
+        );
+        let button = |pressed| egui::Event::PointerButton {
+            pos: click,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        let _ = window.pass(vec![egui::Event::PointerMoved(click), button(true)]);
+        let _ = window.pass(vec![button(false)]);
+        let put = at(&window);
+        assert!((4.05..4.25).contains(&put), "clicked at {put}");
+        plays_on(&mut window, "a click on the Monitor's bar", put);
+        // A click on the ruler, 0.15 s on from 4 s.
+        play_from(&mut window, 4.0);
+        let ruler = flag_of(&window, "Chapter 1") - egui::vec2(0.0, 12.0);
+        let click = ruler + egui::vec2((4.15 * pps) as f32, 0.0);
+        let button = |pressed| egui::Event::PointerButton {
+            pos: click,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        let _ = window.pass(vec![egui::Event::PointerMoved(click), button(true)]);
+        let put = at(&window);
+        assert!((4.05..4.25).contains(&put), "clicked at {put}");
+        let _ = window.pass(vec![button(false)]);
+        plays_on(&mut window, "a click on the ruler", put);
+        // Third, from 6 s to 6.3 s while it plays from 6.5 s.
+        play_from(&mut window, 6.5);
+        let from = clip_rect(&window, THIRD).center();
+        let _ = window.drag(from, from + egui::vec2((0.3 * pps) as f32, 0.0));
+        let third = cues_now(&mut window, made)
+            .into_iter()
+            .find(|(told, _, _)| told == "Third")
+            .map(|(_, start, _)| start)
+            .unwrap();
+        assert!((6.25..6.35).contains(&third), "moved to {third}");
+        plays_on(&mut window, "Third moved", third);
+    }
+
+    /// M6.1741: a window with the timeline Main of `clips` clips of [`disccraft_test_support::made::video`] (6.006 s, 180
+    /// frames, each), chosen in the Timeline Viewer, its length measured.
+    fn timeline_of_videos(
+        clips: usize,
+    ) -> (
+        disccraft_test_support::TempDir,
+        Window,
+        disccraft_project::TimelineId,
+    ) {
+        let dir = disccraft_test_support::TempDir::new("timeline-of-videos").unwrap();
+        let video = dir.join("bars.m2v");
+        disccraft_test_support::made::video(&video).unwrap();
+        let mut window = Window::new();
+        window.app.language = crate::i18n::Language::En;
+        window.ctx.enable_accesskit();
+        window.runtime_keys = true;
+        let asset = window.run("asset.import", json!({ "path": video }))["asset"].clone();
+        let made = window.run("timeline.create", json!({ "asset": asset, "name": "Main" }));
+        let id = disccraft_project::TimelineId(made["timeline"].as_u64().unwrap());
+        for _ in 1..clips {
+            let _ = window.run(
+                "timeline.appendVideo",
+                json!({ "timeline": id.0, "asset": asset }),
+            );
+        }
+        window.app.select(Selection::Timeline(id));
+        window.app.show_panel(Panel::TimelineViewer);
+        let _ = window.settle_media();
+        assert!(window.settle_timeline(id.0), "its length is measured");
+        (dir, window, id)
+    }
+
+    /// M6.1757, as in Encore CS6 (docs/encore-behavior.md 9.163): with Alt held, ← →, Home, End, Page Up and Page Down
+    /// leave the playhead, in the Timeline Viewer and in the Monitor; with another panel in use (the Project, the
+    /// Properties, the Library), so do they without it. In the Timeline Viewer and the Monitor, → steps a frame. (They
+    /// did with Alt as without it, and from any panel.)
+    #[test]
+    fn alt_and_other_panels_leave_the_playhead_keys() {
+        let frame = 1001.0 / 30_000.0;
+        let (_dir, mut window, id) = timeline_of_videos(2);
+        let at = |window: &Window| {
+            let at = crate::timeline_view::playhead_seconds(&window.ctx, id) / frame;
+            (at * 1000.0).round() / 1000.0
+        };
+        let keys = [
+            Key::ArrowRight,
+            Key::ArrowLeft,
+            Key::Home,
+            Key::End,
+            Key::PageDown,
+            Key::PageUp,
+        ];
+        let mut moved = Vec::new();
+        for (panel, held) in [
+            (Panel::TimelineViewer, Modifiers::ALT),
+            (Panel::Monitor, Modifiers::ALT),
+            (Panel::Project, Modifiers::NONE),
+            (Panel::Properties, Modifiers::NONE),
+            (Panel::Library, Modifiers::NONE),
+        ] {
+            for key in keys {
+                window.app.select(Selection::Timeline(id));
+                crate::timeline_view::set_playhead_seconds(&window.ctx, id, 200.0 * frame);
+                window.app.active_panel = Some(panel);
+                let _ = window.settle();
+                let _ = window.press(key, held);
+                if at(&window) != 200.0 {
+                    moved.push(format!("{panel:?} {held:?} {key:?}: {}", at(&window)));
+                }
+            }
+        }
+        assert!(moved.is_empty(), "{moved:#?}");
+        window.app.select(Selection::Timeline(id));
+        window.app.show_panel(Panel::TimelineViewer);
+        let mut stepped = Vec::new();
+        for panel in [Panel::TimelineViewer, Panel::Monitor] {
+            crate::timeline_view::set_playhead_seconds(&window.ctx, id, 200.0 * frame);
+            window.app.active_panel = Some(panel);
+            let _ = window.settle();
+            let _ = window.press(Key::ArrowRight, Modifiers::NONE);
+            stepped.push(at(&window));
+        }
+        assert_eq!(stepped, [201.0, 201.0]);
+    }
+
+    /// M6.1763: with the panel in use closed, or behind another tab, or the Tools panel (floated) pressed last, → steps
+    /// the Monitor's playhead, as with no panel in use, also with the Monitor in a window of its own: nothing shown takes the
+    /// key, and it did nothing until the Monitor, the timeline or the slideshow was pressed.
+    #[test]
+    fn a_panel_closed_or_the_tools_do_not_keep_the_playhead_keys() {
+        let frame = 1001.0 / 30_000.0;
+        let (_dir, mut window, id) = timeline_of_videos(1);
+        let step = |window: &mut Window, panel: Panel| {
+            crate::timeline_view::set_playhead_seconds(&window.ctx, id, 100.0 * frame);
+            window.app.active_panel = Some(panel);
+            let _ = window.settle();
+            let _ = window.press(Key::ArrowRight, Modifiers::NONE);
+            let at = crate::timeline_view::playhead_seconds(&window.ctx, id) / frame;
+            at.round() as i64
+        };
+        window.app.show_panel(Panel::Properties);
+        let shown = step(&mut window, Panel::Properties);
+        window.app.toggle_panel(Panel::Properties);
+        assert!(!window.app.panel_front(Panel::Properties));
+        let closed = step(&mut window, Panel::Properties);
+        // The Tools panel pressed while the timeline is worked in (its tools have no text to press by): its strip along
+        // the top leaves the timeline the panel in use, the panel in a window of its own is the one in use.
+        window.app.active_panel = Some(Panel::TimelineViewer);
+        let _ = window.click("Workspace:");
+        let strip = window.app.active_panel;
+        let place = egui::Rect::from_min_size(egui::pos2(700.0, 300.0), egui::vec2(400.0, 300.0));
+        let float = craft_behavior::dock::Action::float(Panel::Tools, place);
+        window.app.apply_dock(vec![float]);
+        let _ = window.settle();
+        assert!(window.app.floating(Panel::Tools));
+        let _ = window.click("Workspace:");
+        let floated = window.app.active_panel;
+        assert_eq!(
+            (strip, floated),
+            (Some(Panel::TimelineViewer), Some(Panel::Tools))
+        );
+        let tools = step(&mut window, Panel::Tools);
+        let place = egui::Rect::from_min_size(egui::pos2(300.0, 200.0), egui::vec2(400.0, 300.0));
+        let float = craft_behavior::dock::Action::float(Panel::Monitor, place);
+        window.app.apply_dock(vec![float]);
+        let _ = window.settle();
+        assert!(window.app.floating(Panel::Monitor));
+        // A panel in a window of its own keeps the keys, as a docked one.
+        window.app.show_panel(Panel::Properties);
+        let place = egui::Rect::from_min_size(egui::pos2(100.0, 100.0), egui::vec2(300.0, 300.0));
+        let float = craft_behavior::dock::Action::float(Panel::Properties, place);
+        window.app.apply_dock(vec![float]);
+        let _ = window.settle();
+        assert!(window.app.floating(Panel::Properties));
+        let floated = step(&mut window, Panel::Properties);
+        assert_eq!(floated, 100);
+        let floating = [Panel::Monitor, Panel::TimelineViewer, Panel::Project]
+            .map(|panel| step(&mut window, panel));
+        assert_eq!(
+            (shown, closed, tools, floating),
+            (100, 101, 101, [101, 101, 100])
+        );
+    }
+
+    /// The presses of `key` with `held`, `times` times in a pass.
+    fn presses_of(key: Key, held: Modifiers, times: usize) -> Vec<egui::Event> {
+        let event = |pressed| egui::Event::Key {
+            key,
+            physical_key: Some(key),
+            pressed,
+            repeat: false,
+            modifiers: held,
+        };
+        (0..times)
+            .flat_map(|_| [event(true), event(false)])
+            .collect()
+    }
+
+    /// M6.1764: keys pressed in a panel's window of its own do what they do with the panel in the main window: → (as many
+    /// frames as presses) and Home the Monitor's playhead, from the Monitor and the Timeline Viewer (not from the Project
+    /// or the Properties, nor with Alt, nor in a field), T the Text Tool, Alt+Shift+2 the second workspace. They did
+    /// nothing: only the main window's input was read. The shortcuts were heard there before (Space, Ctrl+M), once.
+    #[test]
+    fn keys_in_a_panels_own_window_do_what_they_do_in_the_main_one() {
+        use crate::menu_text::Tool;
+        let frame = 1001.0 / 30_000.0;
+        let none = Modifiers::NONE;
+        let mut done = Vec::new();
+        for panel in [
+            Panel::Monitor,
+            Panel::TimelineViewer,
+            Panel::Project,
+            Panel::Properties,
+        ] {
+            let (_dir, mut window, id) = timeline_of_videos(1);
+            let sent = window.own_windows();
+            let there = window.float_out(panel);
+            let mut told = Vec::new();
+            for (key, held, times) in [
+                (Key::ArrowRight, none, 3),
+                (Key::Home, none, 1),
+                (Key::ArrowRight, Modifiers::ALT, 1),
+            ] {
+                window.app.active_panel = Some(panel);
+                crate::timeline_view::set_playhead_seconds(&window.ctx, id, 100.0 * frame);
+                let _ = window.settle();
+                let _ = sent
+                    .borrow_mut()
+                    .insert(there, presses_of(key, held, times));
+                let _ = window.settle();
+                let at = crate::timeline_view::playhead_seconds(&window.ctx, id) / frame;
+                told.push(at.round() as i64);
+            }
+            let _ = sent.borrow_mut().insert(there, presses_of(Key::T, none, 1));
+            let _ = window.settle();
+            let text = window.app.tool == Tool::Text;
+            let _ = sent
+                .borrow_mut()
+                .insert(there, presses_of(Key::Space, none, 1));
+            let _ = window.settle();
+            let playing = window.app.is_playing();
+            window.app.stop_playback();
+            let _ = sent
+                .borrow_mut()
+                .insert(there, presses_of(Key::M, Modifiers::COMMAND, 1));
+            let _ = window.settle();
+            let menus = window.app.session.project.menus.len();
+            let held = Modifiers::ALT | Modifiers::SHIFT;
+            let _ = sent
+                .borrow_mut()
+                .insert(there, presses_of(Key::Num2, held, 1));
+            let _ = window.settle();
+            let second = window.app.workspace_ids().get(1).cloned();
+            let arranged = Some(window.app.workspace.clone()) == second;
+            done.push((panel, told, text, playing, menus, arranged));
+        }
+        let all = |panel, told: [i64; 3]| (panel, told.to_vec(), true, true, 1, true);
+        assert_eq!(
+            done,
+            [
+                all(Panel::Monitor, [103, 0, 100]),
+                all(Panel::TimelineViewer, [103, 0, 100]),
+                all(Panel::Project, [100, 100, 100]),
+                all(Panel::Properties, [100, 100, 100]),
+            ]
+        );
+    }
+
+    /// M6.1764: a tool's key held in a panel's own window is a tool for a while there too, and what is typed in a field
+    /// there is the field's: no tool, no playhead.
+    #[test]
+    fn a_tool_held_and_a_field_in_a_panels_own_window() {
+        use crate::menu_text::Tool;
+        let frame = 1001.0 / 30_000.0;
+        let (_dir, mut window, id) = timeline_of_videos(1);
+        let sent = window.own_windows();
+        let there = window.float_out(Panel::Monitor);
+        window.app.active_panel = Some(Panel::Monitor);
+        let key = |pressed| {
+            let mut events = presses_of(Key::Z, Modifiers::NONE, 1);
+            events.retain(
+                |event| matches!(event, egui::Event::Key { pressed: way, .. } if *way == pressed),
+            );
+            events
+        };
+        let _ = sent.borrow_mut().insert(there, key(true));
+        let mut held = Vec::new();
+        for _ in 0..4 {
+            let _ = window.pass(Vec::new());
+            held.push(window.app.tool);
+        }
+        let _ = sent.borrow_mut().insert(there, key(false));
+        let _ = window.settle();
+        assert_eq!(
+            (held, window.app.tool),
+            (vec![Tool::Zoom; 4], Tool::Selection)
+        );
+
+        // The Properties' name field, in a window of its own.
+        let there = window.float_out(Panel::Properties);
+        crate::timeline_view::set_playhead_seconds(&window.ctx, id, 100.0 * frame);
+        window.app.focus_rename = true;
+        let _ = window.settle();
+        window.app.active_panel = Some(Panel::Monitor);
+        for key in [Key::ArrowRight, Key::T] {
+            let mut events = presses_of(key, Modifiers::NONE, 1);
+            if key == Key::T {
+                events.insert(1, egui::Event::Text("t".to_owned()));
+            }
+            let _ = sent.borrow_mut().insert(there, events);
+            let _ = window.settle();
+        }
+        let typed = &window.app.rename_value;
+        assert!(typed.ends_with('t'), "typed in the field: {typed:?}");
+        let at = crate::timeline_view::playhead_seconds(&window.ctx, id) / frame;
+        assert_eq!((at.round() as i64, window.app.tool), (100, Tool::Selection));
+    }
+
+    /// M6.1764: with the keyboard on a canvas in the main window and on one in a panel's own window, each window's keys
+    /// are heard: the one drawn last was all that was remembered, and Space pressed in the other did nothing.
+    #[test]
+    fn a_canvas_with_the_keyboard_in_each_window_hears_its_keys() {
+        let (_dir, mut window, _) = timeline_of_videos(1);
+        let sent = window.own_windows();
+        window.app.show_panel(Panel::Flowchart);
+        let there = window.float_out(Panel::TimelineViewer);
+        for panel in [Panel::Flowchart, Panel::TimelineViewer] {
+            window.app.keyboard_to = Some(panel);
+            let _ = window.settle();
+        }
+        let _ = window.press(Key::Space, Modifiers::NONE);
+        let main = window.app.is_playing();
+        window.app.stop_playback();
+        let _ = window.settle();
+        let _ = sent
+            .borrow_mut()
+            .insert(there, presses_of(Key::Space, Modifiers::NONE, 1));
+        let _ = window.settle();
+        let own = window.app.is_playing();
+        window.app.stop_playback();
+        assert_eq!((main, own), (true, true));
+    }
+
+    /// M6.1757, as in Encore CS6 (docs/encore-behavior.md 9.163): Add Chapter Point (the Timeline menu's row, with the
+    /// Timeline Viewer in use and with the Monitor in use) puts a chapter point that would be less than 0.4 seconds (12
+    /// frames) after another one 12 frames after it, else less than that before one, 12 frames before it; where that is
+    /// less than 0.4 seconds from one too, it adds none, and the status bar says nothing of it. (On a timeline of no
+    /// video, where no GOP takes it.) It was put at the playhead. And none is added in the last 0.4 seconds of this
+    /// timeline of no video, as on one of video: it took one up to its end.
+    #[test]
+    fn chapters_added_keep_from_the_others() {
+        let frame = 1001.0 / 30_000.0;
+        let (_dir, mut window, made) = several_clips();
+        let id = made.timeline;
+        let rate = window.app.session.project.settings.frame_rate();
+        for at in [90, 120] {
+            let time = rate.tick_of(at).0;
+            let _ = window.run(
+                "timeline.addChapter",
+                json!({ "timeline": id.0, "time": time }),
+            );
+        }
+        let frames = |window: &Window| -> Vec<i64> {
+            let found = window.app.session.project.timeline(id).unwrap();
+            let times = found.chapters.iter().map(|chapter| chapter.time);
+            times.map(|time| rate.frame_at(time)).collect()
+        };
+        window.app.show_panel(Panel::Monitor);
+        let mut said = Vec::new();
+        for (panel, at) in [
+            (Panel::TimelineViewer, 95.0),
+            (Panel::TimelineViewer, 85.0),
+            (Panel::Monitor, 125.0),
+            (Panel::TimelineViewer, 101.0),
+            (Panel::Monitor, 110.0),
+            (Panel::TimelineViewer, 200.0),
+        ] {
+            crate::timeline_view::set_playhead_seconds(&window.ctx, id, at * frame);
+            window.app.active_panel = Some(panel);
+            window.app.status = "before".to_owned();
+            let _ = window.settle();
+            window.app.active_panel = Some(panel);
+            (window.app.queued_actions).push(crate::actions::Action::AddChapterPoint);
+            let _ = window.settle();
+            said.push(window.app.status == "before");
+        }
+        assert_eq!(frames(&window), [0, 78, 90, 102, 120, 132, 200]);
+        assert_eq!(
+            said,
+            [false, false, false, true, true, false],
+            "the status bar said nothing of those not added"
+        );
+        // And on this timeline of no video (330 frames), none in its last 0.4 seconds, as on one of video (it took one up
+        // to its end).
+        assert_eq!(
+            [318.0, 319.0, 329.0].map(|at| window.app.chapter_fits(id, at * frame)),
+            [true, false, false]
+        );
+    }
+
+    /// M6.1757, as in Encore CS6 (docs/encore-behavior.md 9.163): a chapter point given a time in the In of its sheet, or
+    /// whose flag is dragged there, less than 0.4 seconds (12 frames) after the start, 0.4 seconds or less before the end
+    /// (of the timeline of 11 seconds, 330 frames), past it, or less than 0.4 seconds from another chapter point, stays
+    /// where it was, and the status bar says nothing; elsewhere it goes there (where it was is not counted). It went
+    /// anywhere from the second frame to the last (a time past the end told so in the status bar); on this timeline of no
+    /// video, up to its end.
+    #[test]
+    fn a_chapter_moved_near_the_ends_or_another_one_stays() {
+        let frame = 1001.0 / 30_000.0;
+        let (_dir, mut window, made) = several_clips();
+        let id = made.timeline;
+        let rate = window.app.session.project.settings.frame_rate();
+        for at in [90, 150] {
+            let time = rate.tick_of(at).0;
+            let _ = window.run(
+                "timeline.addChapter",
+                json!({ "timeline": id.0, "time": time }),
+            );
+        }
+        let frames = |window: &Window| -> Vec<i64> {
+            let found = window.app.session.project.timeline(id).unwrap();
+            let times = found.chapters.iter().map(|chapter| chapter.time);
+            times.map(|time| rate.frame_at(time)).collect()
+        };
+        // The In of the second chapter point's sheet.
+        window.app.show_panel(Panel::Properties);
+        let mut typed_to = Vec::new();
+        let mut said = Vec::new();
+        for (typed, chapter) in [
+            ("00;00;00;05", 1),
+            ("00;00;00;11", 1),
+            ("00;00;10;19", 1),
+            ("00;00;11;00", 1),
+            ("00;00;20;00", 1),
+            ("00;00;04;21", 1),
+            ("00;00;03;10", 1),
+            ("00;00;00;12", 1),
+            ("00;00;10;18", 1),
+        ] {
+            window.app.chapter_focus = Some((id, chapter));
+            window.app.status = "before".to_owned();
+            let _ = window.settle();
+            let field = window.told().iter().find(|(_, node)| {
+                node.role() == Role::TextInput && node.label() == Some(tl!("In:"))
+            });
+            let field = field.map(|(field, _)| *field).unwrap();
+            window.ask_of(field, Action::Focus);
+            let _ = window.press(Key::A, Modifiers::COMMAND);
+            let _ = window.pass(vec![egui::Event::Text(typed.to_owned())]);
+            let _ = window.press(Key::Enter, Modifiers::NONE);
+            let _ = window.settle();
+            typed_to.push(frames(&window));
+            said.push(window.app.status == "before");
+        }
+        let (stays, later) = (vec![0, 90, 150], vec![0, 100, 150]);
+        assert_eq!(
+            typed_to,
+            [
+                stays.clone(),
+                stays.clone(),
+                stays.clone(),
+                stays.clone(),
+                stays.clone(),
+                stays,
+                later,
+                vec![0, 12, 150],
+                vec![0, 150, 318]
+            ]
+        );
+        // (The status bar says nothing of those that stay.)
+        let quiet = [true, true, true, true, true, true, false, false, false];
+        assert_eq!(said, quiet, "{:?}", window.app.status);
+        said.clear();
+
+        // The flag of the one at 150 dragged to 5, to 325 (5 before the end), to 315 (3 before 318), and to 200.
+        window.app.show_panel(Panel::TimelineViewer);
+        let _ = window.settle();
+        let (_, pps) = crate::timeline_view::view_scroll(&window.ctx, id).unwrap();
+        let start = flag_of(&window, "Chapter 1");
+        let x = |frames: f64| start + egui::vec2((frames * frame * pps) as f32, 0.0);
+        let mut dragged_to = Vec::new();
+        for to in [5.0, 325.0, 315.0, 200.0] {
+            window.app.status = "before".to_owned();
+            let _ = window.drag(x(150.0), x(to));
+            let _ = window.settle();
+            dragged_to.push(frames(&window));
+            said.push(window.app.status == "before");
+        }
+        let moved = dragged_to.pop().unwrap();
+        assert_eq!(dragged_to, [[0, 150, 318]; 3]);
+        assert!(
+            moved.len() == 3 && moved[0] == 0 && (198..=202).contains(&moved[1]) && moved[2] == 318,
+            "{moved:?}"
+        );
+        assert_eq!(said[..3], [true; 3], "{:?}", window.app.status);
+    }
+
+    /// M6.1777, as in Encore CS6 (docs/encore-behavior.md 9.164): a chapter point moved by its flag or its In goes no
+    /// nearer the start than more than 0.4 seconds, on the frames of the timeline's timecode: not to the 10th frame of PAL
+    /// (it went there), to the 11th; to the 10th of a Blu-ray's 23.976 (0.417 s), not to the 9th; to the 12th of NTSC.
+    #[test]
+    fn a_chapter_moves_no_nearer_the_start_than_more_than_0_4_seconds() {
+        let moves = |setup: &[(&str, serde_json::Value)], fps: f64, frames: &[f64]| -> Vec<bool> {
+            let mut window = Window::new();
+            for (command, params) in setup {
+                let _ = window.run(command, params.clone());
+            }
+            let made = window.run("timeline.create", json!({ "name": "Main" }));
+            let id = disccraft_project::TimelineId(made["timeline"].as_u64().unwrap());
+            let time = 2 * 254_016_000_000_i64;
+            let _ = window.run(
+                "timeline.addChapter",
+                json!({ "timeline": id.0, "time": time }),
+            );
+            let _ = window.settle();
+            (frames.iter())
+                .map(|frame| window.app.chapter_moves_to(id, 1, frame / fps))
+                .collect()
+        };
+        let pal = [
+            ("file.new", json!({ "kind": "dvd" })),
+            ("disc.setStandard", json!({ "standard": "pal" })),
+        ];
+        assert_eq!(moves(&pal, 25.0, &[9.0, 10.0, 11.0]), [false, false, true]);
+        let film = [
+            ("file.new", json!({ "kind": "bluRay" })),
+            ("disc.setBlurayVideo", json!({ "video": "1080p23.976" })),
+        ];
+        let rate = 24_000.0 / 1_001.0;
+        assert_eq!(moves(&film, rate, &[9.0, 10.0]), [false, true]);
+        let ntsc = [("file.new", json!({ "kind": "dvd" }))];
+        let rate = 30_000.0 / 1_001.0;
+        assert_eq!(moves(&ntsc, rate, &[11.0, 12.0]), [false, true]);
+    }
+
+    /// M6.1741: → and ← step a frame anywhere in the timeline, as far as the Monitor's bar goes (to the end of its clips, its
+    /// sound and its subtitles), and End goes there: in the second of two video clips (6.006 s each), and in a timeline
+    /// with no video (its subtitles to 8 s, its sound from 10 to 11 s). Page Down and Page Up go to the edit points between
+    /// and after the clips. (→ and ← went no further than the end of the timeline's first video clip: from the second clip
+    /// either took the playhead back to 6.006 s, and where the timeline has no video → did not move it.) M6.1743: → goes on
+    /// past the end, and End goes to the last frame, as in Encore CS6 (docs/encore-behavior.md 9.161).
+    #[test]
+    fn the_arrow_keys_step_within_the_whole_timeline() {
+        let frame = 1001.0 / 30_000.0;
+        // With the playhead of timeline `id` at frame `from`, the frame `key` takes it to.
+        let step =
+            |window: &mut Window, id: disccraft_project::TimelineId, (from, key): (f64, Key)| {
+                crate::timeline_view::set_playhead_seconds(&window.ctx, id, from * frame);
+                let _ = window.settle();
+                let _ = window.press(key, Modifiers::NONE);
+                let at = crate::timeline_view::playhead_seconds(&window.ctx, id) / frame;
+                (at * 1000.0).round() / 1000.0
+            };
+        let (_dir, mut window, id) = timeline_of_videos(2);
+        let on = crate::monitor_show::OnMonitor::Timeline(id);
+        let end = window.app.monitor_seconds(on) / frame;
+        assert!((end - 360.0).abs() < 1e-6, "{end} frames");
+        let stepped = [
+            (240.0, Key::ArrowRight),
+            (240.0, Key::ArrowLeft),
+            (181.0, Key::ArrowLeft),
+            (359.0, Key::ArrowRight),
+            (360.0, Key::ArrowRight),
+            (240.0, Key::End),
+            (240.0, Key::PageDown),
+            (120.0, Key::PageDown),
+            (240.0, Key::PageUp),
+        ]
+        .map(|pressed| step(&mut window, id, pressed));
+        assert_eq!(
+            stepped,
+            [
+                241.0, 239.0, 180.0, 360.0, 361.0, 359.0, 360.0, 180.0, 180.0
+            ],
+            "two video clips"
+        );
+        // With no video.
+        let (_dir, mut window, made) = several_clips();
+        let id = made.timeline;
+        let on = crate::monitor_show::OnMonitor::Timeline(id);
+        let end = window.app.monitor_seconds(on) / frame;
+        assert!(end > 329.0, "{end} frames");
+        let stepped = [
+            (60.0, Key::ArrowRight),
+            (60.0, Key::ArrowLeft),
+            (300.0, Key::ArrowRight),
+            (60.0, Key::End),
+        ]
+        .map(|pressed| step(&mut window, id, pressed));
+        // (M6.1743: its last frame.)
+        let last = (end - 1e-6).ceil() - 1.0;
+        assert_eq!(stepped, [61.0, 59.0, 301.0, last], "no video");
+    }
+
+    /// M6.1743, as in Encore CS6 (docs/encore-behavior.md 9.161): End goes to the timeline's last frame, and → and the
+    /// Monitor's Step Forward go on past the end, as far as they are pressed (up to a day: no further, and nothing gives
+    /// way; M6.1749: up to 24;00;00;00, as Encore CS6's, 9.162), and ← and Step Backward come back a frame at a time. There, as at the end, the Monitor shows black and Set
+    /// Poster Frame is grey (Encore greys it and Save Frame as File…), no chapter point is added, and Play plays from the
+    /// start. On a timeline with nothing on it, → steps a frame a press and End goes to its start. (End went to the end, a
+    /// frame after the last; → and Step Forward stopped there, and on the empty timeline after its first frame; the Monitor
+    /// showed the last picture at the end and past it.)
+    #[test]
+    fn the_arrows_go_on_past_the_end_and_end_goes_to_the_last_frame() {
+        let frame = 1001.0 / 30_000.0;
+        let (_dir, mut window, id) = timeline_of_videos(2);
+        let ctx = window.ctx.clone();
+        let on = crate::monitor_show::OnMonitor::Timeline(id);
+        let end = window.app.monitor_seconds(on) / frame;
+        assert!((end - 360.0).abs() < 1e-6, "{end} frames");
+        let at = |window: &Window| {
+            let at = crate::timeline_view::playhead_seconds(&window.ctx, id) / frame;
+            (at * 1000.0).round() / 1000.0
+        };
+        let put = |window: &mut Window, frames: f64| {
+            crate::timeline_view::set_playhead_seconds(&window.ctx, id, frames * frame);
+            let _ = window.settle();
+        };
+        // The Monitor's button `name` pressed (a click on it, with `keys` held): where the playhead is then.
+        let press = |window: &mut Window, name: &str, keys: Modifiers| {
+            let (_, node) = window
+                .told()
+                .iter()
+                .rev()
+                .find(|(_, node)| node.label() == Some(name))
+                .unwrap_or_else(|| panic!("no {name:?}"));
+            let b = node.bounds().unwrap();
+            let middle = egui::pos2(((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32);
+            let _ = window.click_with_keys(middle, keys);
+            at(window)
+        };
+        let forward = tl!("Step Forward - Hold Alt for next GOP");
+        let back = tl!("Step Backward - Hold Alt for previous GOP");
+        // End: the last frame.
+        put(&mut window, 240.0);
+        let _ = window.press(Key::End, Modifiers::NONE);
+        assert_eq!(at(&window), 359.0, "End");
+        // → past the end, a frame a press, and the Monitor's Step Forward; ← and Step Backward back.
+        let _ = window.press(Key::ArrowRight, Modifiers::NONE);
+        assert_eq!(at(&window), 360.0, "→ to the end");
+        let _ = window.press(Key::ArrowRight, Modifiers::NONE);
+        assert_eq!(at(&window), 361.0, "→ past the end");
+        let _ = window.press_times(Key::ArrowRight, Modifiers::NONE, 3);
+        assert_eq!(at(&window), 364.0, "→ three times");
+        assert_eq!(
+            press(&mut window, forward, Modifiers::NONE),
+            365.0,
+            "Step Forward"
+        );
+        let _ = window.press(Key::ArrowLeft, Modifiers::NONE);
+        assert_eq!(at(&window), 364.0, "←");
+        assert_eq!(
+            press(&mut window, back, Modifiers::NONE),
+            363.0,
+            "Step Backward"
+        );
+        // Ctrl+wheel there steps a frame too (it went back to the end).
+        let wheel = |window: &mut Window, y: f32| {
+            let over = inside(window, canvas(window, "Main, Timeline"));
+            let ctrl = Modifiers::COMMAND;
+            let moved = egui::Event::PointerMoved(over);
+            let _ = window.pass(vec![moved.clone(), egui::Event::ModifiersChanged(ctrl)]);
+            let turned = egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Line,
+                delta: egui::vec2(0.0, y),
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Wheel,
+                modifiers: ctrl,
+            };
+            let _ = window.pass(vec![moved.clone(), turned]);
+            let _ = window.pass(vec![moved, egui::Event::ModifiersChanged(Modifiers::NONE)]);
+            let _ = window.settle();
+            at(window)
+        };
+        assert_eq!(wheel(&mut window, 1.0), 362.0, "Ctrl+wheel up past the end");
+        assert_eq!(
+            wheel(&mut window, -1.0),
+            363.0,
+            "Ctrl+wheel down past the end"
+        );
+        // Past the end and at it: black, no poster frame, no chapter point.
+        for frames in [363.0, 360.0] {
+            put(&mut window, frames);
+            let (shown, _) = window.app.timeline_frame(&ctx).expect("a picture");
+            assert_eq!(shown.size(), [4, 3], "black at frame {frames}");
+            assert_eq!(window.app.playhead_in_gap, Some(id), "frame {frames}");
+            assert_eq!(
+                window.app.no_chapter_at_playhead,
+                Some(id),
+                "no chapter at frame {frames}"
+            );
+            let chapters = window
+                .app
+                .session
+                .project
+                .timeline(id)
+                .unwrap()
+                .chapters
+                .len();
+            let _ = press(&mut window, tl!("Add Chapter"), Modifiers::NONE);
+            assert_eq!(
+                window
+                    .app
+                    .session
+                    .project
+                    .timeline(id)
+                    .unwrap()
+                    .chapters
+                    .len(),
+                chapters,
+                "frame {frames}"
+            );
+        }
+        // On the last frame, its picture.
+        put(&mut window, 359.0);
+        assert_eq!(window.app.playhead_in_gap, None, "the last frame");
+        // Play from past the end: from the start.
+        put(&mut window, 363.0);
+        window.app.toggle_playback(&ctx);
+        let _ = window.pass(Vec::new());
+        let began = window.app.playback_from();
+        assert!(
+            began.is_some_and(|began| began.abs() < 1e-9),
+            "Play past the end: from {began:?}"
+        );
+        window.app.stop_playback();
+        // No further than 24;00;00;00 (M6.1749; a day before), and nothing gives way there.
+        let day = 2_589_408.0 * frame;
+        crate::timeline_view::set_playhead_seconds(&ctx, id, day - 3.0 * frame);
+        let _ = window.settle();
+        let _ = window.press_times(Key::ArrowRight, Modifiers::NONE, 5);
+        let far = crate::timeline_view::playhead_seconds(&ctx, id);
+        assert!((far - day).abs() < 1e-6, "{far}");
+        let _ = window.press(Key::ArrowRight, Modifiers::NONE);
+        assert_eq!(crate::timeline_view::playhead_seconds(&ctx, id), far);
+        let _ = press(&mut window, forward, Modifiers::NONE);
+        assert_eq!(crate::timeline_view::playhead_seconds(&ctx, id), far);
+        let _ = window.press(Key::PageDown, Modifiers::NONE);
+        let _ = window.press(Key::PageUp, Modifiers::NONE);
+        assert_eq!(at(&window), 360.0, "Page Up from a day: the end");
+        the_arrows_on_an_empty_timeline(&mut window, |window| {
+            let _ = press(window, forward, Modifiers::NONE);
+        });
+    }
+
+    /// A timeline with nothing on it made in `window`: → steps a frame a press, and so does the Monitor's Step Forward
+    /// (`step_forward` presses it), and End goes to its start.
+    fn the_arrows_on_an_empty_timeline(window: &mut Window, step_forward: impl Fn(&mut Window)) {
+        let frame = 1001.0 / 30_000.0;
+        let made = window.run("timeline.create", json!({ "name": "Empty" }));
+        let empty = disccraft_project::TimelineId(made["timeline"].as_u64().unwrap());
+        window.app.select(Selection::Timeline(empty));
+        window.app.show_panel(Panel::TimelineViewer);
+        let _ = window.settle();
+        let at = |window: &Window| {
+            let at = crate::timeline_view::playhead_seconds(&window.ctx, empty) / frame;
+            (at * 1000.0).round() / 1000.0
+        };
+        let _ = window.press(Key::ArrowRight, Modifiers::NONE);
+        assert_eq!(at(window), 1.0, "→ on the empty timeline");
+        let _ = window.press(Key::ArrowRight, Modifiers::NONE);
+        let _ = window.press_times(Key::ArrowRight, Modifiers::NONE, 2);
+        assert_eq!(at(window), 4.0, "→ again on the empty timeline");
+        step_forward(window);
+        assert_eq!(at(window), 5.0, "Step Forward on the empty timeline");
+        let _ = window.press(Key::End, Modifiers::NONE);
+        assert_eq!(at(window), 0.0, "End on the empty timeline");
+    }
+
+    /// M6.1752: on an HD title of 59.94 or 50 frames a second (720p), the last frame, where End goes, shows its picture
+    /// in the Monitor and Set Poster Frame is not grey there; the end, a frame further, is black and greys it, as at
+    /// the other rates (M6.1743, docs/encore-behavior.md 9.161). (The end was counted from half a frame of the disc's
+    /// 29.97 or 25 before it, a whole frame of the title: its last frame was black, with Set Poster Frame and Save
+    /// Frame as File… grey.)
+    #[test]
+    fn the_last_frame_of_a_fast_title_shows_its_picture() {
+        use disccraft_mpeg2venc::encoder::FrameRate as Rate;
+        for (standard, video, rate, (count, pictures)) in [
+            ("ntsc", "720p59.94", Rate::Fps59_94, (60, 60.0)),
+            ("pal", "720p50", Rate::Fps50, (50, 50.0)),
+        ] {
+            let dir = disccraft_test_support::TempDir::new("fast-title-end").unwrap();
+            let path = dir.join("fast.m2v");
+            let made = crate::title_formats::tests::progressive_720(rate, count);
+            std::fs::write(&path, made).unwrap();
+            let mut window = Window::new();
+            window.app.language = crate::i18n::Language::En;
+            window.ctx.enable_accesskit();
+            window.runtime_keys = true;
+            let _ = window.run("file.new", json!({ "kind": "bluRay" }));
+            let _ = window.run("disc.setStandard", json!({ "standard": standard }));
+            let _ = window.run("disc.setBlurayVideo", json!({ "video": video }));
+            let asset = window.run("asset.import", json!({ "path": path }))["asset"].clone();
+            let made = window.run("timeline.create", json!({ "asset": asset, "name": "Main" }));
+            let id = disccraft_project::TimelineId(made["timeline"].as_u64().unwrap());
+            window.app.select(Selection::Timeline(id));
+            window.app.show_panel(Panel::TimelineViewer);
+            let _ = window.settle_media();
+            assert!(window.settle_timeline(id.0), "{video}");
+            let ctx = window.ctx.clone();
+            let on = crate::monitor_show::OnMonitor::Timeline(id);
+            let (num, den) = window.app.monitor_rate(on);
+            let fps = f64::from(num) / f64::from(den);
+            let end = window.app.monitor_seconds(on) * fps;
+            assert!((end - pictures).abs() < 1e-6, "{video}: {end} frames");
+            // Where the playhead is, in frames of the title; the Monitor's picture there; whether it is grey there.
+            let shown = |window: &mut Window| {
+                let _ = window.settle();
+                let at = crate::timeline_view::playhead_seconds(&ctx, id) * fps;
+                let (picture, _) = window.app.timeline_frame(&ctx).expect("a picture");
+                let grey = window.app.playhead_in_gap == Some(id);
+                ((at * 1000.0).round() / 1000.0, picture.size(), grey)
+            };
+            let _ = window.press(Key::End, Modifiers::NONE);
+            assert_eq!(
+                shown(&mut window),
+                (pictures - 1.0, [1280, 720], false),
+                "{video}: End"
+            );
+            let _ = window.press(Key::ArrowRight, Modifiers::NONE);
+            assert_eq!(
+                shown(&mut window),
+                (pictures, [16, 9], true),
+                "{video}: the end"
+            );
+        }
+    }
+
+    /// M6.1743, as in Encore CS6 (docs/encore-behavior.md 9.161): Page Down and Page Up stop where the subtitle clips and
+    /// the audio clips start and end too, on a timeline with no video (its subtitles from 1 to 2.5 s, 3 to 5 s and 6 to
+    /// 8 s, its sound clips from 0 to 1 s and 10 to 11 s), once at a time two of them share (the first subtitle starts
+    /// on the frame the first sound clip ends on: 1 s, frame 30), and not past the end. (They stopped at the chapter points
+    /// and the video clips alone: here neither moved.)
+    #[test]
+    fn page_keys_stop_where_the_subtitle_and_audio_clips_start_and_end() {
+        let frame = 1001.0 / 30_000.0;
+        let (_dir, mut window, made) = several_clips();
+        let id = made.timeline;
+        let at = |window: &Window| {
+            let at = crate::timeline_view::playhead_seconds(&window.ctx, id) / frame;
+            (at * 1000.0).round() / 1000.0
+        };
+        crate::timeline_view::set_playhead_seconds(&window.ctx, id, 0.0);
+        let _ = window.settle();
+        let mut down = Vec::new();
+        for _ in 0..9 {
+            let _ = window.press(Key::PageDown, Modifiers::NONE);
+            down.push(at(&window));
+        }
+        assert_eq!(
+            down,
+            [30.0, 75.0, 90.0, 150.0, 180.0, 240.0, 300.0, 330.0, 330.0],
+            "Page Down"
+        );
+        let mut up = Vec::new();
+        for _ in 0..9 {
+            let _ = window.press(Key::PageUp, Modifiers::NONE);
+            up.push(at(&window));
+        }
+        assert_eq!(
+            up,
+            [300.0, 240.0, 180.0, 150.0, 90.0, 75.0, 30.0, 0.0, 0.0],
+            "Page Up"
+        );
+    }
+
+    /// M6.1743: past the end, where → takes the playhead now, the Monitor's Add Subtitle puts a subtitle clip there as
+    /// anywhere else, the timeline goes on to its end, and End goes to its new last frame.
+    #[test]
+    fn a_subtitle_is_added_past_the_end() {
+        let frame = 1001.0 / 30_000.0;
+        let (_dir, mut window, made) = several_clips();
+        let id = made.timeline;
+        let on = crate::monitor_show::OnMonitor::Timeline(id);
+        let at = |window: &Window| {
+            let at = crate::timeline_view::playhead_seconds(&window.ctx, id) / frame;
+            (at * 1000.0).round() / 1000.0
+        };
+        window.ctx.enable_accesskit();
+        window.app.show_panel(Panel::Monitor);
+        window.app.show_subtitle(id, Some(0));
+        let _ = window.settle();
+        let end = window.app.monitor_seconds(on) / frame;
+        assert!((end - 330.0).abs() < 1e-6, "{end} frames");
+        let _ = window.press(Key::End, Modifiers::NONE);
+        assert_eq!(at(&window), 329.0, "End");
+        let _ = window.press_times(Key::ArrowRight, Modifiers::NONE, 11);
+        assert_eq!(at(&window), 340.0, "→ past the end");
+        assert!(
+            window
+                .buttons()
+                .iter()
+                .any(|(name, on)| name == tl!("Add Subtitle") && *on),
+            "Add Subtitle can be pressed"
+        );
+        window.ask(tl!("Add Subtitle"), Action::Click);
+        let cues = cues_now(&mut window, made);
+        let added = cues.last().cloned().expect("a subtitle clip");
+        assert!(
+            same_time(added.1, 340.0 * frame) && added.2 > added.1,
+            "{cues:?}"
+        );
+        let _ = window.press(Key::Escape, Modifiers::NONE);
+        let _ = window.settle();
+        let end = window.app.monitor_seconds(on);
+        assert!(end >= added.2 - 1e-6, "the timeline goes on to {end} s");
+        let _ = window.press(Key::End, Modifiers::NONE);
+        let last = (end / frame - 1e-6).ceil() - 1.0;
+        assert_eq!(at(&window), last, "End: its new last frame");
+    }
+
+    /// M6.1743, as in Encore CS6 (docs/encore-behavior.md 9.161): with Alt, the Monitor's Step Forward and Step Backward stop
+    /// the playback at the GOP they step to (a frame's step without Alt plays on from there, M6.1740). (It played on from
+    /// the GOP.)
+    #[test]
+    fn a_step_to_a_gop_while_it_plays_stops_there() {
+        let frame = 1001.0 / 30_000.0;
+        let (_dir, mut window, id) = timeline_of_videos(2);
+        let ctx = window.ctx.clone();
+        let at = |window: &Window| crate::timeline_view::playhead_seconds(&window.ctx, id);
+        // Whether `seconds` is where a GOP starts: the next GOP from the frame before it.
+        let gop_at = |window: &mut Window, seconds: f64| {
+            let asked = json!({
+                "timeline": id.0,
+                "time": crate::timeline_view::seconds_to_ticks(seconds - frame),
+                "forward": true,
+            });
+            let found = window.run("timeline.stepGop", asked)["time"].as_i64();
+            found.is_some_and(|ticks| {
+                (crate::timeline_view::ticks_to_seconds(ticks) - seconds).abs() < 1e-6
+            })
+        };
+        for (from, name) in [
+            (40.0, tl!("Step Forward - Hold Alt for next GOP")),
+            (50.0, tl!("Step Backward - Hold Alt for previous GOP")),
+        ] {
+            window.app.stop_playback();
+            crate::timeline_view::set_playhead_seconds(&ctx, id, from * frame);
+            window.app.toggle_playback(&ctx);
+            let _ = window.pass(Vec::new());
+            assert!(window.app.is_playing(), "{name}: it plays");
+            let (_, node) = window
+                .told()
+                .iter()
+                .rev()
+                .find(|(_, node)| node.label() == Some(name))
+                .unwrap_or_else(|| panic!("no {name:?}"));
+            let b = node.bounds().unwrap();
+            let middle = egui::pos2(((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32);
+            let _ = window.click_with_keys(middle, Modifiers::ALT);
+            let put = at(&window);
+            assert!(!window.app.is_playing(), "{name}: it stopped at {put}");
+            assert!(gop_at(&mut window, put), "{name}: at a GOP, {put}");
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            let _ = window.settle();
+            assert_eq!(at(&window), put, "{name}: it stays");
+        }
+    }
+
+    /// M6.1749, as Encore CS6 (docs/encore-behavior.md 9.162): the Monitor's Step Forward with Alt goes from the last GOP of
+    /// a clip to the second GOP of the next one, not to where that starts; where there is no GOP to go to (from the
+    /// timeline's last GOP forward, and past its video either way) the playhead stays. (They went to where the clips meet
+    /// and where the video ends, and stepped a frame past it.) And Add Chapter Point is grey on the first 12 frames and the
+    /// last 11 (it was from the first frame up to the last).
+    #[test]
+    fn alt_steps_go_on_where_clips_meet_and_stay_where_no_gop_is() {
+        let frame = 1001.0 / 30_000.0;
+        let (_dir, mut window, id) = timeline_of_videos(2);
+        let at = |window: &Window| {
+            let at = crate::timeline_view::playhead_seconds(&window.ctx, id) / frame;
+            (at * 1000.0).round() / 1000.0
+        };
+        // From `frames`, the Monitor's button `name` clicked with Alt held: where the playhead is then.
+        let alt_click = |window: &mut Window, frames: f64, name: &str| {
+            crate::timeline_view::set_playhead_seconds(&window.ctx, id, frames * frame);
+            let _ = window.settle();
+            let (_, node) = window
+                .told()
+                .iter()
+                .rev()
+                .find(|(_, node)| node.label() == Some(name))
+                .unwrap_or_else(|| panic!("no {name:?}"));
+            let b = node.bounds().unwrap();
+            let middle = egui::pos2(((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32);
+            let _ = window.click_with_keys(middle, Modifiers::ALT);
+            at(window)
+        };
+        let forward = tl!("Step Forward - Hold Alt for next GOP");
+        let back = tl!("Step Backward - Hold Alt for previous GOP");
+        // (GOPs of 15 frames: the first clip's last at 165, the second's at 195 to 345; the clips meet at 180, the video
+        // ends at 360.)
+        let went = [
+            (170.0, forward),
+            (180.0, back),
+            (350.0, forward),
+            (360.0, back),
+            (365.0, forward),
+            (365.0, back),
+        ]
+        .map(|(from, name)| alt_click(&mut window, from, name));
+        assert_eq!(went, [195.0, 165.0, 350.0, 360.0, 365.0, 365.0]);
+        let adds =
+            [11.0, 12.0, 348.0, 349.0].map(|frames| window.app.chapter_adds_at(id, frames * frame));
+        assert_eq!(adds, [false, true, true, false]);
+    }
+
+    /// M6.1749, as Encore CS6 (docs/encore-behavior.md 9.162): a time typed for the playhead, in the Monitor and in the
+    /// Timeline panel, and a press on the ruler go past the end: as far as → goes, to 24;00;00;00 of the timecode, a time
+    /// typed past that to 24;00;00;01. (They were kept to the end.)
+    #[test]
+    fn a_time_typed_and_the_ruler_go_past_the_end() {
+        let frame = 1001.0 / 30_000.0;
+        let (_dir, mut window, id) = timeline_of_videos(2);
+        let ctx = window.ctx.clone();
+        let at = |window: &Window| {
+            let at = crate::timeline_view::playhead_seconds(&window.ctx, id) / frame;
+            (at * 1000.0).round() / 1000.0
+        };
+        // Presses on the ruler at 11.9 s and 12.3 s (the timeline ends at 12.012 s, 360 frames; the canvas shows a little
+        // past it).
+        let _ = window.settle();
+        let ruler = flag_of(&window, "Chapter 1") - egui::vec2(0.0, 12.0);
+        let (_, pps) = crate::timeline_view::view_scroll(&ctx, id).unwrap();
+        let put_at = |window: &mut Window, seconds: f64| {
+            let _ = window.click_at(
+                ruler + egui::vec2((seconds * pps) as f32, 0.0),
+                egui::PointerButton::Primary,
+            );
+            at(window)
+        };
+        let before = put_at(&mut window, 11.9);
+        let past = put_at(&mut window, 12.3);
+        assert!(
+            past > 360.0 && (past - before - 0.4 / frame).abs() < 1.0,
+            "the ruler: {before}, {past}"
+        );
+        crate::timeline_view::set_playhead_seconds(&ctx, id, 240.0 * frame);
+        let _ = window.settle();
+        // Types `typed` into the playhead's time shown highest (the Monitor's) or lowest (the Timeline panel's).
+        let type_time = |window: &mut Window, lowest: bool, typed: &str| {
+            let _ = window.settle();
+            let mut places: Vec<egui::Pos2> = (window.told().iter())
+                .filter(|(_, node)| {
+                    node.role() == Role::SpinButton && node.label() == Some(tl!("Playhead"))
+                })
+                .filter_map(|(_, node)| node.bounds())
+                .map(|bounds| egui::pos2(bounds.x0 as f32 + 4.0, bounds.y0 as f32 + 4.0))
+                .collect();
+            places.sort_by(|a, b| a.y.total_cmp(&b.y));
+            assert_eq!(places.len(), 2, "the Monitor's and the Timeline panel's");
+            let place = if lowest {
+                places.last()
+            } else {
+                places.first()
+            };
+            let place = place.copied().unwrap_or_default();
+            let _ = window.click_at(place, egui::PointerButton::Primary);
+            let _ = window.press(Key::A, Modifiers::COMMAND);
+            let _ = window.pass(vec![egui::Event::Text(typed.to_owned())]);
+            let _ = window.press(Key::Enter, Modifiers::NONE);
+            at(window)
+        };
+        assert_eq!(
+            type_time(&mut window, false, "00;00;30;00"),
+            900.0,
+            "the Monitor's"
+        );
+        assert_eq!(
+            type_time(&mut window, true, "00;00;25;00"),
+            750.0,
+            "the Timeline panel's"
+        );
+        let day = 2_589_408.0;
+        assert_eq!(
+            type_time(&mut window, false, "30;00;00;00"),
+            day + 1.0,
+            "past a day"
+        );
+        let _ = window.press(Key::ArrowRight, Modifiers::NONE);
+        assert_eq!(at(&window), day, "→ there");
+    }
+
+    /// M6.1741: Timeline ▸ Add Chapter Points at Interval… counts the whole timeline, as the ruler's menu does: a timeline of
+    /// six video clips (36.036 s, a chapter point at the start of each) gets one more every half a minute, at 30 s (on its
+    /// GOP). (The menu bar's counted the timeline's first video clip, 6.006 s, and said and added none.)
+    #[test]
+    fn chapter_points_at_an_interval_are_added_over_the_whole_timeline() {
+        let (_dir, mut window, id) = timeline_of_videos(6);
+        let on = crate::monitor_show::OnMonitor::Timeline(id);
+        let end = window.app.monitor_seconds(on);
+        assert!((end - 36.036).abs() < 1e-6, "{end} s");
+        // The dialog open, every half a minute: how long it counts the timeline, and what it says it adds.
+        let every_half_a_minute = |window: &mut Window| {
+            let opened = window.app.chapter_interval.expect("the dialog is open");
+            window.app.chapter_interval = Some(crate::context_menus::ChapterInterval {
+                minutes: 0.5,
+                ..opened
+            });
+            let shown = window.settle();
+            let said = shown
+                .iter()
+                .find(|(text, _)| text.ends_with(" chapter points will be added."))
+                .map(|(text, _)| text.clone());
+            (opened.duration, said)
+        };
+        // From the ruler's menu.
+        let ruler = flag_of(&window, "Chapter 1") - egui::vec2(0.0, 12.0);
+        let (_, pps) = crate::timeline_view::view_scroll(&window.ctx, id).unwrap();
+        let _ = window.click_at(
+            ruler + egui::vec2((3.0 * pps) as f32, 0.0),
+            egui::PointerButton::Secondary,
+        );
+        let _ = window.click(tl!("Add Chapter Points at Interval…"));
+        let (counted, said) = every_half_a_minute(&mut window);
+        assert!((counted - end).abs() < 1e-6, "the ruler's: {counted} s");
+        assert_eq!(said.as_deref(), Some("1 chapter points will be added."));
+        let _ = window.click(tl!("Cancel"));
+        assert!(window.app.chapter_interval.is_none());
+        // From the menu bar.
+        window
+            .app
+            .queued_actions
+            .push(crate::actions::Action::AddChapterPointsAtInterval);
+        let _ = window.settle();
+        let (counted, said) = every_half_a_minute(&mut window);
+        // (Each clip has its chapter point.)
+        let chapters = |window: &Window| -> Vec<i64> {
+            let timeline = window.app.session.project.timeline(id).unwrap();
+            timeline
+                .chapters
+                .iter()
+                .map(|chapter| chapter.time.0)
+                .collect()
+        };
+        let before = chapters(&window);
+        assert_eq!(before.len(), 6, "{before:?}");
+        let _ = window.click(tl!("OK"));
+        let added: Vec<f64> = chapters(&window)
+            .into_iter()
+            .filter(|time| !before.contains(time))
+            .map(crate::timeline_view::ticks_to_seconds)
+            .collect();
+        assert_eq!(
+            (counted, said.as_deref(), added.len()),
+            (end, Some("1 chapter points will be added."), 1),
+            "the menu bar's: {added:?}"
+        );
+        // (At the first frame of the GOP 30 s is in, frame 885 (its GOPs are 15 frames long), as one put there by hand.)
+        let frame = 1001.0 / 30_000.0;
+        assert!((added[0] - 885.0 * frame).abs() < 1e-6, "{added:?}");
+    }
+
+    /// M6.1742: keys pressed several times in one pass (quickly one after another, which a busy window gets in one pass) go
+    /// as far as pressed one by one: in the Timeline Viewer, → and ← three frames, Page Down and Page Up two edit points,
+    /// Ctrl+Z and Ctrl+Shift+Z two steps, + and - (View ▸ Zoom In and Zoom Out) two zooms each way, and L twice from
+    /// stopped plays a step faster than real time. (Each went once: egui's `consume_key` takes every press of a key and
+    /// says only that it was pressed.)
+    #[test]
+    fn keys_pressed_again_in_a_pass_go_as_far_as_pressed_one_by_one() {
+        let frame = 1001.0 / 30_000.0;
+        let (_dir, mut window, id) = timeline_of_videos(3);
+        // With the playhead at frame `from`, the frame `key` pressed `times` in a pass takes it to.
+        let pressed = |window: &mut Window, (from, key, times): (f64, Key, usize)| {
+            crate::timeline_view::set_playhead_seconds(&window.ctx, id, from * frame);
+            let _ = window.settle();
+            let _ = window.press_times(key, Modifiers::NONE, times);
+            let at = crate::timeline_view::playhead_seconds(&window.ctx, id) / frame;
+            (at * 1000.0).round() / 1000.0
+        };
+        // (The edit points are the clips' starts and ends, every 180 frames.)
+        let stepped = [
+            (240.0, Key::ArrowRight, 3),
+            (240.0, Key::ArrowLeft, 3),
+            (100.0, Key::PageDown, 2),
+            (500.0, Key::PageUp, 2),
+        ]
+        .map(|keys| pressed(&mut window, keys));
+        assert_eq!(stepped, [243.0, 237.0, 360.0, 180.0], "the playhead");
+        // Two chapter points added, each a step of its own.
+        let chapters = |window: &Window| {
+            let timeline = window.app.session.project.timeline(id).unwrap();
+            timeline.chapters.len()
+        };
+        let before = chapters(&window);
+        for at in [60.0, 90.0] {
+            let time = crate::timeline_view::seconds_to_ticks(at * frame);
+            let _ = window.run(
+                "timeline.addChapter",
+                json!({ "timeline": id.0, "time": time }),
+            );
+        }
+        assert_eq!(chapters(&window), before + 2);
+        let _ = window.press_times(Key::Z, Modifiers::COMMAND, 2);
+        let undone = chapters(&window);
+        let _ = window.press_times(Key::Z, Modifiers::COMMAND | Modifiers::SHIFT, 2);
+        assert_eq!(
+            (undone, chapters(&window)),
+            (before, before + 2),
+            "Undo and Redo"
+        );
+        // The timeline's zoom (from where it fits the window, the least).
+        let pps = |window: &Window| {
+            crate::timeline_view::view_scroll(&window.ctx, id)
+                .unwrap()
+                .1
+        };
+        let fits = pps(&window);
+        let _ = window.press_times(Key::Plus, Modifiers::NONE, 2);
+        let larger = pps(&window) / fits;
+        let _ = window.press_times(Key::Minus, Modifiers::NONE, 2);
+        let back = pps(&window) / fits;
+        assert!(
+            (larger - 1.25 * 1.25).abs() < 1e-9 && (back - 1.0).abs() < 1e-9,
+            "zoomed {larger}, then {back}"
+        );
+        // L twice from stopped.
+        assert!(!window.app.is_playing());
+        let _ = window.press_times(Key::L, Modifiers::NONE, 2);
+        let speed = window.app.playback_speed;
+        let playing = window.app.is_playing();
+        window.app.stop_playback();
+        assert_eq!(
+            (playing, speed),
+            (true, crate::playback::speed_step(1.0, true)),
+            "L twice"
+        );
+    }
+
+    /// M6.1742: ↑ and ↓ pressed several times in one pass on the Project panel's row that has the keyboard go as many rows,
+    /// as pressed one by one, with Shift too. (They went a row, and the other presses were lost.)
+    #[test]
+    fn the_arrows_pressed_again_in_a_pass_go_as_many_rows() {
+        let dir = disccraft_test_support::TempDir::new("arrows-again").unwrap();
+        let mut window = window(&dir);
+        let rows = rows_in(&window, Panel::Project);
+        let names: Vec<String> = rows.iter().map(|(_, name, _)| name.clone()).collect();
+        assert!(names.len() > 3, "{names:?}");
+        window.ask_of(rows[0].0, Action::Focus);
+        let _ = window.press_times(Key::ArrowDown, Modifiers::NONE, 3);
+        assert_eq!(
+            (keyboard(&window), chosen_in(&window, Panel::Project)),
+            (names[3].clone(), vec![names[3].clone()]),
+            "↓ three times"
+        );
+        let _ = window.press_times(Key::ArrowUp, Modifiers::SHIFT, 2);
+        assert_eq!(
+            (keyboard(&window), chosen_in(&window, Panel::Project)),
+            (names[1].clone(), names[1..=3].to_vec()),
+            "Shift+↑ twice"
         );
     }
 
@@ -4466,18 +6197,28 @@ mod tests {
             assert!(dragged > 2.0, "{place}: dragged to {dragged}");
             // Held still (a pass is a quarter of a second of the window's time, and time passes as it plays).
             for _ in 0..6 {
-                std::thread::sleep(std::time::Duration::from_millis(400));
                 let _ = window.pass(Vec::new());
             }
             assert!(
                 window.app.playback.is_some(),
                 "{place}: held still, it plays"
             );
-            assert!(
-                at(&window) > dragged + 1.0,
-                "{place}: from {dragged} it played to {}",
-                at(&window)
-            );
+            // M6.1738: and it goes on as time passes, still held, to a second past where it was dragged (it was to be there
+            // after the 2.4 s of the passes: on a busy computer its pictures can come later than that).
+            let started = std::time::Instant::now();
+            while at(&window) <= dragged + 1.0 {
+                assert!(
+                    window.app.playback.is_some(),
+                    "{place}: held still, it plays"
+                );
+                assert!(
+                    started.elapsed() < disccraft_test_support::LONGEST_WAIT,
+                    "{place}: from {dragged} it played to {}",
+                    at(&window)
+                );
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                let _ = window.pass(Vec::new());
+            }
             let _ = window.pass(vec![button(to, false)]);
             assert!(window.app.is_playing(), "{place}: let go, it plays on");
             window.app.stop_playback();
@@ -5068,6 +6809,8 @@ mod tests {
                 .unwrap_or_else(|| panic!("no {end:?} in {names:?}"))
                 .clone()
         };
+        // (M6.1757: a second apart, each * 0.4 seconds or more from the chapter points before it; the row, a quarter of a
+        // second on, puts one 0.4 seconds after it.)
         let mut at = 0.5;
         for name in [
             named(", Slideshow"),
@@ -5087,7 +6830,7 @@ mod tests {
                 (Some(false), 0, 0),
                 "{name}: the row, *, the row"
             );
-            at += 0.5;
+            at += 1.0;
         }
         // The Timeline Viewer in use: at its playhead.
         window.ask_of(canvas(&window, "Main, Timeline"), Action::Focus);
@@ -5098,7 +6841,7 @@ mod tests {
             (Some(true), 1, 1),
             "the Timeline Viewer"
         );
-        at += 0.5;
+        at += 1.0;
         // The Monitor in use, showing the timeline: at the same playhead.
         let monitor = window
             .app
@@ -5114,7 +6857,7 @@ mod tests {
             (Some(true), 1, 1),
             "the Monitor"
         );
-        at += 0.5;
+        at += 1.0;
         // The Monitor in use, showing the slideshow of the viewer in front.
         window.app.show_panel(Panel::SlideshowViewer);
         let _ = window.settle();

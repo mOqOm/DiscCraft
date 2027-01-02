@@ -579,6 +579,233 @@ fn a_recording_decoded_sooner_before_another_says_the_disc_s_times() {
     assert_eq!(built.pictures, own);
 }
 
+/// M6.1771: recordings that each say a buffer, but not the same one (x264 asked for 8 Mbit/s and a buffer of 8 Mbit, and for
+/// 40 and 30), say DiscCraft's all through, one after the other either way: nothing is encoded, and not a bit of a picture
+/// changes. Each said its own on the disc: the check, which goes by the first one's buffer all through (as a decoder's model
+/// of it is not started again, H.264 C.1.1), found the second one's pictures late and the buffer too small for them; and the
+/// one that asks for less after the other found its first picture's first delay longer than the time from when the picture
+/// before it was in (C.3). Two of other pictures that say the same buffer stay as they were, their own.
+#[test]
+fn recordings_that_say_other_buffers_say_one_buffer() {
+    let Some(ffmpeg) = ffmpeg() else {
+        eprintln!("ffmpeg not found; skipping");
+        return;
+    };
+    let dir = TempDir::new("bd-mixed-rates").unwrap();
+    let picture = ("testsrc2", "1280x720", "60000/1001");
+    let eight = ":vbv-maxrate=8000";
+    let Some(low) = x264(&ffmpeg, dir.join("low.mp4"), picture, 48, eight) else {
+        eprintln!("ffmpeg cannot make H.264; skipping");
+        return;
+    };
+    // (With noise: some 36 Mbit/s.)
+    let high = dir.join("high.mp4");
+    let source = "testsrc2=size=1280x720:rate=60000/1001,noise=alls=30:allf=t,format=yuv420p";
+    let options = "bluray-compat=1:aud=1:slices=4:keyint=24:bframes=2:force-cfr=1:nal-hrd=vbr";
+    assert!(ran(command(&ffmpeg)
+        .args(["-f", "lavfi", "-i", source, "-frames:v", "48"])
+        .args(["-c:v", "libx264", "-threads", "1"])
+        .args(["-preset", "veryfast", "-level", "4.1"])
+        .args(["-x264opts", options])
+        .args(["-b:v", "30M", "-maxrate", "40M", "-bufsize", "30M"])
+        .arg(&high)));
+    let picture = ("testsrc", "1280x720", "60000/1001");
+    let other = x264(&ffmpeg, dir.join("other.mp4"), picture, 48, eight).unwrap();
+    let hrd = |file: &Path| sets(&ffmpeg, file, dir.path(), |sps| sps.hrd[0]);
+    assert_eq!(hrd(&low), [Some((8_000_000, 8_000_000))]);
+    assert_eq!(hrd(&high), [Some((40_000_000, 30_000_000))]);
+    assert_eq!(hrd(&other), hrd(&low));
+    let kind = |nals: Vec<Vec<u8>>, kinds: &[u8]| {
+        let nals = nals
+            .into_iter()
+            .filter(|nal| kinds.contains(&(nal[0] & 0x1F)));
+        nals.collect::<Vec<_>>()
+    };
+    let of = |file: &Path, kinds: &[u8]| kind(nals(&ffmpeg, file, dir.path()), kinds);
+    for (name, clips) in [
+        ("rising", [&low, &high]),
+        ("falling", [&high, &low]),
+        ("alike", [&low, &other]),
+    ] {
+        let p = disc(
+            BdVideo::Hd720p59,
+            NTSC_60,
+            &[(clips[0].as_path(), 48), (clips[1].as_path(), 48)],
+        );
+        let out = dir.join(name);
+        let built = built(&ffmpeg, &p, &out);
+        assert!(!built.encoded, "{name}");
+        assert_eq!(built.errors, [""; 0], "{name}");
+        let own = clips.map(|clip| pictures(&ffmpeg, clip)).concat();
+        assert_eq!(built.pictures, own, "{name}");
+        let clip = out.join("BDMV/STREAM/00001.m2ts");
+        let slices = clips.map(|clip| of(clip, &[1, 5])).concat();
+        assert!(of(&clip, &[1, 5]) == slices, "{name}");
+        let theirs = clips.map(|clip| of(clip, &[7])).concat();
+        if name == "alike" {
+            let said = "says 8.0 Mbit/s and a buffer of 8.0 Mbit";
+            assert!(built.said.contains(said), "{}", built.said);
+            assert!(of(&clip, &[7]).iter().all(|set| theirs.contains(set)));
+        } else {
+            assert!(built.said.contains(ONE_BUFFER), "{name}: {}", built.said);
+            assert!(of(&clip, &[7]).iter().all(|set| !theirs.contains(set)));
+        }
+    }
+}
+
+/// M6.1778: one recording whose sequence parameter set says another buffer on the way (a camera whose settings changed
+/// between two of its recordings in one file, a broadcast from one programme to the next: here ffmpeg's `concat` of two with
+/// `-c copy`, 1080i 29.97 as a camera records it and 720p59.94, either way round) says DiscCraft's all through, each part in
+/// its own parameter set: nothing is encoded, and not a bit of a picture changes. The 1080i trimmed to the second part
+/// alone, and across the change, too; a build again does not read it again. It kept its own: the disc's check told of the
+/// buffer changing where the set does (M6.1773), and of the 1080i of the first picture of the second part decoded before
+/// its bits are in.
+#[test]
+fn a_recording_that_says_another_buffer_on_the_way_says_one_buffer() {
+    let Some(ffmpeg) = ffmpeg() else {
+        eprintln!("ffmpeg not found; skipping");
+        return;
+    };
+    let dir = TempDir::new("bd-mixed-inside").unwrap();
+    // Two seconds of a camera's 1080i (x264's MBAFF, the top field first) saying `rate` kbit/s and a buffer of `size` kbit.
+    let interlaced = |out: PathBuf, picture: &str, (rate, size): (u32, u32)| {
+        let source =
+            format!("{picture}=size=1920x1080:rate=30000/1001,setfield=tff,format=yuv420p");
+        let options = format!(
+            "tff=1:bluray-compat=1:keyint=30:min-keyint=1:bframes=3:b-pyramid=strict:vbv-maxrate={rate}:\
+             vbv-bufsize={size}:nal-hrd=vbr:aud=1:open-gop=0:slices=4:ref=4"
+        );
+        let made = ran(command(&ffmpeg)
+            .args(["-f", "lavfi", "-i", &source, "-t", "2"])
+            .args(["-c:v", "libx264", "-preset", "veryfast", "-threads", "2"])
+            .args(["-level", "4.1", "-b:v", "12M", "-flags", "+ildct+ilme"])
+            .args(["-x264-params", &options, "-f", "mpegts"])
+            .arg(&out));
+        made.then_some(out)
+    };
+    let Some(camera) = interlaced(dir.join("camera.ts"), "testsrc2", (35_000, 30_000)) else {
+        eprintln!("ffmpeg cannot make H.264; skipping");
+        return;
+    };
+    let later = interlaced(dir.join("later.ts"), "testsrc", (15_000, 15_000)).unwrap();
+    // (M6.1771's: 8 Mbit/s and 8 Mbit, and with noise some 36 Mbit/s saying 40 and 30.)
+    let picture = ("testsrc2", "1280x720", "60000/1001");
+    let low = x264(
+        &ffmpeg,
+        dir.join("low.mp4"),
+        picture,
+        48,
+        ":vbv-maxrate=8000",
+    )
+    .unwrap();
+    let high = dir.join("high.mp4");
+    let source = "testsrc2=size=1280x720:rate=60000/1001,noise=alls=30:allf=t,format=yuv420p";
+    let options = "bluray-compat=1:aud=1:slices=4:keyint=24:bframes=2:force-cfr=1:nal-hrd=vbr";
+    assert!(ran(command(&ffmpeg)
+        .args(["-f", "lavfi", "-i", source, "-frames:v", "48"])
+        .args(["-c:v", "libx264", "-threads", "1"])
+        .args(["-preset", "veryfast", "-level", "4.1"])
+        .args(["-x264opts", options])
+        .args(["-b:v", "30M", "-maxrate", "40M", "-bufsize", "30M"])
+        .arg(&high)));
+    let hrd = |file: &Path| sets(&ffmpeg, file, dir.path(), |sps| sps.hrd[0]);
+    let mark = dir.to_string_lossy().into_owned();
+    assert_eq!(disccraft_dvd::h264_mends_for_tests(&mark), 0);
+    let mut mends = 0;
+    for (name, parts, video) in [
+        ("rising", [&later, &camera], BdVideo::Hd1080i59),
+        ("falling", [&camera, &later], BdVideo::Hd1080i59),
+        ("rising 720p", [&low, &high], BdVideo::Hd720p59),
+        ("falling 720p", [&high, &low], BdVideo::Hd720p59),
+    ] {
+        // One stream of the two, as an editor joins them without encoding them again.
+        let list = dir.join(format!("{name}.txt"));
+        let line = |path: &Path| format!("file '{}'\n", path.to_string_lossy().replace('\\', "/"));
+        std::fs::write(&list, line(parts[0]) + &line(parts[1])).unwrap();
+        let joined = dir.join(format!("{name}.ts"));
+        assert!(ran(command(&ffmpeg)
+            .args(["-f", "concat", "-safe", "0", "-i"])
+            .arg(&list)
+            .args(["-map", "0:v:0", "-c", "copy", "-f", "mpegts"])
+            .arg(&joined)));
+        let said = [hrd(parts[0]), hrd(parts[1])].concat();
+        assert_eq!(hrd(&joined), said, "{name}");
+        let own = pictures(&ffmpeg, &joined);
+        assert_eq!(own.len(), 2 * pictures(&ffmpeg, parts[0]).len(), "{name}");
+        // The whole of it; of the 1080i also the second part alone, and a half of each part (a second, cut at its key
+        // pictures), pictures of the file.
+        let trims: &[(u32, Option<u32>)] = match video {
+            BdVideo::Hd1080i59 => &[(60, None), (30, Some(90))],
+            _ => &[],
+        };
+        let mut p = Project::default();
+        p.settings.kind = DiscKind::BluRay;
+        p.settings.bd_video = video;
+        p.settings.bd_codec = BdCodec::H264;
+        let asset = p.add_asset(&joined).unwrap();
+        let whole = p.add_timeline(asset, Some("Whole".to_string())).unwrap();
+        for &(start, end) in trims {
+            let timeline = p
+                .add_timeline(asset, Some(format!("From {start}")))
+                .unwrap();
+            p.timeline_mut(timeline).unwrap().video_trims =
+                vec![disccraft_project::ClipTrim { start, end }];
+        }
+        p.settings.first_play = Link::Timeline {
+            id: whole,
+            chapter: 0,
+        };
+        let out = dir.join(name);
+        let built = built(&ffmpeg, &p, &out);
+        mends += 1;
+        assert_eq!(disccraft_dvd::h264_mends_for_tests(&mark), mends, "{name}");
+        assert!(!built.encoded, "{name}");
+        let report = verify_streams(&out);
+        let problems: Vec<String> = (report.problems.iter())
+            .map(|problem| format!("{} {}: {}", problem.file, problem.object, problem.message))
+            .collect();
+        assert_eq!(problems, [""; 0], "{name}");
+        assert_eq!(built.pictures, own, "{name}");
+        let slices = |file: &Path| {
+            let nals = nals(&ffmpeg, file, dir.path()).into_iter();
+            nals.filter(|nal| matches!(nal[0] & 0x1F, 1 | 5))
+                .collect::<Vec<_>>()
+        };
+        let own_slices = slices(&joined);
+        let per = own_slices.len() / own.len();
+        assert_eq!(own_slices.len(), per * own.len(), "{name}");
+        let whole = (0, Some(u32::try_from(own.len()).unwrap()));
+        for (at, &(start, end)) in std::iter::once(&whole).chain(trims).enumerate() {
+            let clip = out.join(format!("BDMV/STREAM/{:05}.m2ts", at + 1));
+            assert_eq!(
+                hrd(&clip),
+                [Some((40_000_000, 30_000_000))],
+                "{name} {clip:?}"
+            );
+            let (start, end) = (start as usize, end.map_or(own.len(), |end| end as usize));
+            assert_eq!(pictures(&ffmpeg, &clip), own[start..end], "{name} {start}");
+            // Their slices, to the byte.
+            assert!(
+                slices(&clip) == own_slices[start * per..end * per],
+                "{name} {start}"
+            );
+        }
+        if name == "rising" {
+            // A build again does not read it again.
+            let again = dir.join("again");
+            let _ = build_bdmv(&p, &again).unwrap();
+            assert_eq!(disccraft_dvd::h264_mends_for_tests(&mark), mends);
+            for clip in 1..=3 {
+                let path = format!("BDMV/STREAM/{clip:05}.m2ts");
+                assert!(
+                    std::fs::read(again.join(&path)).unwrap()
+                        == std::fs::read(out.join(&path)).unwrap()
+                );
+            }
+        }
+    }
+}
+
 /// M6.1388: a recording at level 3.2 (x264's for 720p59.94; a camera's or a stream's) with a clip encoded beside it says one
 /// buffer, at level 4.1, which takes all that 3.2 does; its pictures stay as they are. (At 3.2 it said none, the encode
 /// DiscCraft's.)
@@ -694,4 +921,138 @@ fn a_title_of_one_kind_stays_as_it_was() {
     assert!(encodes.encoded);
     assert_eq!(encodes.errors, [""; 0]);
     assert!(encodes.said.contains(ONE_BUFFER), "{}", encodes.said);
+}
+
+/// M6.1785: a Matroska or MP4 file of such a recording (M6.1778's above, the transport stream of the two copied into one by
+/// ffmpeg, `-c copy`: each of its key pictures has its own parameter sets) says DiscCraft's buffer all through too, each
+/// part in its own parameter set; trimmed to the second part alone, and across the change, too; nothing is encoded, not a
+/// bit of a picture changes, and a build again does not read it again. It kept its own: the disc's check found the first
+/// picture after the change waiting longer to be decoded than it has from when the picture before it was in (H.264 C.3),
+/// and decoded a second before its packet says.
+#[test]
+fn a_matroska_or_mp4_recording_that_says_another_buffer_on_the_way_says_one_buffer() {
+    let Some(ffmpeg) = ffmpeg() else {
+        eprintln!("ffmpeg not found; skipping");
+        return;
+    };
+    let dir = TempDir::new("bd-mixed-inside-files").unwrap();
+    // Two seconds of a camera's 1080i (x264's MBAFF, the top field first) saying `rate` kbit/s and a buffer of `size` kbit.
+    let interlaced = |out: PathBuf, picture: &str, (rate, size): (u32, u32)| {
+        let source =
+            format!("{picture}=size=1920x1080:rate=30000/1001,setfield=tff,format=yuv420p");
+        let options = format!(
+            "tff=1:bluray-compat=1:keyint=30:min-keyint=1:bframes=3:b-pyramid=strict:vbv-maxrate={rate}:\
+             vbv-bufsize={size}:nal-hrd=vbr:aud=1:open-gop=0:slices=4:ref=4"
+        );
+        let made = ran(command(&ffmpeg)
+            .args(["-f", "lavfi", "-i", &source, "-t", "2"])
+            .args(["-c:v", "libx264", "-preset", "veryfast", "-threads", "2"])
+            .args(["-level", "4.1", "-b:v", "12M", "-flags", "+ildct+ilme"])
+            .args(["-x264-params", &options, "-f", "mpegts"])
+            .arg(&out));
+        made.then_some(out)
+    };
+    let Some(camera) = interlaced(dir.join("camera.ts"), "testsrc2", (35_000, 30_000)) else {
+        eprintln!("ffmpeg cannot make H.264; skipping");
+        return;
+    };
+    let later = interlaced(dir.join("later.ts"), "testsrc", (15_000, 15_000)).unwrap();
+    let hrd = |file: &Path| sets(&ffmpeg, file, dir.path(), |sps| sps.hrd[0]);
+    let mark = dir.to_string_lossy().into_owned();
+    assert_eq!(disccraft_dvd::h264_mends_for_tests(&mark), 0);
+    let mut mends = 0;
+    for (order, parts) in [
+        ("rising", [&later, &camera]),
+        ("falling", [&camera, &later]),
+    ] {
+        let list = dir.join(format!("{order}.txt"));
+        let line = |path: &Path| format!("file '{}'\n", path.to_string_lossy().replace('\\', "/"));
+        std::fs::write(&list, line(parts[0]) + &line(parts[1])).unwrap();
+        let joined = dir.join(format!("{order}.ts"));
+        assert!(ran(command(&ffmpeg)
+            .args(["-f", "concat", "-safe", "0", "-i"])
+            .arg(&list)
+            .args(["-map", "0:v:0", "-c", "copy", "-f", "mpegts"])
+            .arg(&joined)));
+        for container in ["mkv", "mp4"] {
+            let name = format!("{order} {container}");
+            let file = dir.join(format!("{order}.{container}"));
+            assert!(ran(command(&ffmpeg)
+                .arg("-i")
+                .arg(&joined)
+                .args(["-map", "0:v:0", "-c", "copy"])
+                .arg(&file)));
+            let said = [hrd(parts[0]), hrd(parts[1])].concat();
+            assert_eq!(hrd(&file), said, "{name}");
+            let own = pictures(&ffmpeg, &file);
+            assert_eq!(own.len(), 2 * pictures(&ffmpeg, parts[0]).len(), "{name}");
+            // The whole of it, the second part alone, and a half of each part (a second, cut at its key pictures).
+            let trims: &[(u32, Option<u32>)] = &[(60, None), (30, Some(90))];
+            let mut p = Project::default();
+            p.settings.kind = DiscKind::BluRay;
+            p.settings.bd_video = BdVideo::Hd1080i59;
+            p.settings.bd_codec = BdCodec::H264;
+            let asset = p.add_asset(&file).unwrap();
+            let whole = p.add_timeline(asset, Some("Whole".to_string())).unwrap();
+            for &(start, end) in trims {
+                let timeline = p
+                    .add_timeline(asset, Some(format!("From {start}")))
+                    .unwrap();
+                p.timeline_mut(timeline).unwrap().video_trims =
+                    vec![disccraft_project::ClipTrim { start, end }];
+            }
+            p.settings.first_play = Link::Timeline {
+                id: whole,
+                chapter: 0,
+            };
+            let out = dir.join(&name);
+            let built = built(&ffmpeg, &p, &out);
+            mends += 1;
+            assert_eq!(disccraft_dvd::h264_mends_for_tests(&mark), mends, "{name}");
+            assert!(!built.encoded, "{name}");
+            let report = verify_streams(&out);
+            let problems: Vec<String> = (report.problems.iter())
+                .map(|problem| format!("{} {}: {}", problem.file, problem.object, problem.message))
+                .collect();
+            assert_eq!(problems, [""; 0], "{name}");
+            assert_eq!(built.pictures, own, "{name}");
+            let slices = |file: &Path| {
+                let nals = nals(&ffmpeg, file, dir.path()).into_iter();
+                nals.filter(|nal| matches!(nal[0] & 0x1F, 1 | 5))
+                    .collect::<Vec<_>>()
+            };
+            let own_slices = slices(&file);
+            let per = own_slices.len() / own.len();
+            assert_eq!(own_slices.len(), per * own.len(), "{name}");
+            let whole = (0, Some(u32::try_from(own.len()).unwrap()));
+            for (at, &(start, end)) in std::iter::once(&whole).chain(trims).enumerate() {
+                let clip = out.join(format!("BDMV/STREAM/{:05}.m2ts", at + 1));
+                assert_eq!(
+                    hrd(&clip),
+                    [Some((40_000_000, 30_000_000))],
+                    "{name} {clip:?}"
+                );
+                let (start, end) = (start as usize, end.map_or(own.len(), |end| end as usize));
+                assert_eq!(pictures(&ffmpeg, &clip), own[start..end], "{name} {start}");
+                // Their slices, to the byte.
+                assert!(
+                    slices(&clip) == own_slices[start * per..end * per],
+                    "{name} {start}"
+                );
+            }
+            if name == "rising mkv" {
+                // A build again does not read it again.
+                let again = dir.join("again");
+                let _ = build_bdmv(&p, &again).unwrap();
+                assert_eq!(disccraft_dvd::h264_mends_for_tests(&mark), mends);
+                for clip in 1..=3 {
+                    let path = format!("BDMV/STREAM/{clip:05}.m2ts");
+                    assert!(
+                        std::fs::read(again.join(&path)).unwrap()
+                            == std::fs::read(out.join(&path)).unwrap()
+                    );
+                }
+            }
+        }
+    }
 }

@@ -73,6 +73,10 @@ pub struct PsdLayerBox {
     /// in no button set and no `(#)` group, no `(+)` or `(#)` layer (M6.1535: a `(=n)` or `(%)` one, clipped or clipped
     /// to can, as in Encore: docs/encore-behavior.md 9.134).
     pub free: bool,
+    /// M6.1702: its lock as the document has it, then those of the groups it is in, the innermost first (Encore's
+    /// Direct Selection picks no locked layer, nor one in a locked group: docs/encore-behavior.md 9.159). M6.1706 (9.160):
+    /// for a layer in a button set, up to the set only (a locked `(#)` page locks its other layers, not its sets).
+    pub locks: Vec<crate::PsdLock>,
 }
 
 /// The largest box whose opaque pixels [`PsdLayerBox::opaque`] keeps.
@@ -237,6 +241,7 @@ pub fn psd_layer_boxes_with_sets(
             set: None,
             shown: true,
             free: crate::sets::is_free(&layers, index),
+            locks: Vec::new(),
         };
         boxes_of(layer, &walk, &mut out);
     }
@@ -260,6 +265,8 @@ struct Walk<'a> {
     shown: bool,
     /// Whether it is free ([`PsdLayerBox::free`]), for a layer that is no group.
     free: bool,
+    /// The locks of the groups it is in, the outermost first (M6.1702).
+    locks: Vec<crate::PsdLock>,
 }
 
 /// The layers of [`psd_layer_boxes`] in `layer` (itself, or those in it), bottom to top, onto `out`.
@@ -272,6 +279,17 @@ fn boxes_of(layer: &Layer, walk: &Walk, out: &mut Vec<PsdLayerBox>) {
             walk.set
         };
         let holds = crate::sets::holds_free(layer) && walk.page.is_none() && walk.set.is_none();
+        // M6.1706 (Encore CS6, docs/encore-behavior.md 9.160): a button set's layers are locked by the set's own lock,
+        // not by those of the groups around it (a locked `(#)` page's sets and their layers are picked all the same).
+        let mut locks = if crate::is_button_name(&layer.name) {
+            Vec::new()
+        } else {
+            walk.locks.clone()
+        };
+        locks.push(crate::PsdLock {
+            id: layer.psd_id,
+            locked: crate::is_locked(&layer.locks),
+        });
         for (index, child) in group.children.iter().enumerate() {
             let inner = Walk {
                 canvas: walk.canvas,
@@ -280,6 +298,7 @@ fn boxes_of(layer: &Layer, walk: &Walk, out: &mut Vec<PsdLayerBox>) {
                 set,
                 shown,
                 free: holds && crate::sets::is_free(&group.children, index),
+                locks: locks.clone(),
             };
             boxes_of(child, &inner, out);
         }
@@ -328,6 +347,12 @@ fn boxes_of(layer: &Layer, walk: &Walk, out: &mut Vec<PsdLayerBox>) {
         opaque,
         on_canvas,
         free: walk.free,
+        locks: std::iter::once(crate::PsdLock {
+            id: Some(id),
+            locked: crate::is_locked(&layer.locks),
+        })
+        .chain(walk.locks.iter().rev().copied())
+        .collect(),
     });
 }
 
@@ -1015,6 +1040,186 @@ mod tests {
             shape(&crate::psd_layer_tree_with_sets(&written, &sets)?),
             shape(&made)
         );
+        Ok(())
+    }
+
+    /// M6.1702, Encore CS6 2026-12-30 (docs/encore-behavior.md 9.159): Photoshop's locks of a menu's PSD (any of them:
+    /// position, image pixels, all) are read as one lock, on a layer and on a group; a layer's box carries its lock and
+    /// those of the groups it is in. Written out with a menu's locks, a layer it locks has all of Photoshop's locks (as
+    /// Encore writes one locked in its Layers panel), one it unlocks none, and the others keep theirs.
+    #[test]
+    fn photoshops_locks_are_read_carried_and_written() -> Result<(), Box<dyn Error>> {
+        use crate::{LayerLock, PsdLock};
+        use photocraft_doc::{Layer, LayerContent, Locks};
+        fn lock(layers: &mut [Layer], name: &str, locks: Locks) -> bool {
+            layers.iter_mut().any(|layer| {
+                if layer.name == name {
+                    layer.locks = locks;
+                    return true;
+                }
+                match &mut layer.content {
+                    LayerContent::Group(group) => lock(&mut group.children, name, locks),
+                    _ => false,
+                }
+            })
+        }
+        fn locks_of(layers: &[Layer], name: &str) -> Option<Locks> {
+            layers.iter().find_map(|layer| {
+                if layer.name == name {
+                    return Some(layer.locks);
+                }
+                match &layer.content {
+                    LayerContent::Group(group) => locks_of(&group.children, name),
+                    _ => None,
+                }
+            })
+        }
+        fn locked_of(nodes: &[PsdTreeNode], name: &str) -> Option<bool> {
+            nodes.iter().find_map(|node| {
+                if node.name == name {
+                    Some(node.locked)
+                } else {
+                    locked_of(&node.children, name)
+                }
+            })
+        }
+        let dir = disccraft_test_support::TempDir::new("psd-layer-locks")?;
+        let set = |name: &str, columns: std::ops::Range<usize>| PsdLayer::Group {
+            name: format!("(+) {name}"),
+            id: None,
+            children: vec![
+                raster(
+                    &format!("art {name}"),
+                    fill(30..40, columns.clone(), [0, 200, 0, 255]),
+                    true,
+                ),
+                raster(
+                    &format!("(=1) {name}"),
+                    fill(38..40, columns, [255, 255, 255, 255]),
+                    false,
+                ),
+            ],
+        };
+        let plain = dir.join("plain.psd");
+        write_layered_psd(
+            &plain,
+            W as u32,
+            H as u32,
+            &[
+                raster("Back", fill(0..H, 0..W, [90, 90, 90, 255]), true),
+                raster("Pos", fill(2..8, 2..8, [255, 0, 0, 255]), true),
+                raster("Pixels", fill(2..8, 10..16, [0, 0, 255, 255]), true),
+                raster("Plain", fill(2..8, 20..26, [255, 255, 0, 255]), true),
+                set("B1", 2..20),
+                set("B2", 30..50),
+            ],
+        )?;
+        // Photoshop's locks, as Photoshop and PhotoCraft write them.
+        let source = dir.join("locked.psd");
+        let mut doc = crate::import_document(&plain, &std::fs::read(&plain)?)?;
+        let all = Locks {
+            all: true,
+            ..Locks::default()
+        };
+        for (name, locks) in [
+            (
+                "Pos",
+                Locks {
+                    position: true,
+                    ..Locks::default()
+                },
+            ),
+            (
+                "Pixels",
+                Locks {
+                    pixels: true,
+                    ..Locks::default()
+                },
+            ),
+            ("art B1", all),
+            ("(+) B2", all),
+        ] {
+            assert!(lock(&mut doc.layers, name, locks), "{name}");
+        }
+        crate::save_document(&doc, "psd", &source)?;
+
+        let tree = crate::psd_layer_tree(&source)?;
+        let locked = |tree: &[PsdTreeNode]| {
+            [
+                "Back", "Pos", "Pixels", "Plain", "(+) B1", "art B1", "(+) B2", "art B2", "(=1) B2",
+            ]
+            .map(|name| locked_of(tree, name))
+        };
+        let (yes, no) = (Some(true), Some(false));
+        assert_eq!(locked(&tree), [no, yes, yes, no, no, yes, yes, no, no]);
+        let id = |name: &str| id_of(&tree, name).ok_or(name.to_owned());
+        let boxes = psd_layer_boxes(&source, &[], &[])?;
+        let chain = |name: &str| -> Result<Vec<PsdLock>, Box<dyn Error>> {
+            let id = id(name)?;
+            Ok(boxes
+                .iter()
+                .find(|found| found.id == id)
+                .ok_or("no box")?
+                .locks
+                .clone())
+        };
+        let link = |name: &str, locked: bool| -> Result<PsdLock, Box<dyn Error>> {
+            Ok(PsdLock {
+                id: Some(id(name)?),
+                locked,
+            })
+        };
+        assert_eq!(chain("Plain")?, [link("Plain", false)?]);
+        assert_eq!(chain("Pos")?, [link("Pos", true)?]);
+        assert_eq!(
+            chain("art B1")?,
+            [link("art B1", true)?, link("(+) B1", false)?]
+        );
+        assert_eq!(
+            chain("art B2")?,
+            [link("art B2", false)?, link("(+) B2", true)?]
+        );
+
+        // Written out with a menu's locks: Plain and B1 locked, Pos and B2 unlocked; Pixels and art B1 as they were.
+        let written = dir.join("written.psd");
+        let menu = |name: &str, locked: bool| -> Result<LayerLock, Box<dyn Error>> {
+            Ok(LayerLock {
+                id: id(name)?,
+                locked,
+            })
+        };
+        write_psd_over(
+            &source,
+            &written,
+            (W as u32, H as u32),
+            &[PsdAdditions {
+                locks: vec![
+                    menu("Plain", true)?,
+                    menu("(+) B1", true)?,
+                    menu("Pos", false)?,
+                    menu("(+) B2", false)?,
+                ],
+                ..PsdAdditions::default()
+            }],
+        )?;
+        let again = crate::psd_layer_tree(&written)?;
+        assert_eq!(locked(&again), [no, no, yes, yes, yes, yes, no, no, no]);
+        let read = crate::import_document(&written, &std::fs::read(&written)?)?;
+        let locks = |name: &str| locks_of(&read.layers, name);
+        assert_eq!(locks("Plain"), Some(all));
+        assert_eq!(locks("(+) B1"), Some(all));
+        assert_eq!(locks("Pos"), Some(Locks::default()));
+        assert_eq!(locks("(+) B2"), Some(Locks::default()));
+        assert_eq!(
+            locks("Pixels"),
+            Some(Locks {
+                pixels: true,
+                ..Locks::default()
+            })
+        );
+        assert_eq!(locks("art B1"), Some(all));
+        // The same ids, the same pictures.
+        assert_eq!(id_of(&again, "Plain"), id_of(&tree, "Plain"));
         Ok(())
     }
 

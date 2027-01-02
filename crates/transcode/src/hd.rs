@@ -693,7 +693,7 @@ fn second_pass_mean(first_mean: u32, max: u32, target: u64, written: u64) -> Opt
 /// M6.1425: how far over its target a hardware encoder's H.264 is kept: further, it is encoded again lower
 /// ([`over_pass_mean`]). NVIDIA's one pass came out 2 % to 16 % over in 12 seconds (its first IDR picture 21 times an
 /// average picture, at a quantiser 11 under the pictures after it; after a cut to harder pictures up to 1.7 times the
-/// average for seconds), and a two-pass one within 2 % over was kept.
+/// average for seconds), and a two-pass one within 2 % over was kept. M6.1761: a constant rate's too ([`transcode_part`]).
 const OVER_KEPT: f64 = 1.01;
 
 /// M6.1425: the share of the corrected average a pass made again for being over asks for: the encoder answers an
@@ -842,6 +842,10 @@ fn nvidia_short(
 /// 7.4 % under to 0.9 % over), made again less often.
 fn config_at_mean(mut config: HardwareConfig, mean: u32, lower_peak: bool) -> HardwareConfig {
     if lower_peak && !config.cbr && mean < config.bitrate && config.bitrate >= config.max_bitrate {
+        config.max_bitrate = mean;
+    }
+    // M6.1761: a constant rate's peak is its average, made again lower too (its decoder buffer one second of it).
+    if config.cbr {
         config.max_bitrate = mean;
     }
     config.bitrate = mean;
@@ -2130,10 +2134,15 @@ fn transcode_part(
         && options.codec == HdCodec::H264
         && frames > 1;
     // M6.1425: and a one-pass VBR H.264 once more lower when it came out over its target (its first pass shown as nine
-    // tenths of the work, the rest when it is made again).
+    // tenths of the work, the rest when it is made again). M6.1761: and a constant rate's (an asset's own: CBR), which
+    // was kept as it came out: up to what its decoder buffer holds at the start (NVIDIA's waits nine tenths of a second
+    // of the rate) went on top of the rate, and NVIDIA's at 15 Mbit/s came out 9.8 % over in 3 seconds of natural
+    // pictures, 9.3 % in 6, 2.7 % in 17 of 720p59.94 and 1.1 % at 25 Mbit/s in 42 (the processor's 1.4 % under to 0.4 %
+    // over), where the disc's estimate counts the hardware's H.264 no more than [`OVER_KEPT`] over its rate: a disc made
+    // the size of its estimate came out larger than it.
     let again = hardware_two_pass
         || (hardware
-            && options.mode == crate::RateMode::Vbr
+            && matches!(options.mode, crate::RateMode::Vbr | crate::RateMode::Cbr)
             && options.codec == HdCodec::H264
             && frames > 1);
     let first_span = if hardware_two_pass {
@@ -2494,6 +2503,27 @@ fn over_in_the_middle(units: &[AccessUnit], options: &HdOptions) -> bool {
     let bytes: u64 = middle.iter().map(|unit| u64::from(unit.len)).sum();
     let target = target_bytes(u64::try_from(middle.len()).unwrap_or(u64::MAX), options);
     target > 0 && bytes as f64 > target as f64 * OVER_KEPT
+}
+
+/// M6.1709: whether the H.264 stream of `written` bytes, `frames` pictures and the access units `units`, made with
+/// `options`, is one the processor's encode makes again for coming out over its target ([`finer_pass`]): more than
+/// [`OVER_KEPT`] over it, between its first and last seconds too ([`over_in_the_middle`]). Of a stream in a cache, from
+/// its size and its index alone: 0.1.0-alpha.31 and the versions before it kept such a stream as it came out, and a
+/// build after them used it as it was (720p of noise at 3.5 Mbit/s: two titles' clips on the disc 1.36 and 1.50 times as
+/// large as this version makes them).
+#[must_use]
+pub fn made_over_its_target(
+    written: u64,
+    (units, frames): (&[AccessUnit], u64),
+    options: &HdOptions,
+) -> bool {
+    let target = target_bytes(frames, options);
+    options.codec == HdCodec::H264
+        && frames >= 2
+        && written > 0
+        && target > 0
+        && written as f64 > target as f64 * OVER_KEPT
+        && over_in_the_middle(units, options)
 }
 
 /// M6.1027: whether a Blu-ray player's buffer holds the H.264 access units `units`, encoded with `options`, at their maximum
@@ -2984,18 +3014,17 @@ fn later_hardware_passes(
     )
 }
 
-/// The average bit rate of a pass on the graphics card: the target (NVIDIA's encoder keeps to it, M12.54), or the
-/// second pass's `mean`.
+/// The average bit rate of a pass on the graphics card: the target (NVIDIA's encoder keeps to it, M12.54), or a later
+/// pass's `mean` (M6.1761: of a constant rate too, made again lower for coming out over its target, whose peak is its
+/// average: [`transcode_part`]).
 fn gpu_config(options: &HdOptions, mean: Option<u32>, kept: Option<bool>) -> HardwareConfig {
     let mut config = hardware_config(options, HardwareCodec::H264, kept);
-    if options.mode != crate::RateMode::Cbr
-        && let Some(mean) = mean
-    {
+    if let Some(mean) = mean {
         // M6.1458: a target at its peak made again lower takes its peak down with it. NVIDIA's encoder codes an
         // average at its peak a few hundredths over it (12 seconds of noise at 35 Mbit/s: +3.9 %, and at 33.35 with
         // a peak of 33.35 +4.0 %), but one under its peak at a variable rate (33.35 or 34 with a peak of 35) 10 %
         // under, so a correction of the average alone came out 14 % under the target.
-        if mean < config.bitrate && config.bitrate >= config.max_bitrate {
+        if config.cbr || (mean < config.bitrate && config.bitrate >= config.max_bitrate) {
             config.max_bitrate = mean;
         }
         config.bitrate = mean;
@@ -6572,7 +6601,8 @@ mod tests {
 
     /// M6.1458: on the graphics card, a target at its peak made again lower takes its peak down with it (NVIDIA's
     /// encoder codes an average under its peak as a variable rate, 10 % under on detailed pictures); one under its
-    /// peak, a raised one and the first pass keep the peak.
+    /// peak, a raised one and the first pass keep the peak. M6.1761: a constant rate made again lower takes its peak
+    /// down too (it kept its target, and so came out as large as before).
     #[test]
     fn a_target_at_its_peak_made_again_lower_lowers_its_peak_on_the_card() {
         let at_peak = HdOptions {
@@ -6595,12 +6625,13 @@ mod tests {
             rates(&under_peak, Some(16_000_000)),
             (16_000_000, 40_000_000)
         );
-        // A constant rate keeps the target.
+        // A constant rate keeps the target in its first pass, and is lowered as a whole made again.
         let constant = HdOptions {
             mode: crate::RateMode::Cbr,
             ..at_peak.clone()
         };
-        assert_eq!(rates(&constant, Some(33_349_374)), (35_000_000, 35_000_000));
+        assert_eq!(rates(&constant, None), (35_000_000, 35_000_000));
+        assert_eq!(rates(&constant, Some(33_349_374)), (33_349_374, 33_349_374));
     }
 
     /// The sizes a fake hardware encoder's passes come out at: a step of the average its stream answers to (NVIDIA's
@@ -6883,8 +6914,9 @@ mod tests {
     }
 
     /// M6.1471: a short H.264 on NVIDIA's encoder whose target is at its peak takes its peak down with the average
-    /// asked, as on the graphics card (M6.1458); not a target under its peak, a raised average or a constant rate, nor
-    /// without `lower_peak` (another maker's, a long one).
+    /// asked, as on the graphics card (M6.1458); not a target under its peak or a raised average, nor without
+    /// `lower_peak` (another maker's, a long one). M6.1761: a constant rate's peak is its average, `lower_peak` or not
+    /// (made again lower for coming out over its target).
     #[test]
     fn a_short_target_at_its_peak_takes_its_peak_down_on_nvidias_encoder() {
         let at_peak = HdOptions {
@@ -6919,10 +6951,16 @@ mod tests {
             mode: crate::RateMode::Cbr,
             ..at_peak.clone()
         };
-        assert_eq!(
-            config(&constant, 33_950_000, true),
-            (33_950_000, 35_000_000)
-        );
+        for lower_peak in [true, false] {
+            assert_eq!(
+                config(&constant, 33_950_000, lower_peak),
+                (33_950_000, 33_950_000)
+            );
+            assert_eq!(
+                config(&constant, 35_000_000, lower_peak),
+                (35_000_000, 35_000_000)
+            );
+        }
     }
 
     /// The average the first pass of `frames` of `options`' H.264 asks another maker's hardware encoder for.

@@ -853,3 +853,65 @@ fn a_menu_longer_than_its_video_is_black_after_it() {
         );
     }
 }
+
+/// M6.1794: the same menu over an MKV and an MP4 whose pictures start 5 ms after their sound (M6.1789: each is shown on the
+/// disc's picture nearest to it): its last picture was shown twice before the black, the file's end coming that much later.
+#[test]
+fn a_menu_over_a_video_late_in_its_file_is_black_right_after_it() {
+    let Some(ffmpeg) = disccraft_test_support::ffmpeg() else {
+        disccraft_test_support::skipped("a menu over an MKV and an MP4");
+        return;
+    };
+    let mut wrong = Vec::new();
+    for (standard, second) in [(VideoStandard::Ntsc, 30), (VideoStandard::Pal, 25)] {
+        let dir = TempDir::new("moving-menus-late").unwrap();
+        let (mut project, menu, frames) = project(&dir, standard, 1, 15);
+        assert_eq!(frames, second as u64);
+        let run = |line: &str| {
+            let done = std::process::Command::new(&ffmpeg)
+                .args(["-v", "error", "-nostdin", "-y"])
+                .args(line.split(' '))
+                .current_dir(dir.path())
+                .status();
+            assert!(done.unwrap().success(), "{line}");
+        };
+        run("-i background.m2v -c:v libx264 -crf 10 -bf 2 pictures.mkv");
+        run("-f lavfi -i sine=duration=1 -c:a ac3 sound.ac3");
+        for name in ["late.mkv", "late.mp4"] {
+            run(&format!(
+                "-itsoffset 0.005 -i pictures.mkv -i sound.ac3 -map 0:v -map 1:a -c copy {name}"
+            ));
+            let asset = project.add_asset(&dir.join(name)).unwrap();
+            let found = project.menu_mut(menu).unwrap();
+            found.loop_point = None;
+            found.background = MenuBackground::Video {
+                asset,
+                seconds: 3,
+                layers: None,
+            };
+            let (play, _) = encoded(&project, menu, &dir);
+            let levels: Vec<u8> = lumas(&all_of(&play.video))
+                .into_iter()
+                .map(|luma| {
+                    *[16, LEVELS[0], LEVELS[1]]
+                        .iter()
+                        .min_by_key(|level| luma.abs_diff(**level))
+                        .unwrap()
+                })
+                .collect();
+            let wanted: Vec<u8> = (0..3 * second)
+                .map(|index| match index {
+                    0..15 => LEVELS[0],
+                    _ if index < second => LEVELS[1],
+                    _ => 16,
+                })
+                .collect();
+            if levels != wanted {
+                let shown = [LEVELS[0], LEVELS[1], 16]
+                    .map(|level| levels.iter().filter(|shown| **shown == level).count());
+                wrong.push(format!("{standard:?} {name}: {shown:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}

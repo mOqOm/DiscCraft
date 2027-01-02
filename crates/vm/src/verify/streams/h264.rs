@@ -69,6 +69,8 @@ pub(super) struct Sps {
     pub(super) low_delay: bool,
     pub(super) pictures_say: bool,
     pub(super) limits: Option<Limits>,
+    /// M6.1767: the rate (bit/s) the transport buffer empties at ([`disccraft_m2tsmux::avc_transport_rate`]).
+    pub(super) transport_rate: Option<i64>,
 }
 
 /// The shapes of `aspect_ratio_idc` 1 to 16 (Table E-1).
@@ -113,10 +115,12 @@ impl Sps {
         bits.skip(8)?;
         let level = bits.read(8)?;
         let id = bits.ue()?;
+        let transport_rate = disccraft_m2tsmux::avc_transport_rate(&payload);
         let mut sps = Self {
             id,
             profile,
             level,
+            transport_rate: transport_rate.and_then(|rate| i64::try_from(rate).ok()),
             ..Self::default()
         };
         if matches!(profile, 100 | 110 | 122 | 244 | 44 | 83 | 86 | 118 | 128) {

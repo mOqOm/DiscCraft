@@ -112,6 +112,8 @@ pub(crate) struct HeldTool {
     before: Tool,
     since: f64,
     used: bool,
+    /// M6.1764: the window it is held in (the main one, or a panel's own).
+    window: egui::ViewportId,
 }
 
 /// How long (seconds) a tool's key held without using the mouse still counts as pressed and let go.
@@ -1398,7 +1400,8 @@ impl DiscCraftApp {
     /// tool; held down, the tool is there while it is held, and the one before comes back.
     pub(crate) fn tool_keys(&mut self, ctx: &egui::Context) {
         if let Some(held) = self.held_tool.as_mut() {
-            let (down, pointer_down, now) = ctx.input(|input| {
+            // M6.1764: by what its own window gets (another one's input has no key down).
+            let (down, pointer_down, now) = ctx.input_for(held.window, |input| {
                 held.used |= input.pointer.any_pressed();
                 (
                     input.key_down(held.key),
@@ -1431,6 +1434,7 @@ impl DiscCraftApp {
                 before: self.tool,
                 since,
                 used: false,
+                window: ctx.viewport_id(),
             });
             self.tool = tool;
         }

@@ -359,6 +359,62 @@ pub fn is_idr(unit: &[u8]) -> bool {
     false
 }
 
+/// M6.1778: the sequence parameter sets DiscCraft's HRD parameters and messages are written into where a recording's own
+/// changes on the way ([`crate::h264_mended`]), after its first part's: each with the unit of the stream its part starts at
+/// ([`Passthrough::stream_unit`]), in order.
+pub(crate) type LaterSets = std::sync::Arc<[(usize, std::sync::Arc<[u8]>)]>;
+
+/// M6.1778: the sets DiscCraft's HRD is written into, part by part, of `units` access units: the first of them that has each
+/// set, `first` where the recording's own is the first one, else the one of `later` (in order of the units of the stream
+/// each part starts at) that `stream_unit` (that of each access unit; `None` for one made anew, which has the set of the
+/// picture after it) is in. Empty without `first`: DiscCraft's HRD is not written. (M6.1785: of a transport stream's
+/// and a Matroska or MP4 file's, [`crate::TsUnits::told_parts`] and [`crate::H264Samples::told_parts`].)
+pub(crate) fn told_parts(
+    first: Option<&std::sync::Arc<[u8]>>,
+    later: &[(usize, std::sync::Arc<[u8]>)],
+    units: usize,
+    stream_unit: impl Fn(usize) -> Option<usize>,
+) -> Vec<(usize, std::sync::Arc<[u8]>)> {
+    let Some(first) = first else {
+        return Vec::new();
+    };
+    // (0: the first set, else the one of `later` before it.)
+    let set_of = |stream_unit: usize| later.partition_point(|(from, _)| *from <= stream_unit);
+    let mut sets: Vec<Option<usize>> = (0..units)
+        .map(|unit| stream_unit(unit).map(set_of))
+        .collect();
+    let mut next = None;
+    for set in sets.iter_mut().rev() {
+        match set {
+            Some(own) => next = Some(*own),
+            None => *set = next,
+        }
+    }
+    let mut parts: Vec<(usize, usize)> = Vec::new();
+    for (unit, set) in sets.into_iter().enumerate() {
+        let set = set.unwrap_or(0);
+        if parts.last().is_none_or(|(_, last)| *last != set) {
+            parts.push((unit, set));
+        }
+    }
+    if parts.is_empty() {
+        parts.push((0, 0));
+    }
+    parts
+        .into_iter()
+        .map(|(unit, set)| {
+            let told = set.checked_sub(1).and_then(|at| later.get(at));
+            (
+                unit,
+                told.map_or_else(
+                    || std::sync::Arc::clone(first),
+                    |(_, set)| std::sync::Arc::clone(set),
+                ),
+            )
+        })
+        .collect()
+}
+
 impl Passthrough {
     /// The access units of the stream, in decoding order.
     ///
@@ -376,6 +432,17 @@ impl Passthrough {
         }
     }
 
+    /// M6.1734: the sequence parameter set whose HRD parameters and messages DiscCraft writes in place of the stream's own
+    /// ([`Self::with_told`]); `None`: they go on the disc as they are.
+    #[must_use]
+    pub fn told(&self) -> Option<&[u8]> {
+        match self {
+            Self::Samples(samples) => samples.told(),
+            Self::Transport(ts) => ts.told(),
+            _ => None,
+        }
+    }
+
     /// M6.1349: the same stream, H.264 left in its file, with the sequence parameter set whose HRD parameters and messages
     /// DiscCraft writes in place of its own (`told`, [`crate::hrd_rewritten`]).
     pub(crate) fn with_told(self, told: Option<std::sync::Arc<[u8]>>) -> Self {
@@ -383,6 +450,32 @@ impl Passthrough {
             Self::Samples(samples) => Self::Samples(samples.with_told(told)),
             Self::Transport(ts) => Self::Transport(ts.with_told(told)),
             other => other,
+        }
+    }
+
+    /// M6.1778: [`Self::with_told`], and `later` the sets of the parts after the first, where the recording's own changes on
+    /// the way (each from a unit of the stream on, [`Self::stream_unit`]; M6.1785: a Matroska or MP4 file's too).
+    pub(crate) fn with_told_parts(
+        self,
+        told: Option<std::sync::Arc<[u8]>>,
+        later: LaterSets,
+    ) -> Self {
+        match self {
+            Self::Samples(samples) => Self::Samples(samples.with_told_parts(told, later)),
+            Self::Transport(ts) => Self::Transport(ts.with_told_parts(told, later)),
+            other if later.is_empty() => other.with_told(told),
+            other => other,
+        }
+    }
+
+    /// M6.1778: of a transport stream's H.264 left in its file, the unit of the stream its access unit `unit` is from
+    /// ([`crate::TsUnits::told_parts`]; M6.1785: of a Matroska or MP4 file's, where its sample is in the file,
+    /// [`crate::H264Samples::stream_unit`]); `None` for others, and a picture made anew.
+    pub(crate) fn stream_unit(&self, unit: usize) -> Option<usize> {
+        match self {
+            Self::Samples(samples) => samples.stream_unit(unit),
+            Self::Transport(ts) => ts.stream_unit(unit),
+            _ => None,
         }
     }
 

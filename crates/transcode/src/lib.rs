@@ -67,7 +67,9 @@ mod field_pairs;
 mod fields;
 pub use es_source::{is_mpeg2_of_broken_frames, is_mpeg2_stream};
 pub use field_pairs::{CodedFrame, coded_frames, codes_fields_apart};
-pub use file_start::{first_picture_seconds, started_before_its_cut, starts_apart};
+pub use file_start::{
+    first_picture_seconds, started_before_its_cut, starts_apart, starts_just_after_a_disc_picture,
+};
 pub use own_sound::sound_was_misread;
 mod file_chapters;
 mod file_start;
@@ -90,8 +92,16 @@ pub use frame_grid::{
 mod stream_languages;
 pub use stream_languages::audio_stream_languages;
 mod ac3_frames;
+mod ac3_mend;
+mod ac3_runs;
 mod bd_ac3;
 pub use ac3_frames::{Ac3Form, ac3_sound, write_ac3};
+pub use ac3_mend::{AC3_INSIDE_RUN, AC3_INSIDE_SHARE, mend_ac3};
+pub use ac3_runs::{
+    AC3_CHANGE_NEAR, Ac3Damage, Ac3Runs, ac3_damage, ac3_runs, ac3_runs_found_for_tests,
+    ac3_runs_played, look_at_ac3_runs, looking_at_ac3_runs, looking_at_any_ac3_runs,
+    slow_ac3_runs_for_tests,
+};
 mod bd_audio;
 mod bd_dts;
 mod bd_subtitles;
@@ -153,14 +163,15 @@ mod own_video;
 mod pack_ends;
 mod parted_aac;
 pub mod temp_cache;
-pub use ask_ahead::{Ahead, ask_ahead, asked_ahead, asking_ahead};
+pub use ask_ahead::{Ahead, ask_ahead, asked_ahead, asked_count, asking_ahead, wait_for_asked};
 pub use media_cache::{
     CarriedLook, Cleaned, NoCacheWrites, OneLook, OpenedAgainTold, again_waits_for_tests,
-    cached_blob, clear_probe_cache, close_media, close_media_in, enable_probe_cache,
-    few_files_stay_open_for_tests, file_stamp, file_stats, is_a_file, look_at_files,
-    may_be_remembered, media_holds_pictures, media_open, open_again, open_again_when_due,
-    opened_again, probe_cache_dir, probe_ready, remember_answer, remembered_answer,
-    slow_opens_for_tests, store_blob, warm, warm_to_show, warming,
+    cached_blob, change_files_while_read_for_tests, clear_probe_cache, close_media, close_media_in,
+    closed_since, closes_so_far, enable_probe_cache, few_files_stay_open_for_tests, file_stamp,
+    file_stats, is_a_file, let_go_if_closed, look_at_files, may_be_remembered,
+    media_holds_pictures, media_open, open_again, open_again_when_due, opened_again,
+    probe_cache_dir, probe_ready, remember_answer, remembered_answer, slow_opens_for_tests,
+    store_blob, warm, warm_to_show, warming,
 };
 mod picture;
 mod picture_end;
@@ -183,7 +194,9 @@ mod read_otherwise;
 mod read_trouble;
 pub use read_otherwise::{channels_read_otherwise, colours_read_otherwise};
 pub use read_trouble::{
-    reading_failed_since, reading_failures, troubled_reads_for_tests, troubled_reads_here_for_tests,
+    ReadsHere, TracedReads, count_reads_for_tests, reading_failed_since, reading_failures,
+    reads_here_for_tests, trace_read_calls_for_tests, trace_reads_for_tests,
+    traced_reads_for_tests, troubled_reads_for_tests, troubled_reads_here_for_tests,
 };
 mod readers;
 pub use raw_ac3::surrounds_were_folded;
@@ -217,7 +230,10 @@ pub use sound_end::{
 };
 mod sound_file;
 mod speakers;
-pub use flac_pcm::{BluRayFlac, is_flac};
+pub use flac_pcm::{
+    BluRayFlac, fail_flac_probes_for_tests, flac_probes_for_tests, is_flac, look_at_flac,
+    looking_at_any_flac, looking_at_flac, slow_flac_probes_for_tests,
+};
 pub use speakers::channels_were_misplaced;
 mod source;
 pub use source::{
@@ -238,7 +254,7 @@ pub use taken_frames::{SoundClip, SoundMoved};
 #[cfg(test)]
 mod test_mkv;
 mod ts_audio;
-pub use ts_audio::stream_was_misplayed;
+pub use ts_audio::{sound_start_was_left_out, stream_was_misplayed};
 mod true_hd_ac3;
 mod ts_clock;
 pub mod ts_index;
@@ -1980,10 +1996,15 @@ pub fn probe_audio_seconds(input: &Path) -> Result<f64, TranscodeError> {
 
 /// The length of a raw AC-3 file from its frame count, `None` when it is not AC-3. Files past 64 MiB are
 /// not read (a sanity bound; DVD audio is far smaller).
+///
+/// M6.1724: one that does not start with an AC-3 frame's sync word is not read further, as its frames are read from its
+/// first byte on (`parse_ac3`): all of a video file without sound (an MPEG-2 elementary stream) was read each time the
+/// length of its sound was asked, on the window's thread too. Nothing is remembered of it: a head that could not be
+/// read (a drive that went away) is read again next time.
 fn ac3_seconds(input: &Path) -> Option<f64> {
     const MAX_AC3_BYTES: u64 = 64 * 1024 * 1024;
     let metadata = std::fs::metadata(input).ok()?;
-    if metadata.len() > MAX_AC3_BYTES {
+    if metadata.len() > MAX_AC3_BYTES || !starts_as_ac3(input) {
         return None;
     }
     let data = crate::read_trouble::read_file(input).ok()?;
@@ -1993,6 +2014,15 @@ fn ac3_seconds(input: &Path) -> Option<f64> {
     }
     // Frame counts are small; the float holds them exactly.
     Some(stream.frames.len() as f64 * 1536.0 / f64::from(stream.sample_rate))
+}
+
+/// M6.1724: whether the file at `input` starts with an AC-3 frame's sync word (ATSC A/52, syncinfo: 0x0B77); `false`
+/// also when its first two bytes cannot be read.
+fn starts_as_ac3(input: &Path) -> bool {
+    let mut sync = [0_u8; 2];
+    crate::read_trouble::open_file(input)
+        .and_then(|mut file| std::io::Read::read_exact(&mut file, &mut sync))
+        .is_ok_and(|()| sync == [0x0B, 0x77])
 }
 
 /// Feeds the first `frames` frames of a video file (RGB24 at the DVD frame size and rate, letterboxed for a 16:9

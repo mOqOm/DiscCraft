@@ -376,6 +376,9 @@ impl DiscCraftApp {
         match step {
             SubtitleStep::Go(time, cue) => {
                 set_playhead_seconds(ctx, id, ticks_to_seconds(time));
+                // M6.1740: while it plays, it plays on from there, however near (Encore CS6, docs/encore-behavior.md
+                // 9.155: `note_playhead_put`).
+                self.note_playhead_put(crate::monitor_show::OnMonitor::Timeline(id));
                 // M6.1303: and the subtitle clip there is chosen, as in Encore (docs/encore-subtitles.md 1.): the
                 // Properties panel shows it, and Edit ▸ Clear takes it off.
                 self.choose_subtitle_clip(ctx, (id, track, cue));

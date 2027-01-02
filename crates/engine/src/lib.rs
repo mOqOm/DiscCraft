@@ -84,9 +84,10 @@ pub use disccraft_transcode::{
 pub use player::{
     AudioFeed, AudioOutlet, FrameLoader, FrameOf, FrameRequest, FrameSource, MAX_HEARD_SPEED,
     OutputTime, Player, PlayerAudio, PlayerAudioPart, PlayerFrame, PlayerStatus, StillClip,
-    audio_stream_count, audio_track_parts, audio_track_until, kept_fields,
-    remember_timeline_picture, remembered_timeline_picture, show_sound_parts, still_clip,
-    still_clip_frame, unmade_pictures_for_tests,
+    audio_stream_count, audio_track_parts, audio_track_until, held_player_opens_for_tests,
+    hold_player_opens_for_tests, kept_fields, player_workers_for_tests, remember_timeline_picture,
+    remembered_timeline_picture, show_sound_parts, still_clip, still_clip_frame,
+    unmade_pictures_for_tests,
 };
 pub use session::{OutsideChange, SAVED_OUTSIDE, Session, UNDO_LIMIT};
 pub use undecoded::{UndecodedMessage, is_dts_track, undecoded_file_message, undecoded_message};
@@ -121,9 +122,10 @@ pub struct CommandSpec {
 pub const STILL_READING: &str = "still reading what the edit needs of a video";
 
 pub use commands::{
-    CHAPTER_GOP_TAKEN, FrameAnswer, FrameAsked, FrameMaking, FramePicture, NO_DOLBY_DIGITAL,
-    NOT_IN_CLIP, NOT_MENU_SOUND, POPUP_NOT_MADE, commands, find_command, frames_in_json,
-    frames_made_here, subtitle_language_from_name, subtitles_in_file, take_bluray_subtitle,
+    CHAPTER_GOP_TAKEN, CHAPTER_TOO_NEAR, FrameAnswer, FrameAsked, FrameMaking, FramePicture,
+    NO_DOLBY_DIGITAL, NOT_IN_CLIP, NOT_MENU_SOUND, POPUP_NOT_MADE, commands, find_command,
+    frames_in_json, frames_made_here, subtitle_language_from_name, subtitles_in_file,
+    take_bluray_subtitle,
 };
 /// M6.1678: the program's caches in the temporary folder, tidied at a start.
 pub use disccraft_transcode::temp_cache::tidy_temporary_caches;

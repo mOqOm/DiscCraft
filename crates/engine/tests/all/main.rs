@@ -14,6 +14,8 @@ mod bluray_import;
 mod bluray_menu_import;
 mod bluray_streams;
 mod bluray_truehd;
+mod build_fit;
+mod changing_ac3;
 mod combined_discs;
 mod editing;
 mod embedded_subtitles;

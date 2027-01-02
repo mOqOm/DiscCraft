@@ -74,12 +74,35 @@ fn a_blu_ray_s_parental_video_is_counted() {
         counted.estimated_bytes > plain.estimated_bytes * 3 / 2,
         "{counted:?}"
     );
-    // (H.264's least rate, 3,000 kbit/s, takes 1.5 MB of the four seconds, 3 MB of eight.)
-    let bytes = (3_000_000.0 * 1.5 * seconds / 8.0) as u64;
+    // (M6.1728: on the BD-25 the SD videos are encoded at their highest rate, 9 Mbit/s, and counted as what that takes of
+    // the disc's target; on a disc of 10 MB, below it, at the rates the build encodes them at, M6.1745: a step of their
+    // parts of the target or less.)
+    let mut lower = project.clone();
+    lower.settings.capacity = Capacity::Custom {
+        bytes: plain.file_system_bytes + 10_000_000,
+    };
+    let lower = disccraft_check::usage(&lower).unwrap();
+    assert!(lower.video_bitrate < 13_500_000, "{lower:?}");
+    // (Their parts of the target: two thirds of each one's six seconds.)
+    let seconds = 6.006 * 2.0 / 3.0;
+    assert!(lower.transcode_seconds <= 2.0 * seconds, "{lower:?}");
+    // (H.264's least rate, 3,000 kbit/s, takes 1.5 MB of the four seconds, 3 MB of eight; M6.1694: besides the disc's file
+    // system and navigation files.)
+    let bytes = (3_000_000.0 * 1.5 * seconds / 8.0) as u64 + plain.file_system_bytes;
     project.settings.capacity = Capacity::Custom { bytes };
     let told = too_large(&project);
     assert_eq!(told.len(), 1, "{told:?}");
-    assert!(told[0].message.contains("too long"), "{told:?}");
+    // (M6.1735: on a disc whose target is below 3.75 Mbit/s the SD videos are encoded at their least rate, 2.5 Mbit/s, and
+    // counted at it: told as titles too long for the disc, with the rate they need at least, 12 s of them. M6.1694 told it
+    // as the estimate at the least rate larger than the disc, which counted them at 2 Mbit/s of the 3 the disc had.)
+    let message = &told[0].message;
+    assert!(
+        message.contains("too long")
+            && message.contains("12 s at")
+            && message.contains("at least 2500 kbit/s"),
+        "{told:?}"
+    );
+    assert!(disccraft_check::usage(&project).is_err());
     let mut alone = project.clone();
     alone
         .timelines

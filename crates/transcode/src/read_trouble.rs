@@ -299,31 +299,41 @@ impl<R> std::ops::DerefMut for Reading<R> {
 impl<R: Read + Stamped> Read for Reading<R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         self.troubled(None, buf.len())?;
+        let counted = counting::start();
         let read = uninterrupted(|| self.inner.read(buf));
+        counting::read(counted, read.as_ref().map_or(0, |read| *read), &self.path);
         self.noted(read)
     }
 
     fn read_exact(&mut self, buf: &mut [u8]) -> io::Result<()> {
         self.troubled(None, buf.len())?;
+        let counted = counting::start();
         let read = self.inner.read_exact(buf);
+        counting::read(counted, read.as_ref().map_or(0, |()| buf.len()), &self.path);
         self.noted(read)
     }
 
     fn read_to_end(&mut self, buf: &mut Vec<u8>) -> io::Result<usize> {
         self.troubled(None, usize::MAX)?;
+        let counted = counting::start();
         let read = self.inner.read_to_end(buf);
+        counting::read(counted, read.as_ref().map_or(0, |read| *read), &self.path);
         self.noted(read)
     }
 
     fn read_to_string(&mut self, buf: &mut String) -> io::Result<usize> {
         self.troubled(None, usize::MAX)?;
+        let counted = counting::start();
         let read = self.inner.read_to_string(buf);
+        counting::read(counted, read.as_ref().map_or(0, |read| *read), &self.path);
         self.noted(read)
     }
 
     fn read_vectored(&mut self, bufs: &mut [io::IoSliceMut<'_>]) -> io::Result<usize> {
         self.troubled(None, bufs.iter().map(|buf| buf.len()).sum())?;
+        let counted = counting::start();
         let read = uninterrupted(|| self.inner.read_vectored(bufs));
+        counting::read(counted, read.as_ref().map_or(0, |read| *read), &self.path);
         self.noted(read)
     }
 }
@@ -342,7 +352,9 @@ impl<R: ByteReader + Stamped> ByteReader for Reading<R> {
 
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
         self.troubled(Some(offset), buf.len())?;
+        let counted = counting::start();
         let read = self.inner.read_at(offset, buf);
+        counting::read(counted, read.as_ref().map_or(0, |()| buf.len()), &self.path);
         self.noted(read)
     }
 
@@ -362,7 +374,9 @@ impl<R: craft_media::ByteSource + Stamped> craft_media::ByteSource for Reading<R
 
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
         self.troubled(Some(offset), buf.len())?;
+        let counted = counting::start();
         let read = self.inner.read_at(offset, buf);
+        counting::read(counted, read.as_ref().map_or(0, |()| buf.len()), &self.path);
         self.noted(read)
     }
 
@@ -373,16 +387,22 @@ impl<R: craft_media::ByteSource + Stamped> craft_media::ByteSource for Reading<R
 
 /// Opens the file `path` to read it, its failures noted ([`Reading`]). (That it cannot be opened is not noted: M6.1634.)
 pub(crate) fn open_file(path: &Path) -> io::Result<Reading<std::fs::File>> {
+    let counted = counting::start();
+    let inner = std::fs::File::open(path);
+    counting::opened(counted);
     Ok(Reading {
-        inner: std::fs::File::open(path)?,
+        inner: inner?,
         path: Arc::from(path),
     })
 }
 
 /// [`open_file`] with the media readers' reader.
 pub(crate) fn file_reader(path: &Path) -> io::Result<Reading<FileReader>> {
+    let counted = counting::start();
+    let inner = FileReader::open(path);
+    counting::opened(counted);
     Ok(Reading {
-        inner: FileReader::open(path)?,
+        inner: inner?,
         path: Arc::from(path),
     })
 }
@@ -427,6 +447,158 @@ pub fn troubled_reads_for_tests(mark: &str, delay: std::time::Duration, fail_aft
 #[must_use]
 pub fn troubled_reads_here_for_tests() -> u64 {
     troubles::HERE.with(std::cell::Cell::get)
+}
+
+/// M6.1723, for tests: what this thread read of media files through the readers of this crate ([`Reading`]) since it
+/// started: how many bytes, how many files it opened, and how long the openings and readings took (also those that
+/// failed). Counted only from the first [`count_reads_for_tests`] on (in a program that does not call it, a reading looks
+/// at one flag and goes on); all of a thread's readings are counted, those of what is not a media file too (a cache's).
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ReadsHere {
+    /// The bytes read.
+    pub bytes: u64,
+    /// The files opened (or tried).
+    pub opens: u64,
+    /// How long the openings and the readings took on the clock on the wall.
+    pub waited: std::time::Duration,
+}
+
+/// M6.1723, for tests: the readings of media files are counted on every thread from now on ([`reads_here_for_tests`]).
+#[doc(hidden)]
+pub fn count_reads_for_tests() {
+    counting::ON.store(true, Ordering::Relaxed);
+}
+
+/// M6.1723, for tests: what this thread read of media files so far ([`ReadsHere`]; nothing before
+/// [`count_reads_for_tests`]).
+#[doc(hidden)]
+#[must_use]
+pub fn reads_here_for_tests() -> ReadsHere {
+    counting::HERE.with(Cell::get)
+}
+
+/// M6.1723, for tests (finding runs): a file this thread read through [`Reading`] since [`traced_reads_for_tests`] was last
+/// asked: how many bytes in how many readings, and the calls under way when its bytes passed a megabyte.
+#[doc(hidden)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TracedReads {
+    pub path: std::path::PathBuf,
+    pub bytes: u64,
+    pub readings: u64,
+    pub calls: Option<String>,
+}
+
+/// M6.1723, for tests: whether the readings counted ([`count_reads_for_tests`]) are also noted by their files
+/// ([`traced_reads_for_tests`]; with [`trace_read_calls_for_tests`], the calls that read a megabyte of one).
+#[doc(hidden)]
+pub fn trace_reads_for_tests(on: bool) {
+    counting::TRACE.store(on, Ordering::Relaxed);
+}
+
+/// M6.1723, for tests: whether the calls that read a megabyte of a file are noted with it ([`trace_reads_for_tests`]).
+#[doc(hidden)]
+pub fn trace_read_calls_for_tests(on: bool) {
+    counting::CALLS.store(on, Ordering::Relaxed);
+}
+
+/// M6.1723, for tests: the files this thread read since it was last asked ([`trace_reads_for_tests`]), the most read first.
+#[doc(hidden)]
+#[must_use]
+pub fn traced_reads_for_tests() -> Vec<TracedReads> {
+    let mut traced = counting::TRACED.with(std::cell::RefCell::take);
+    traced.sort_by_key(|read| std::cmp::Reverse(read.bytes));
+    traced
+}
+
+/// M6.1723: the readings counted for tests ([`count_reads_for_tests`]).
+mod counting {
+    use super::{ReadsHere, TracedReads};
+    use std::cell::{Cell, RefCell};
+    use std::path::Path;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    /// Whether readings are counted.
+    pub(super) static ON: AtomicBool = AtomicBool::new(false);
+    /// Whether they are noted by their files too.
+    pub(super) static TRACE: AtomicBool = AtomicBool::new(false);
+    /// Whether the calls that read a megabyte of a file are noted with it.
+    pub(super) static CALLS: AtomicBool = AtomicBool::new(false);
+    /// From how many bytes of a file the calls that read it are noted.
+    const CALLS_FROM: u64 = 1 << 20;
+
+    thread_local! {
+        /// The files this thread read, while they are noted.
+        pub(super) static TRACED: RefCell<Vec<TracedReads>> = const { RefCell::new(Vec::new()) };
+    }
+
+    thread_local! {
+        /// What this thread read.
+        pub(super) static HERE: Cell<ReadsHere> = const {
+            Cell::new(ReadsHere {
+                bytes: 0,
+                opens: 0,
+                waited: Duration::ZERO,
+            })
+        };
+    }
+
+    /// When a reading or an opening that is counted began (`None`: not counted).
+    pub(super) fn start() -> Option<Instant> {
+        ON.load(Ordering::Relaxed).then(Instant::now)
+    }
+
+    /// Counts a reading of `bytes` of `path` begun at `started`.
+    pub(super) fn read(started: Option<Instant>, bytes: usize, path: &Path) {
+        let bytes = u64::try_from(bytes).unwrap_or(u64::MAX);
+        add(started, bytes, 0);
+        if started.is_some() && TRACE.load(Ordering::Relaxed) {
+            note(path, bytes);
+        }
+    }
+
+    /// Notes a reading of `bytes` of `path` ([`TRACE`]).
+    fn note(path: &Path, bytes: u64) {
+        TRACED.with(|traced| {
+            let mut traced = traced.borrow_mut();
+            if !traced.iter().any(|read| read.path == path) {
+                traced.push(TracedReads {
+                    path: path.to_path_buf(),
+                    bytes: 0,
+                    readings: 0,
+                    calls: None,
+                });
+            }
+            if let Some(read) = traced.iter_mut().find(|read| read.path == path) {
+                read.bytes = read.bytes.saturating_add(bytes);
+                read.readings = read.readings.saturating_add(1);
+                if read.calls.is_none() && read.bytes >= CALLS_FROM && CALLS.load(Ordering::Relaxed)
+                {
+                    read.calls = Some(std::backtrace::Backtrace::force_capture().to_string());
+                }
+            }
+        });
+    }
+
+    /// Counts an opening begun at `started`.
+    pub(super) fn opened(started: Option<Instant>) {
+        add(started, 0, 1);
+    }
+
+    fn add(started: Option<Instant>, bytes: u64, opens: u64) {
+        let Some(started) = started else {
+            return;
+        };
+        HERE.with(|here| {
+            let was = here.get();
+            here.set(ReadsHere {
+                bytes: was.bytes.saturating_add(bytes),
+                opens: was.opens.saturating_add(opens),
+                waited: was.waited.saturating_add(started.elapsed()),
+            });
+        });
+    }
 }
 
 /// M6.1653: the readings tests trouble ([`troubled_reads_for_tests`]).

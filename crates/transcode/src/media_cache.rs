@@ -238,6 +238,74 @@ pub fn file_stamp(path: &Path) -> Option<(u64, u64)> {
     Some((len, u64::try_from(nanos).unwrap_or(u64::MAX)))
 }
 
+/// M6.1779: a file's size and time before it is read ([`file_stamp`]), so that what the reading finds of it is remembered only
+/// when the file is still so once it is read ([`Before::still`]). A fact is remembered by the file's size and time when it is
+/// remembered: of a recording still being written, which grows while it is read, what was found of it when it was shorter
+/// was remembered as of the longer file (the pictures and the sound of the part written meanwhile not looked at), and was
+/// taken for it in the next runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Before(Option<(u64, u64)>);
+
+impl Before {
+    /// The file at `path` as it is now.
+    pub(crate) fn of(path: &Path) -> Self {
+        let before = Self(file_stamp(path));
+        changes::happen(path);
+        before
+    }
+
+    /// Whether the file at `path` is still as it was: what was found of it may be remembered. (What the reading found is
+    /// the caller's for this question either way.)
+    pub(crate) fn still(self, path: &Path) -> bool {
+        self.0.is_some() && file_stamp(path) == self.0
+    }
+}
+
+pub use changes::change_files_while_read_for_tests;
+
+/// M6.1779, for tests: the files that change while they are read ([`Before`]).
+mod changes {
+    use std::path::Path;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Mutex, PoisonError};
+
+    /// Whether a test asked for any ([`CHANGES`]): the others do not look.
+    static ANY: AtomicBool = AtomicBool::new(false);
+
+    /// The marks of the paths of the files that change, and how.
+    static CHANGES: Mutex<Vec<(String, fn(&Path))>> = Mutex::new(Vec::new());
+
+    /// Changes the file at `path` as a test asks, if it does.
+    pub(super) fn happen(path: &Path) {
+        if !ANY.load(Ordering::Acquire) {
+            return;
+        }
+        let text = path.to_string_lossy();
+        let change = CHANGES
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .find(|(mark, _)| text.contains(mark.as_str()))
+            .map(|(_, change)| *change);
+        if let Some(change) = change {
+            change(path);
+        }
+    }
+
+    /// M6.1779, for tests: each time a reading of a file whose path has `mark` in it begins (one whose findings are
+    /// remembered of the file), `change` changes the file (as a recording still being written grows while it is read);
+    /// `None` ends it.
+    #[doc(hidden)]
+    pub fn change_files_while_read_for_tests(mark: &str, change: Option<fn(&Path)>) {
+        let mut changes = CHANGES.lock().unwrap_or_else(PoisonError::into_inner);
+        changes.retain(|(known, _)| known != mark);
+        if let Some(change) = change {
+            changes.push((mark.to_owned(), change));
+            ANY.store(true, Ordering::Release);
+        }
+    }
+}
+
 /// M6.1539: whether `path` is a file (as [`Path::is_file`]): during a [`OneLook`] as the system first said it in the look
 /// on this thread, else as it is now. A project's check asks it of each asset for each part of the project it checks
 /// alone (what nothing leads to): a quarter of a check asked again of 1,000 files was the system saying them.
@@ -514,9 +582,73 @@ pub fn media_holds_pictures(path: &Path) -> bool {
 /// or a disk gone to sleep that can take seconds, and a project closed may have hundreds).
 pub fn close_media(path: &Path) {
     let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let_go_by_path(&path);
+    note_closed(path);
+}
+
+/// The opened sources of the file `path` (a whole path), let go by its path alone ([`close_media`]).
+fn let_go_by_path(path: &Path) {
     if let Ok(mut open) = OPEN.lock() {
         open.retain(|(other, _)| other.path != path);
     }
+}
+
+/// M6.1733: lets the opened sources of the media file `path` go when it was closed since [`closes_so_far`] said `since`
+/// ([`closed_since`]): what was opened for something asked before that close, and only after it, as a busy computer let it,
+/// once it is done with it. What still reads it keeps it until it is done; asked for again, it is opened again.
+///
+/// M6.1739: it is not a close of its own. It was ([`close_media`]), and so each of the file's players made before it (a
+/// menu's loop made ready to come next, the Monitor going from place to place) let go of it again as it ended, and the
+/// next ones made before that: a file closed once (its project closed, the project preview closed, a build or Transcode Now
+/// ended with the build's cache) was let go of and opened anew again and again while it played, and the closes kept
+/// ([`MOST_CLOSES`]) were used up by those.
+pub fn let_go_if_closed(since: u64, path: &Path) {
+    if closed_since(since, path) {
+        let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+        let_go_by_path(&path);
+    }
+}
+
+/// M6.1733: the closes of [`close_media`] and [`close_media_in`], the last [`MOST_CLOSES`], each numbered ([`closes_so_far`]) with
+/// the file or the folder it closed: what was opened for something asked before a close of it, and only after it (on a busy
+/// computer, a player's thread that opened its file once the player was let go), is let go of again ([`closed_since`]).
+static CLOSES: Mutex<VecDeque<(u64, PathBuf)>> = Mutex::new(VecDeque::new());
+/// M6.1733: how many closes there have been ([`CLOSES`]).
+static CLOSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// M6.1733: how many closes [`CLOSES`] keeps (a project closed closes each of its files, hundreds of them).
+const MOST_CLOSES: usize = 4096;
+
+/// M6.1733: notes a close of `path` (a file, or a folder and what is in it) ([`CLOSES`]).
+fn note_closed(path: PathBuf) {
+    let mut closes = CLOSES.lock().unwrap_or_else(PoisonError::into_inner);
+    let at = CLOSED.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
+    closes.push_back((at, path));
+    while closes.len() > MOST_CLOSES {
+        let _ = closes.pop_front();
+    }
+}
+
+/// M6.1733: how many closes of media files kept open there have been ([`close_media`], [`close_media_in`]): what asks for a file
+/// to be opened takes it, and lets the file go again once it is done with it, if [`closed_since`] says a close of it came
+/// since.
+#[must_use]
+pub fn closes_so_far() -> u64 {
+    CLOSED.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// M6.1733: whether the media file `path` was closed (by its path, or a folder it is in) since [`closes_so_far`] said `since`:
+/// what was opened for something asked before that, and is open now, is let go of again ([`close_media`]). A player's thread
+/// that opened its file only after the project preview closed the files of the build's cache, as a busy computer let it,
+/// kept the file open until DiscCraft quit, and on Windows its folder could not be renamed, moved or deleted.
+#[must_use]
+pub fn closed_since(since: u64, path: &Path) -> bool {
+    let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let closes = CLOSES.lock().unwrap_or_else(PoisonError::into_inner);
+    closes
+        .iter()
+        .rev()
+        .take_while(|(at, _)| *at > since)
+        .any(|(_, closed)| path.starts_with(closed))
 }
 
 /// M6.1673: closes the media files kept open in the folder `folder` and in the folders inside it, as [`close_media`] does
@@ -537,6 +669,7 @@ pub fn close_media_in(folder: &Path) {
         *open = kept;
         gone
     };
+    note_closed(folder);
     // (Let go of with the list not held: a source's decoder may take a moment to end.)
     drop(gone);
 }
@@ -625,9 +758,8 @@ pub fn enable_probe_cache(dir: &Path) {
     if std::fs::create_dir_all(dir).is_err() || !can_write(dir) {
         return;
     }
-    // M6.1502: what programs that ended while they wrote in it left.
     if may_write() {
-        remove_left_parts(dir, &mut Cleaned::default());
+        tidy_at_start(dir, std::time::SystemTime::now());
     }
     let file = dir.join("media-facts.tsv");
     // M6.997: one damaged byte costs its own line, not every file's facts.
@@ -897,14 +1029,13 @@ impl Cleaned {
 }
 
 /// Whether `name` is one of a file this cache writes in its folder: the facts, the sound taken out of a transport stream
-/// (M6.366: `ts-audio-<16 hex digits>.<ext>`) and the blobs (`<kind>-<16 hex digits>.bin`).
+/// (M6.366: `ts-audio-<16 hex digits>.<ext>`; M6.1766: and the Dolby Digital beside TrueHD and of a WAV file, `true-hd-…`
+/// and `wave-…`, which Clean left, with their parts: [`crate::ts_audio::is_taken_out_file`]) and the blobs
+/// (`<kind>-<16 hex digits>.bin`).
 fn is_ours(name: &str) -> bool {
     let hex = |key: &str| key.len() == 16 && key.chars().all(|c| c.is_ascii_hexdigit());
     name == "media-facts.tsv"
-        || name
-            .strip_prefix("ts-audio-")
-            .and_then(|rest| rest.split_once('.'))
-            .is_some_and(|(key, _)| hex(key))
+        || crate::ts_audio::is_taken_out_file(name)
         || name.strip_suffix(".bin").is_some_and(|stem| {
             stem.rsplit_once('-').is_some_and(|(kind, key)| {
                 !kind.is_empty() && kind.chars().all(|c| c.is_ascii_alphanumeric()) && hex(key)
@@ -937,22 +1068,61 @@ const MOST_LOOKED_AT: usize = 1_000_000;
 /// there: they stayed for good, and Clean took away only those of the sound taken out of a transport stream (as large as
 /// that sound), also one that another DiscCraft was writing then. Not one that a program writes now.
 fn remove_left_parts(dir: &Path, cleaned: &mut Cleaned) {
-    let folders: [(PathBuf, fn(&str) -> bool); 3] = [
+    tidy(dir, cleaned, None);
+}
+
+/// What a start takes away in the cache's folder `dir` (`now` being then): M6.1502, what programs that ended while they wrote
+/// in it left ([`remove_left_parts`]); M6.1766, the files of sound taken out ([`crate::ts_audio::is_taken_out_file`]) that
+/// were not used for a month ([`crate::temp_cache::KEEP`], as in the temporary folder: each is made used whenever it is
+/// asked for, `crate::ts_audio::file_for`). Those stayed for good, until Clean (as large as the sound: 345 MB of a two-hour
+/// recording's Dolby Digital at 384 kbit/s), and one more of a file was kept each time it was changed or moved. Not a part,
+/// a folder, a link, nor any other file; none when `dir` is not this user's own folder, or is a link. One that goes is taken
+/// out again when it is asked for again. (In the one look at the folder that a start took. Each one's time is asked: of a
+/// folder of 22,000 files, 2,000 of them sound, the start took 0.12 s instead of 0.03 s.)
+fn tidy_at_start(dir: &Path, now: std::time::SystemTime) {
+    let unused_before = disccraft_project::is_own_folder(dir)
+        .then(|| now.checked_sub(crate::temp_cache::KEEP))
+        .flatten();
+    tidy(dir, &mut Cleaned::default(), unused_before);
+}
+
+/// [`remove_left_parts`] in `dir`, and with `unused_before`, the files of sound taken out last used before then
+/// ([`tidy_at_start`]).
+fn tidy(dir: &Path, cleaned: &mut Cleaned, unused_before: Option<std::time::SystemTime>) {
+    let folders: [(PathBuf, fn(&str) -> bool, bool); 3] = [
         // (And the file that tells whether the folder can be written, `can_write`.)
-        (dir.to_path_buf(), |name| is_ours(name) || name == WRITTEN),
-        (dir.join(MKV_INDEX_DIR), is_an_index),
-        (dir.join(TS_INDEX_DIR), is_an_index),
+        (
+            dir.to_path_buf(),
+            |name| is_ours(name) || name == WRITTEN,
+            true,
+        ),
+        (dir.join(MKV_INDEX_DIR), is_an_index, false),
+        (dir.join(TS_INDEX_DIR), is_an_index, false),
     ];
-    for (folder, whose) in folders {
+    for (folder, whose, has_sound) in folders {
         let Ok(entries) = std::fs::read_dir(&folder) else {
             continue;
         };
         for entry in entries.filter_map(Result::ok).take(MOST_LOOKED_AT) {
             let path = entry.path();
             let name = entry.file_name();
-            let left = name.to_str().and_then(part_for).is_some_and(whose)
+            let Some(name) = name.to_str() else {
+                continue;
+            };
+            let left = part_for(name).is_some_and(whose)
                 && disccraft_project::left_by_its_writer(&path, PART_LEFT);
-            if left {
+            let unused = || {
+                let before = unused_before.filter(|_| has_sound)?;
+                if !crate::ts_audio::is_taken_out_file(name) {
+                    return None;
+                }
+                // (The file's own time, as `crate::temp_cache` looks at it: on Windows the folder's entry keeps the time
+                // a file was opened with while it is open, M6.1686.)
+                let metadata = std::fs::symlink_metadata(&path).ok()?;
+                let modified = metadata.modified().ok()?;
+                (metadata.is_file() && modified < before).then_some(())
+            };
+            if left || unused().is_some() {
                 cleaned.remove(&path);
             }
         }
@@ -1774,13 +1944,20 @@ fn warm_file(path: &Path, to_show: bool) {
     }
     let path = path.to_path_buf();
     let done = key.clone();
+    let closes = closes_so_far();
     let spawned = std::thread::Builder::new()
         .name("media-open".to_string())
         .spawn(move || {
             // (A timeline of photos asks for all of them at once.)
             let _turn = disccraft_photo::Turn::to_open(&path);
             slower_opens::wait(&path);
-            open_guarded(&done, || open_and_ask(&path));
+            open_guarded(&done, || {
+                let usable = open_and_ask(&path);
+                // M6.1733: closed while it was opened (the project preview that asked for it closed the files of the build's
+                // cache): not kept open. It stayed open until DiscCraft quit. (M6.1739: not as a close of its own.)
+                let_go_if_closed(closes, &path);
+                usable
+            });
         });
     if spawned.is_err() {
         warmed(&key);
@@ -1880,6 +2057,31 @@ fn warmed(key: &FileKey) {
     {
         let _ = warming.remove(key);
     }
+    ended();
+}
+
+/// M6.1704: how many times a media file stopped being opened on a thread of its own ([`warm`]) or a fact of it being found
+/// ([`find_fact`]), told to whoever waits for one ([`wait_for_an_end`]).
+static ENDS: (Mutex<u64>, std::sync::Condvar) = (Mutex::new(0), std::sync::Condvar::new());
+
+/// M6.1704: one more of [`ENDS`].
+fn ended() {
+    let mut ends = ENDS.0.lock().unwrap_or_else(PoisonError::into_inner);
+    *ends = ends.wrapping_add(1);
+    drop(ends);
+    ENDS.1.notify_all();
+}
+
+/// M6.1704: how many times so far a media file stopped being opened on a thread of its own ([`warm`]) or a fact of it being
+/// found there ([`find_fact`], [`find_fact_at`]), for [`wait_for_an_end`].
+pub(crate) fn ends() -> u64 {
+    *ENDS.0.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// M6.1704: waits until one more ended than `seen` ([`ends`]), or for `most`.
+pub(crate) fn wait_for_an_end(seen: u64, most: Duration) {
+    let ends = ENDS.0.lock().unwrap_or_else(PoisonError::into_inner);
+    drop(ENDS.1.wait_timeout_while(ends, most, |ends| *ends == seen));
 }
 
 /// Opens the file of `key` by `open`, which answers whether it is one to wait for. M6.997: a damaged file that a
@@ -2163,6 +2365,7 @@ fn fact_found(found: &(FileKey, &'static str)) {
     {
         let _ = finding.remove(found);
     }
+    ended();
 }
 
 #[cfg(test)]
@@ -2173,6 +2376,113 @@ mod tests {
         slot, warming,
     };
     use std::collections::HashSet;
+    use std::path::Path;
+    use std::time::{Duration, SystemTime};
+
+    /// M6.1766: writes `name` in `dir`, last changed `days` ago.
+    fn written(dir: &Path, name: &str, days: u64) -> std::path::PathBuf {
+        let path = dir.join(name);
+        std::fs::write(&path, b"sound").unwrap();
+        let then = SystemTime::now() - Duration::from_secs(days * 24 * 60 * 60);
+        let file = std::fs::File::options().write(true).open(&path).unwrap();
+        file.set_modified(then).unwrap();
+        path
+    }
+
+    /// M6.1766: a start takes away the sound taken out (of a transport stream, beside TrueHD, of a WAV file, and with frames
+    /// ahead) that was not used for a month, and leaves what was used within it, what is being written, the facts, the blobs,
+    /// the indexes, folders, and the files that are none of the cache's. (They stayed for good, until Clean.)
+    #[test]
+    fn sound_taken_out_and_not_used_for_a_month_goes_at_a_start() {
+        let dir = disccraft_test_support::TempDir::new("unused-sound").unwrap();
+        let key = |n: u8| format!("{:016x}", u64::from(n) * 0x1111_1111);
+        let gone = [
+            written(&dir, &format!("ts-audio-{}.ac3", key(1)), 31),
+            written(&dir, &format!("ts-audio-{}.1234.ac3", key(2)), 31),
+            written(&dir, &format!("ts-audio-{}.wav", key(3)), 400),
+            written(&dir, &format!("true-hd-{}.ac3", key(4)), 31),
+            written(&dir, &format!("wave-{}.ac3", key(5)), 31),
+        ];
+        let index = dir.join("ts-index");
+        std::fs::create_dir_all(&index).unwrap();
+        let folder = dir.join(format!("ts-audio-{}.ac3", key(6)));
+        std::fs::create_dir_all(&folder).unwrap();
+        let kept = [
+            written(&dir, &format!("ts-audio-{}.ac3", key(7)), 29),
+            written(&dir, &format!("true-hd-{}.ac3", key(8)), 0),
+            // (A part another program writes is not one of them: `remove_left_parts` looks at it.)
+            written(
+                &dir,
+                &format!("ts-audio-{}.ac3.{}-0.part", key(9), std::process::id()),
+                0,
+            ),
+            written(&dir, "media-facts.tsv", 400),
+            written(&dir, &format!("thumb-{}.bin", key(10)), 400),
+            written(&dir, &format!("wave-{}.bin", key(11)), 400),
+            written(&dir, "ts-audio-not-a-key.ac3", 400),
+            written(&dir, &format!("ts-audio-{}", key(12)), 400),
+            written(&dir, "notes.txt", 400),
+            written(&index, &format!("ts-audio-{}.ac3", key(13)), 400),
+            written(&folder, "inside.ac3", 400),
+        ];
+        super::tidy_at_start(&dir, SystemTime::now());
+        let there = |paths: &[std::path::PathBuf]| {
+            paths
+                .iter()
+                .filter(|path| path.exists())
+                .map(|path| path.file_name().unwrap().to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(there(&gone), Vec::<String>::new());
+        assert_eq!(there(&kept).len(), kept.len(), "{:?}", there(&kept));
+    }
+
+    /// M6.1766: sound taken out that is asked for again (each time, `crate::ts_audio::file_for`) is used now, and stays a
+    /// month from then.
+    #[test]
+    fn sound_taken_out_that_is_used_again_stays() {
+        let dir = disccraft_test_support::TempDir::new("used-sound").unwrap();
+        let file = written(&dir, &format!("ts-audio-{:016x}.ac3", 7), 40);
+        crate::temp_cache::used(&file);
+        super::tidy_at_start(&dir, SystemTime::now());
+        assert!(file.is_file());
+        // A month after that, it goes.
+        super::tidy_at_start(
+            &dir,
+            SystemTime::now() + Duration::from_secs(31 * 24 * 60 * 60),
+        );
+        assert!(!file.exists());
+    }
+
+    /// M6.1766: Clean takes away the Dolby Digital taken out beside TrueHD and of a WAV file as it takes the other sound
+    /// taken out, and a start the parts of them that programs which ended left. (Both stayed, as files of none of the cache's.)
+    #[test]
+    fn clean_and_a_start_take_away_all_the_sound_taken_out() {
+        for name in [
+            "ts-audio-0123456789abcdef.ac3",
+            "ts-audio-0123456789abcdef.12.ac3",
+            "true-hd-0123456789abcdef.ac3",
+            "wave-0123456789abcdef.ac3",
+        ] {
+            assert!(super::is_ours(name), "{name}");
+        }
+        for name in [
+            "true-hd-0123.ac3",
+            "wave-0123456789abcdef",
+            "waves-0123456789abcdef.ac3",
+        ] {
+            assert!(!super::is_ours(name), "{name}");
+        }
+        let dir = disccraft_test_support::TempDir::new("left-sound-parts").unwrap();
+        // (Parts of a writer that ended: not changed for a while, and nobody has them open.)
+        let left = [
+            written(&dir, "true-hd-0123456789abcdef.ac3.1-0.part", 1),
+            written(&dir, "wave-0123456789abcdef.ac3.1-0.part", 1),
+        ];
+        super::tidy_at_start(&dir, SystemTime::now());
+        let there: Vec<_> = left.iter().filter(|path| path.exists()).collect();
+        assert!(there.is_empty(), "{there:?}");
+    }
 
     /// M6.1640: the first waits of [`super::FAILED_WAIT`] tests ask for, of the facts whose keys have the marks in them
     /// ([`super::failed_waits_for_tests`]).
@@ -2261,6 +2571,54 @@ mod tests {
         close_media(&file);
         assert_eq!(file_stats(), stats, "looked at");
         assert!(!kept());
+    }
+
+    /// M6.1733: a file opened ahead ([`super::warm`]) while its folder is closed ([`super::close_media_in`]: the project preview
+    /// that asked for it closed the files of the build's cache) is not kept open once it is opened (held so, as on a busy
+    /// computer); one opened ahead after that is, as before. It stayed open until DiscCraft quit. M6.1739: and letting it go
+    /// is no close of it ([`super::let_go_if_closed`]).
+    #[test]
+    fn a_file_opened_ahead_while_its_folder_is_closed_is_not_kept_open() {
+        let dir = disccraft_test_support::TempDir::new("m1733-warm-closed").unwrap();
+        let file = dir.path().join("m1733-warm-closed.wav");
+        // A tenth of a second of silence, 48 kHz stereo.
+        let samples = vec![0_u8; 19_200];
+        let mut wav = Vec::new();
+        wav.extend(b"RIFF");
+        wav.extend((36 + samples.len() as u32).to_le_bytes());
+        wav.extend(b"WAVEfmt ");
+        wav.extend(16_u32.to_le_bytes());
+        wav.extend([1, 0, 2, 0]);
+        wav.extend(48_000_u32.to_le_bytes());
+        wav.extend(192_000_u32.to_le_bytes());
+        wav.extend([4, 0, 16, 0]);
+        wav.extend(b"data");
+        wav.extend((samples.len() as u32).to_le_bytes());
+        wav.extend(samples);
+        std::fs::write(&file, wav).unwrap();
+        let opened = |file: &std::path::Path| {
+            let started = std::time::Instant::now();
+            while warming(file) && started.elapsed() < disccraft_test_support::LONGEST_WAIT {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            super::media_open(file)
+        };
+        super::slow_opens_for_tests("m1733-warm-closed", disccraft_test_support::LONGEST_WAIT);
+        super::warm(&file);
+        let meanwhile = (warming(&file), super::media_open(&file));
+        super::close_media_in(dir.path());
+        let then = super::closes_so_far();
+        super::slow_opens_for_tests("m1733-warm-closed", std::time::Duration::ZERO);
+        let closed = opened(&file);
+        // M6.1739: letting it go is no close of it (what asks for it after the close keeps it open as it ends).
+        let closed_again = super::closed_since(then, &file);
+        super::warm(&file);
+        let after = opened(&file);
+        close_media(&file);
+        assert_eq!(
+            (meanwhile, closed, closed_again, after),
+            ((true, false), false, false, true)
+        );
     }
 
     #[test]
@@ -2936,8 +3294,9 @@ mod tests {
             }
             done()
         };
+        // (M6.1748: and its threads ended: the last fact is found a moment before its thread is.)
         let others = until(
-            &|| !other.iter().any(|file| finding(file, kind)),
+            &|| !other.iter().any(|file| finding(file, kind)) && counts("other") == (0, 0),
             disccraft_test_support::LONGEST_WAIT,
         );
         let expected = (PLACE_THREADS, held.len() - PLACE_THREADS);

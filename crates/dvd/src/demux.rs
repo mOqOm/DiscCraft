@@ -42,6 +42,8 @@ pub(crate) struct Probe {
     pub(crate) ac3: Option<Ac3Plan>,
     /// The same, moved with the pictures of `video` where they close up (M6.1055).
     pub(crate) moved_ac3: Option<Ac3Plan>,
+    /// M6.1769: the number of the stream of that AC-3 in the file's index.
+    pub(crate) ac3_stream: Option<usize>,
 }
 
 /// AC-3 of a program or transport stream that goes on a DVD as it is.
@@ -234,6 +236,11 @@ fn probe_file(path: &Path, standard: VideoStandard, max_ac3_kbps: u32) -> Option
     Some(Probe {
         ac3: ac3(None),
         moved_ac3: closed_up.and_then(|closed_up| ac3(Some(closed_up))),
+        ac3_stream: first_sound(&file).filter(|index| {
+            file.streams
+                .get(*index)
+                .is_some_and(|stream| stream.codec == Codec::Ac3)
+        }),
         video,
     })
 }
@@ -651,6 +658,95 @@ fn in_time(starts: &[i64], agreeing: usize) -> Option<Vec<Option<usize>>> {
     Some(kept)
 }
 
+/// M6.1780: where the first Dolby Digital stream of the program or transport stream `path`, as it goes on a disc
+/// ([`kept_audio_units`]), is missing frames while its pictures go on: lost packets, bytes that are no frame (a recording
+/// made where the reception was bad), frames cut short or damaged. A disc has silence there (up to three frames: the frame
+/// before again, M6.776 and M6.1104). Each place's start and how long it plays, seconds after the first picture. Where the
+/// pictures are missing too (a recording paused while its clock ran on, M6.1082), it is not damage. `None` when it has no
+/// such stream, or its sound does not go on a disc so.
+pub(crate) fn missing_ac3(path: &Path) -> Option<Vec<(f64, f64)>> {
+    let (source, file) = open(path)?;
+    let index = file.find(Kind::Audio, |codec| *codec == Codec::Ac3)?;
+    let kept = kept_audio_units(&source, &file, index, None)?;
+    let frame = AC3_FRAME_90K as f64 / 90_000.0;
+    let delay = kept.delay as f64 / 90_000.0;
+    let mut places: Vec<(f64, f64)> = Vec::new();
+    let mut before: Option<usize> = None;
+    for (at, unit) in kept.units.iter().enumerate() {
+        // (A frame missing is silent, or the frame before it again.)
+        let is_missing = unit.is_none() || before.is_some_and(|before| *unit == Some(before));
+        before = unit.or(before);
+        if !is_missing {
+            continue;
+        }
+        let start = delay + at as f64 * frame;
+        match places.last_mut() {
+            Some((from, long)) if (*from + *long - start).abs() < frame / 2.0 => *long += frame,
+            _ => places.push((start, frame)),
+        }
+    }
+    // (The pictures' times, after the first picture.)
+    let video_start = video_start_90k(&file)?;
+    let mut pictures: Vec<f64> = file
+        .find(Kind::Video, |_| true)
+        .and_then(|video| file.streams.get(video))
+        .map(|video| {
+            (video.units.iter())
+                .filter_map(|unit| Some(unit.pts?.saturating_sub(video_start) as f64 / 90_000.0))
+                .collect()
+        })
+        .unwrap_or_default();
+    pictures.sort_by(f64::total_cmp);
+    let has_pictures = |(from, long): &(f64, f64)| {
+        let first = pictures.partition_point(|time| time < from);
+        pictures.get(first).is_some_and(|time| *time < from + long)
+    };
+    places.retain(has_pictures);
+    Some(places)
+}
+
+/// M6.1780: the AC-3 frames taken out of a file whose CRCs do not check (ATSC A/52 7.10.1), though they are as long as the
+/// others and where they are meant to be: damaged inside (bits of a recording made where the reception was bad). They are made
+/// silent frames of their form on the disc, while they are few and short, as those of a raw file are
+/// ([`disccraft_transcode::AC3_INSIDE_SHARE`], [`disccraft_transcode::AC3_INSIDE_RUN`]: a program that writes wrong CRCs
+/// makes every frame so, and its sound is right).
+#[derive(Debug, Default)]
+struct Inside {
+    /// The frames written, those damaged inside, and the most of them one after the other.
+    frames: u64,
+    damaged: u64,
+    run: u64,
+    longest: u64,
+}
+
+impl Inside {
+    /// The frame `bytes` is written: whether it is damaged inside (and the silent frame `silence` gives, as long as it is, is
+    /// written in its place).
+    fn is_damaged<'a>(&mut self, bytes: &[u8], silence: impl FnOnce() -> &'a Vec<u8>) -> bool {
+        self.frames = self.frames.saturating_add(1);
+        let damaged = !disccraft_psmux::es::ac3::is_whole_frame(bytes) && {
+            let silence = silence();
+            !silence.is_empty() && bytes.len() == silence.len()
+        };
+        if damaged {
+            self.damaged = self.damaged.saturating_add(1);
+            self.run = self.run.saturating_add(1);
+            self.longest = self.longest.max(self.run);
+        } else {
+            self.run = 0;
+        }
+        damaged
+    }
+
+    /// Whether what was made silent is damage: not too many, nor too many one after the other.
+    fn is_damage(&self) -> bool {
+        self.damaged
+            .saturating_mul(disccraft_transcode::AC3_INSIDE_SHARE)
+            <= self.frames
+            && self.longest <= disccraft_transcode::AC3_INSIDE_RUN
+    }
+}
+
 /// Each AC-3 frame's presentation time (90 kHz): a PES packet stamps only the first frame it starts, so the others are
 /// counted on from the frame before at the frame's length (before the first stamped one, back from it). `None` when
 /// no frame is stamped.
@@ -761,6 +857,12 @@ pub(crate) fn demux_to_cache(
     }
 
     let (source, file) = opened()?;
+    // M6.1780: where the silent frame put where a frame of the sound is damaged inside comes from ([`Inside`]): that of the
+    // silent places, else a whole frame among the first.
+    let silence_from = sound.as_ref().map(|(index, kept, _)| {
+        let first: Vec<usize> = kept.units.iter().flatten().take(64).copied().collect();
+        (*index, kept.silence.clone(), first)
+    });
     let video = file.find(Kind::Video, |codec| *codec == Codec::Mpeg2Video);
     let (stream, pieces) = match sound {
         None => {
@@ -799,7 +901,23 @@ pub(crate) fn demux_to_cache(
     };
 
     let partial = crate::cache::file(cache_dir, &format!("{key}.{name}.{}.part", part_tag()));
-    let write = || -> Result<(), DvdError> {
+    let silence = std::cell::OnceCell::new();
+    let silence = || {
+        silence.get_or_init(|| match &silence_from {
+            Some((_, silence, _)) if !silence.is_empty() => silence.clone(),
+            Some((index, _, first)) => {
+                let whole = |unit: &usize| {
+                    let bytes = file.read_unit(&source, *index, *unit).ok()?;
+                    disccraft_psmux::es::ac3::is_whole_frame(&bytes)
+                        .then(|| silence_like(&bytes))?
+                };
+                first.iter().find_map(whole).unwrap_or_default()
+            }
+            None => Vec::new(),
+        })
+    };
+    let sound_parts = silence_from.is_some();
+    let write = |silenced: bool| -> Result<Inside, DvdError> {
         let created = fs::File::create(&partial).map_err(|err| crate::io_error(&partial, err))?;
         let mut writer = std::io::BufWriter::with_capacity(1 << 20, created);
         // M6.1448: a program stream's units through blocks of it.
@@ -812,20 +930,35 @@ pub(crate) fn demux_to_cache(
             let written = writer.write_all(bytes);
             written.map_err(|err| crate::io_error(&partial, err))
         };
+        let mut inside = Inside::default();
         for piece in &pieces {
             match piece {
                 Piece::Made(bytes, times) => (0..*times).try_for_each(|_| put(bytes))?,
                 Piece::Units(units) => {
                     for unit in units {
                         let bytes = read.read(*unit);
-                        put(&bytes.map_err(|err| unsupported(&err.to_string()))?)?;
+                        let bytes = bytes.map_err(|err| unsupported(&err.to_string()))?;
+                        let damaged = sound_parts && inside.is_damaged(&bytes, silence);
+                        put(if damaged && silenced {
+                            silence()
+                        } else {
+                            &bytes
+                        })?;
                     }
                 }
             }
         }
-        writer.flush().map_err(|err| crate::io_error(&partial, err))
+        writer
+            .flush()
+            .map_err(|err| crate::io_error(&partial, err))?;
+        Ok(inside)
     };
-    if let Err(err) = write() {
+    // (Made again as it is when what was made silent was no damage.)
+    let written = write(true).and_then(|inside| match inside.damaged > 0 && !inside.is_damage() {
+        true => write(false),
+        false => Ok(inside),
+    });
+    if let Err(err) = written {
         fs::remove_file(&partial).unwrap_or(());
         return Err(err);
     }
@@ -906,16 +1039,7 @@ impl BdVideoFormat {
         // M6.1539: while the project is looked at, its first asset of the file from the files' assets found once
         // ([`crate::project_look::plays_of`]): each question went through all the assets, comparing each one's path, which
         // was half of a check asked again of 1,000 files on this PC.
-        let asset = match crate::project_look::plays_of(project) {
-            Some(plays) => plays
-                .assets(path)
-                .first()
-                .and_then(|asset| project.assets.get(asset)),
-            None => project
-                .assets
-                .values()
-                .find(|asset| asset.media_file().as_ref() == path),
-        };
+        let asset = crate::project_look::first_asset_of(project, path);
         let video = asset.map_or(project.settings.bd_video, |asset| {
             crate::asset_bd_video(project, asset.id)
         });
@@ -1073,17 +1197,91 @@ fn coded_as_a_blu_rays(path: &Path, format: BdVideoFormat) -> bool {
 /// bytes of the stream) and the file's other streams (its sound, which is counted as the title's sound as well): a
 /// Blu-ray of three hours of an H.264 .m2ts that filled 98.8 % of a BD-25 was estimated 4.5 % larger than it came out,
 /// past the disc (7.2 % with its sound in the file). `None` when the file cannot be read.
+///
+/// M6.1718: a Matroska file's, while it is read through on a thread of its own for a thread that does not wait for it (the
+/// window's: [`crate::demux_mkv`]), or when it could not be read: the file's size is said in its place, and not kept, so that
+/// what asks again (the estimate, which waits for it) counts its video. It was kept until the program ended.
 #[must_use]
 pub(crate) fn kept_video_bytes(path: &Path) -> Option<u64> {
     // Asked each time the disc is estimated: answered once per file (its size and time).
     static KNOWN: Answers<(), u64> = Answers::new();
+    let size = || fs::metadata(path).ok().map(|metadata| metadata.len());
+    let unread = std::cell::Cell::new(false);
     let count = || {
         container_video_bytes(path)
             .or_else(|| crate::demux_mp4::video_bytes(path))
-            .or_else(|| crate::demux_mkv::video_bytes(path))
-            .or_else(|| fs::metadata(path).ok().map(|metadata| metadata.len()))
+            .or_else(|| {
+                let bytes = crate::demux_mkv::video_bytes(path);
+                unread.set(bytes.is_none() && crate::demux_mkv::is_matroska(path));
+                bytes
+            })
+            .or_else(|| if unread.get() { None } else { size() })
     };
-    KNOWN.of(path, (), count)
+    KNOWN
+        .of(path, (), count)
+        .or_else(|| if unread.get() { size() } else { None })
+}
+
+/// M6.1700: how many pictures the video of a file that goes on a Blu-ray as it is shows, at `rate` (frames a second): those
+/// of a transport or program stream from its index's times (ISO/IEC 13818-1 2.4.3.7: to the last one shown, the two fields
+/// of a frame coded apart one picture), those of an MP4 or QuickTime file as its video track's samples (ISO/IEC 14496-12
+/// 8.7.3) and those of a Matroska file as its video track's frames. The estimate counted a clip by its length, which a
+/// file's other streams may make longer than its pictures (a clip of 23.976 pictures a second, 1,438 of them, 60 s long):
+/// the Blu-ray build encodes the pictures a clip that goes on as it is lacks for its length on the timeline
+/// ([`crate::prepare`]'s `joined_pictures`). `None` when the file cannot be read.
+#[must_use]
+pub(crate) fn kept_video_pictures(path: &Path, rate: (u32, u32)) -> Option<u64> {
+    // Asked each time the disc is estimated: answered once per file (its size and time).
+    static KNOWN: Answers<(u32, u32), u64> = Answers::new();
+    let count = || {
+        container_video_pictures(path, rate)
+            .or_else(|| crate::demux_mp4::video_pictures(path))
+            .or_else(|| crate::demux_mkv::video_pictures(path))
+    };
+    KNOWN.of(path, rate, count)
+}
+
+/// [`kept_video_pictures`] of the transport or program stream `path`.
+fn container_video_pictures(path: &Path, rate: (u32, u32)) -> Option<u64> {
+    if !is_container(path) {
+        return None;
+    }
+    let (_, file) = open(path)?;
+    let index = file.find(Kind::Video, |codec| {
+        matches!(codec, Codec::H264 | Codec::Mpeg2Video)
+    })?;
+    let stream = file.streams.get(index)?;
+    let origin =
+        video_start_90k(&file).or_else(|| stream.units.iter().filter_map(|unit| unit.pts).min())?;
+    let shown = stream
+        .units
+        .iter()
+        .filter_map(|unit| picture_at(unit.pts?.checked_sub(origin)?, rate))
+        .max()
+        .map_or(0, |last| last.saturating_add(1));
+    let units = u64::try_from(stream.units.len()).unwrap_or(u64::MAX);
+    // (Half again as many units as pictures shown: a frame's two fields are coded apart, two units of the stream.)
+    let frames = if units > shown.saturating_add(shown / 2) {
+        units.div_ceil(2)
+    } else {
+        units
+    };
+    Some(shown.max(frames))
+}
+
+/// The picture of `rate` that the time `time` (90 kHz, from the first) shows: a quarter of a picture on, rounded down (the
+/// second field of a frame, half a picture after it, is the frame's). `None` before the first.
+fn picture_at(time: i64, rate: (u32, u32)) -> Option<u64> {
+    let quarter = i128::from(rate.1).checked_mul(90_000)?;
+    if quarter == 0 {
+        return None;
+    }
+    let picture = i128::from(time)
+        .checked_mul(i128::from(rate.0))?
+        .checked_mul(4)?
+        .checked_add(quarter)?
+        .div_euclid(quarter.checked_mul(4)?);
+    u64::try_from(picture).ok()
 }
 
 /// The bytes of the units of the video (H.264 or MPEG-2) of the transport or program stream `path` ([`kept_video_bytes`]).
@@ -1208,6 +1406,9 @@ pub struct TsUnits {
     /// stream's own, which ask for more of a buffer than a Blu-ray player has ([`crate::hrd_rewritten`]); `None`: they go on
     /// the disc as they are.
     told: Option<Arc<[u8]>>,
+    /// M6.1778: where the recording's own sequence parameter set changes on the way, and DiscCraft's HRD is written into its
+    /// new one there ([`crate::h264_mended`]): each part's first unit of the stream (as `picks` has it) and its set.
+    told_later: crate::h264_cut::LaterSets,
 }
 
 impl std::fmt::Debug for TsUnits {
@@ -1229,6 +1430,7 @@ impl PartialEq for TsUnits {
             && self.counted == other.counted
             && self.units == other.units
             && self.told == other.told
+            && self.told_later == other.told_later
     }
 }
 
@@ -1255,6 +1457,38 @@ impl TsUnits {
     /// The same units with [`Self::told`] `told`.
     pub(crate) fn with_told(self, told: Option<Arc<[u8]>>) -> Self {
         Self { told, ..self }
+    }
+
+    /// M6.1778: the same units with [`Self::told`] `told`, and `later` the sets of the parts after the first where the
+    /// recording's own changes ([`Self::told_parts`]).
+    pub(crate) fn with_told_parts(
+        self,
+        told: Option<Arc<[u8]>>,
+        later: crate::h264_cut::LaterSets,
+    ) -> Self {
+        Self {
+            told,
+            told_later: later,
+            ..self
+        }
+    }
+
+    /// M6.1778: the unit of the stream the access unit `unit` is from (the first of its fields'); `None` for one made anew.
+    pub(crate) fn stream_unit(&self, unit: usize) -> Option<usize> {
+        let (first, count) = *self.picks.get(unit)?;
+        (count > 0).then_some(first)
+    }
+
+    /// M6.1778: [`Self::told`] part by part: the first of [`Self::units`] that has each set, where the recording's own changes
+    /// on the way (a picture made anew has the one of the picture after it). Empty when DiscCraft's HRD is not written.
+    #[must_use]
+    pub fn told_parts(&self) -> Vec<(usize, Arc<[u8]>)> {
+        crate::h264_cut::told_parts(
+            self.told.as_ref(),
+            &self.told_later,
+            self.units.len(),
+            |unit| self.stream_unit(unit),
+        )
     }
 
     /// The units of `part` alone: a trimmed clip.
@@ -1306,6 +1540,7 @@ impl TsUnits {
             counted,
             units: part.units,
             told: self.told.clone(),
+            told_later: Arc::clone(&self.told_later),
         }
     }
 
@@ -2053,6 +2288,7 @@ pub fn demux_mpeg2_for_bd(
         counted: Arc::default(),
         units,
         told: None,
+        told_later: Arc::from([]),
     })))
 }
 
@@ -2400,6 +2636,7 @@ pub(crate) fn h264_as_it_is(
         counted: Arc::new(counted),
         units,
         told: None,
+        told_later: Arc::from([]),
     })))
 }
 

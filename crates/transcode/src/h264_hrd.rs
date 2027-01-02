@@ -152,12 +152,25 @@ impl Hrd {
     /// lets a decoder keep are not 4.1's), and what it says of its buffer would only be taken out ([`Hrd::of`]).
     #[must_use]
     pub fn told(set: &[u8], units: &[AccessUnit]) -> Option<Self> {
-        let level = h264_sps::parse(set.get(1..)?)?.level;
-        if !matches!(level, 40 | 41) {
-            return None;
+        Self::told_in(&[(0, Some(set.to_vec()))], units)
+    }
+
+    /// M6.1778: [`Hrd::told`] of a recording whose sequence parameter set changes on the way (at an IDR picture, 7.4.1.2.1: a
+    /// camera whose settings change between two of its recordings in one file, a broadcast from one programme to the next),
+    /// `parts` of it, each with its own ([`parameter_set`]): the one buffer of all of it, as [`Hrd::together`] has of
+    /// recordings one after another, and all of its parameter sets say DiscCraft's HRD parameters and that a decoder keeps as
+    /// many frames. `None` as for [`Hrd::told`], also when a part's level is not 4.0 or 4.1, or the parts' pictures are not
+    /// of one size, scan and rate.
+    #[must_use]
+    pub fn told_in(parts: &[Part], units: &[AccessUnit]) -> Option<Self> {
+        for (_, set) in parts {
+            let level = h264_sps::parse(set.as_deref()?.get(1..)?)?.level;
+            if !matches!(level, 40 | 41) {
+                return None;
+            }
         }
         // (M6.1407: a recording's, [`with_hrd_of`].)
-        Self::said_waiting(&[(0, Some(set.to_vec()))], &[Made::Told], units)
+        Self::said_waiting(parts, &vec![Made::Told; parts.len()], units)
     }
 
     /// M6.1165: [`Hrd::of`] a title with `recorded` parts that go on the disc as they are, which say how many frames a decoder
@@ -450,6 +463,15 @@ pub fn parameter_set(unit: &[u8]) -> Option<Vec<u8>> {
     let _ = with_hrd(set, None, None)?;
     let _ = pic_struct(unit, picture, &sps)?;
     Some(set.to_vec())
+}
+
+/// M6.1778: the sequence parameter set (a NAL unit) in front of the first slice of the access unit `unit` (Annex B), when
+/// there is one: those NAL units alone are looked at.
+#[must_use]
+pub fn sequence_set(unit: &[u8]) -> Option<&[u8]> {
+    let found = nals(unit, true);
+    let nal = found.iter().find(|nal| nal.kind == SPS)?;
+    unit.get(nal.start..nal.end)
 }
 
 /// The types of NAL units that are told apart here (table 7-1): those of slices are lower, and all others come before them.
@@ -965,27 +987,57 @@ pub fn buffer_said(set: &[u8]) -> Option<u64> {
     skip_hrds(&mut Reader { data: &whole, at })?
 }
 
+/// M6.1771: a buffer that HRD parameters say (E.2.2): how fast its bits come (bit/s), how large it is (bits), and whether
+/// they come at that rate all the time (`cbr_flag`).
+pub type Buffer = (u64, u64, bool);
+
+/// M6.1771: the buffers the HRD parameters of the sequence parameter set `set` (a NAL unit) say, of the NAL units and of the
+/// VCL ones (`None` where it says none; both without VUI parameters, or when they cannot be read): two recordings that say
+/// other ones ask a decoder for another buffer ([`buffer_said`] is the largest of them).
+#[must_use]
+pub fn buffers_said(set: &[u8]) -> [Option<Vec<Buffer>>; 2] {
+    let read = || {
+        let whole = plain(set, usize::MAX).bytes;
+        let at = h264_sps::hrd_place(set.get(1..)?)?.checked_add(8)?;
+        read_hrds(&mut Reader { data: &whole, at })
+    };
+    read().unwrap_or_default()
+}
+
 /// Reads past the HRD parameters of the NAL units and of the VCL ones, and the flags before them (E.1.1, E.1.2): the
 /// largest buffer (bits) they ask for, if there are any.
 fn skip_hrds(bits: &mut Reader<'_>) -> Option<Option<u64>> {
-    let mut largest = None;
-    for _ in 0..2 {
+    let said = read_hrds(bits)?;
+    Some(
+        said.iter()
+            .flatten()
+            .flatten()
+            .map(|(_, size, _)| *size)
+            .max(),
+    )
+}
+
+/// [`skip_hrds`]: the buffers they say ([`buffers_said`]).
+fn read_hrds(bits: &mut Reader<'_>) -> Option<[Option<Vec<Buffer>>; 2]> {
+    let mut said = [None, None];
+    for hrd in &mut said {
         if !bits.bit()? {
             continue;
         }
         // cpb_cnt_minus1, the two scales; a rate, a size and cbr_flag for each buffer; the four lengths.
         let buffers = bits.ue().filter(|more| *more < 32)?;
-        let _rate_scale = bits.read(4)?;
+        let rate_scale = bits.read(4)?;
         let scale = bits.read(4)?;
+        let mut each = Vec::new();
         for _ in 0..=buffers {
-            let _rate = bits.ue()?;
+            let rate = (u64::from(bits.ue()?) + 1) << (6 + rate_scale);
             let size = (u64::from(bits.ue()?) + 1) << (4 + scale);
-            largest = largest.max(Some(size));
-            let _constant = bits.bit()?;
+            each.push((rate, size, bits.bit()?));
         }
         let _lengths = bits.read(20)?;
+        *hrd = Some(each);
     }
-    Some(largest)
+    Some(said)
 }
 
 /// Writes `hrd_parameters()` (E.1.2): one buffer.
@@ -1142,7 +1194,7 @@ pub(crate) mod tests {
         0x67, 0x64, 0x00, 0x29, 0xac, 0x2c, 0xa4, 0x01, 0xe0, 0x08, 0x9f, 0x97, 0x01, 0x6a, 0x02,
         0x02, 0x02, 0x80, 0x00, 0x01, 0xf4, 0x80, 0x00, 0x5d, 0xc0, 0x47, 0x8c, 0x18, 0x89,
     ];
-    const FIELDS: [u8; 29] = [
+    pub(crate) const FIELDS: [u8; 29] = [
         0x67, 0x64, 0x00, 0x29, 0xac, 0x2c, 0xa4, 0x01, 0xe0, 0x11, 0x3f, 0x78, 0x0b, 0x50, 0x10,
         0x10, 0x14, 0x00, 0x00, 0x0f, 0xa4, 0x00, 0x03, 0xa9, 0x82, 0x7c, 0x60, 0xc4, 0x48,
     ];
@@ -1462,7 +1514,43 @@ pub(crate) mod tests {
         for at in 0..OLD_FIELDS.len() {
             let _ = with_hrd(&OLD_FIELDS[..at], None, None);
             let _ = buffer_said(&OLD_FIELDS[..at]);
+            let _ = buffers_said(&OLD_FIELDS[..at]);
         }
+    }
+
+    /// M6.1771: the buffers a parameter set says, each as it is said, of the NAL units and of the VCL ones.
+    #[test]
+    fn the_buffers_said_are_read() {
+        let ours = Some(vec![(u64::from(BIT_RATE), u64::from(CPB_SIZE), false)]);
+        assert_eq!(
+            buffers_said(&with(&CARD_FRAMES, true).0),
+            [ours.clone(), ours]
+        );
+        // (As the parameter set's reader finds them: the highest rate and the largest buffer.)
+        let with = [&[0x67][..], &SPS_1080I].concat();
+        for old in [&OLD_FIELDS[..], &OLD_FRAMES, &with] {
+            let said = buffers_said(old);
+            let [Some(_), _] = &said else {
+                panic!("{said:?}");
+            };
+            let most = said.clone().map(|said| {
+                let said = said?;
+                let rate = said.iter().map(|(rate, ..)| *rate).max()?;
+                let size = said.iter().map(|(_, size, _)| *size).max()?;
+                Some((u32::try_from(rate).ok()?, u32::try_from(size).ok()?))
+            });
+            assert_eq!(most, h264_sps::parse(&old[1..]).unwrap().hrd, "{said:?}");
+            let largest = most
+                .iter()
+                .flatten()
+                .map(|(_, size)| u64::from(*size))
+                .max();
+            assert_eq!(buffer_said(old), largest);
+        }
+        let none = [None, None];
+        assert_eq!(buffers_said(&FRAMES), none);
+        assert_eq!(buffers_said(&CARD_FRAMES), none);
+        assert_eq!(buffers_said(&[]), none);
     }
 
     /// The time (90 kHz) of frame `number` at 23.976 frames a second, as an index has it.

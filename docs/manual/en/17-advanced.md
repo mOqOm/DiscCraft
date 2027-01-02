@@ -110,7 +110,9 @@ the nearest button in each direction as described below.
 Buttons containing others within their bounds (such as bands behind item arrangements) do not join rows or columns but
 move to the contained buttons. For directions with no row or column, it moves to the nearest button in that direction
 (up/down within about 68° of straight, or less than 400 px horizontally, and never more than 745 px to the side); if none exists, it moves to a horizontal
-button (prioritizing those at the same height, then closer gaps, then clockwise: right for up, left for down). When
+button (prioritizing those at the same height, then closer gaps, then clockwise: right for up, left for down; of those a
+little behind, the nearest with how far behind counting about seven times as much as how far to the side, and a
+clockwise one up to 1.25 times as far before an anticlockwise one). When
 excluding "Next" and "Previous", the top and left of the leftmost button become "Previous", and the bottom and
 right of the rightmost button become "Next", and with two other buttons, one moving to a horizontal button goes to one
 at the same height only when that one is numbered before it (as in Encore). If the arrow keys still do not lead from every button to every other one

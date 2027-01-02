@@ -196,6 +196,11 @@ fn parse_riff_header(data: &[u8], len: usize) -> Result<usize, EsError> {
         return Err(EsError("not a RIFF/WAVE file".to_string()));
     }
     let riff_size = read_u32_le(data, 4).ok_or_else(|| EsError("missing RIFF size".to_string()))?;
+    // M6.1701: `0xFFFFFFFF`, a WAV past 4 GiB (as DiscCraft writes those of more than two channels, M6.725) or one a
+    // streaming writer could not go back to: it runs to the end of the file.
+    if riff_size == u32::MAX && len >= 12 {
+        return Ok(len);
+    }
     let total = (riff_size as u64)
         .checked_add(8)
         .ok_or_else(|| EsError("RIFF size overflow".to_string()))?;
@@ -238,6 +243,16 @@ fn parse_chunks(
         let body_end = body_start
             .checked_add(size as usize)
             .ok_or_else(|| EsError("chunk size overflow".to_string()))?;
+        // M6.1701: samples whose size is `0xFFFFFFFF` run to the end of the file ([`parse_riff_header`]): there are no
+        // 4 GiB of them before a RIFF size could say so. Those of a WAV of 5.1 past 4 GiB, which a build of a Blu-ray Disc
+        // wrote for its LPCM, were refused: "chunk extends beyond RIFF size".
+        if id == DATA && size == u32::MAX && chunk.is_none() {
+            chunk = Some(DataChunk {
+                start: body_start,
+                len: limit.saturating_sub(body_start),
+            });
+            break;
+        }
         if body_end > limit {
             return Err(EsError("chunk extends beyond RIFF size".to_string()));
         }
@@ -424,7 +439,42 @@ fn read_u32_le(data: &[u8], offset: usize) -> Option<u32> {
 
 #[cfg(test)]
 mod tests {
-    use super::{EsError, lpcm_frame_pts, parse_wav, parse_wav_for_bd};
+    use super::{Disc, EsError, lpcm_frame_pts, parse_header, parse_wav, parse_wav_for_bd};
+
+    /// M6.1701: a WAV past 4 GiB whose sizes say `0xFFFFFFFF` (as DiscCraft writes one of 5.1, M6.725) has its samples
+    /// to the end of the file, its fmt chunk before them (of 5 GiB, read without the file: only its header is asked for).
+    /// It was refused ("chunk extends beyond RIFF size"), and a Blu-ray Disc of 5.1 LPCM of 24 bits of an hour and 23
+    /// minutes or more was not built. One of 4 GiB or less that says so is read to its end too.
+    #[test]
+    fn a_wav_past_4_gib_runs_to_the_end_of_its_file() -> Result<(), EsError> {
+        let mut head = Vec::new();
+        head.extend_from_slice(b"RIFF");
+        head.extend_from_slice(&u32::MAX.to_le_bytes());
+        head.extend_from_slice(b"WAVEfmt ");
+        head.extend_from_slice(&16u32.to_le_bytes());
+        head.extend_from_slice(&1u16.to_le_bytes());
+        head.extend_from_slice(&6u16.to_le_bytes());
+        head.extend_from_slice(&48_000u32.to_le_bytes());
+        head.extend_from_slice(&(48_000u32 * 18).to_le_bytes());
+        head.extend_from_slice(&18u16.to_le_bytes());
+        head.extend_from_slice(&24u16.to_le_bytes());
+        head.extend_from_slice(b"data");
+        head.extend_from_slice(&u32::MAX.to_le_bytes());
+        for len in [5_usize << 30, (4_usize << 30) + 44, 44 + 18 * 1000] {
+            let bytes = |range: std::ops::Range<usize>| {
+                let mut out = head
+                    .get(range.start.min(44)..range.end.min(44))
+                    .unwrap_or_default()
+                    .to_vec();
+                out.resize(range.len(), 0);
+                Ok::<_, EsError>(out)
+            };
+            let (fmt, chunk) = parse_header(&bytes, len, Disc::BluRay)?;
+            assert_eq!((fmt.channels, fmt.bits), (6, 24));
+            assert_eq!((chunk.start, chunk.len), (44, len - 44), "{len}");
+        }
+        Ok(())
+    }
 
     /// A WAV of `rate` Hz, `bits` bits and `channels` channels holding `samples` (one value a sample, in the
     /// order they play).

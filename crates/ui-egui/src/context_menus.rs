@@ -530,6 +530,8 @@ impl DiscCraftApp {
         self.focus_chapter(timeline, Some(chapter));
         crate::timeline_view::set_selected_chapter(ctx, timeline, Some(chapter));
         crate::timeline_view::set_playhead_seconds(ctx, timeline, time);
+        // M6.1740: while it plays, it plays on from there however near (`note_playhead_put`).
+        self.note_playhead_put(crate::monitor_show::OnMonitor::Timeline(timeline));
         self.show_panel(crate::workspace::Panel::TimelineViewer);
     }
 
@@ -701,8 +703,11 @@ impl DiscCraftApp {
             Selection::Asset(id) => project.assets.get(&id).map(|item| item.name.clone()),
             Selection::None | Selection::Folder(_) => None,
         };
+        // M6.1696: and buttons there when it is pasted were copied after it, in another DiscCraft.
+        self.project_clipboard_told = false;
         if let Some(name) = name.filter(|name| !name.is_empty()) {
             ctx.copy_text(name);
+            self.project_clipboard_told = true;
         }
     }
 

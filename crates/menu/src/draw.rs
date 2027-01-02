@@ -968,13 +968,53 @@ pub fn layer_replacements(menu: &Menu) -> Vec<u32> {
     layers
 }
 
+/// The locks `menu` sets on the layers of its PSD (M6.1702, [`Menu::psd_layer_locks`]), by layer id, for the PSD
+/// written out again ([`disccraft_photo::PsdAdditions::locks`]).
+#[must_use]
+pub fn layer_locks(menu: &Menu) -> Vec<disccraft_photo::LayerLock> {
+    let mut locks: Vec<disccraft_photo::LayerLock> = menu
+        .psd_layer_locks
+        .iter()
+        .take(disccraft_project::MAX_PSD_LAYER_LOCKS)
+        .map(|lock| disccraft_photo::LayerLock {
+            id: lock.layer,
+            locked: lock.locked,
+        })
+        .collect();
+    locks.sort_by_key(|lock| lock.id);
+    locks.dedup_by_key(|lock| lock.id);
+    locks
+}
+
 /// M6.1512: whether the layer `found` of `menu`'s PSD is locked as Encore locks the bottom one (docs/encore-behavior.md
 /// 9.131): the Direct Selection tool does not pick it, nor does Delete take it away. The PSD's Background (no
 /// transparency channel), and the bottom layer a motion video (or the black after it, or a picture Set Background put
-/// there) takes the place of. A bottom layer with a transparency channel is not, whatever its name.
+/// there) takes the place of. A bottom layer with a transparency channel is not, whatever its name. M6.1702 (9.159):
+/// and a layer the PSD or the menu locks, or one in a group it locks ([`psd_locks_lock`]).
 #[must_use]
 pub fn psd_layer_locked(menu: &Menu, found: &disccraft_photo::PsdLayerBox) -> bool {
+    psd_bottom_locked(menu, found) || psd_locks_lock(menu, &found.locks)
+}
+
+/// M6.1512: whether the layer `found` of `menu`'s PSD is the bottom one Encore locks ([`psd_layer_locked`] without the
+/// locks of M6.1702): the PSD's Background, or the bottom layer a motion video (or the black after it, or a picture)
+/// takes the place of. Its lock is not the Layers panel's to change, whatever the PSD's `lspf` says.
+#[must_use]
+pub fn psd_bottom_locked(menu: &Menu, found: &disccraft_photo::PsdLayerBox) -> bool {
     found.bottom && (found.background || menu.background.without_bottom_layer())
+}
+
+/// M6.1702: whether the locks `chain` of a layer of `menu`'s PSD (its own and those of the groups it is in, as
+/// [`disccraft_photo::PsdLayerBox::locks`] has them) lock it: any of them locked, as `menu` sets it
+/// ([`Menu::psd_layer_lock`]) or else as the PSD has it. Encore's Direct Selection picks no layer of a locked group,
+/// and its Selection tool no button of a locked button set (docs/encore-behavior.md 9.159).
+#[must_use]
+pub fn psd_locks_lock(menu: &Menu, chain: &[disccraft_photo::PsdLock]) -> bool {
+    chain.iter().any(|link| {
+        link.id
+            .and_then(|id| menu.psd_layer_lock(id))
+            .unwrap_or(link.locked)
+    })
 }
 
 /// What tells the pictures of a PSD drawn with the eyes, places and sets `menu` gives its layers ([`layer_eyes`],

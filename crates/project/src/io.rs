@@ -12,8 +12,9 @@ pub const FORMAT: &str = "disccraft-project";
 /// (M6.1212, [`crate::schema`]): 1, which 0.1.0-alpha.29 reads, unless it holds something alpha.29 would drop (2: a
 /// PSD menu's deleted or converted button sets, M6.1254 and M6.1259; the audio and subtitle of an end action, an
 /// override or another link, M6.1256 and M6.1262; the eyes set on a PSD menu's layers, M6.1261), or one alpha.30
-/// would drop (3: a subtitle's own text frame, M6.1306).
-pub const SCHEMA_VERSION: u32 = 3;
+/// would drop (3: a subtitle's own text frame, M6.1306), or one alpha.31 would drop (4: the locks set on a PSD menu's
+/// layers, M6.1702).
+pub const SCHEMA_VERSION: u32 = 4;
 /// Maximum accepted project file size in bytes.
 pub const MAX_FILE_BYTES: u64 = 256 * 1024 * 1024;
 
@@ -671,12 +672,14 @@ fn saved_by(value: &Value) -> Option<String> {
 /// A newer schema adds only what [`crate::schema::NEWER`] names, which older files lack: nothing to change yet
 /// (schema 2 adds optional fields: M6.1254, a PSD menu's deleted button sets; M6.1259, those converted to objects;
 /// M6.1256 and M6.1262, the audio and subtitle of an end action, an override or another link; M6.1261, the eyes set on
-/// a PSD menu's layers; schema 3, M6.1306, a subtitle's own text frame). M6.1276: a file of schema 1 gets its Random
+/// a PSD menu's layers; schema 3, M6.1306, a subtitle's own text frame; schema 4, M6.1702, the locks set on a PSD
+/// menu's layers). M6.1276: a file of schema 1 gets its Random
 /// Pan & Zoom written into its slides after it is read (`Project::write_random_pan_zoom`).
 fn migrate(value: &Value, version: u32) -> Result<(), ProjectError> {
     match version {
-        // M6.1306: version 3 adds a subtitle's own text frame; nothing of an older file changes.
-        1..=3 => Ok(()),
+        // M6.1306: version 3 adds a subtitle's own text frame, M6.1702: version 4 the locks set on a PSD menu's
+        // layers; nothing of an older file changes.
+        1..=4 => Ok(()),
         other => Err(ProjectError::UnsupportedVersion {
             version: other,
             saved_by: saved_by(value),
@@ -963,12 +966,12 @@ mod tests {
 
     #[test]
     fn version_and_format_errors() -> Result<(), Box<dyn Error>> {
-        // This build reads schema 3 (M6.1306); 4 is newer.
-        let version_err = from_json(r#"{"format":"disccraft-project","version":4,"project":{}}"#);
+        // This build reads schema 4 (M6.1702); 5 is newer.
+        let version_err = from_json(r#"{"format":"disccraft-project","version":5,"project":{}}"#);
         assert_eq!(
             version_err,
             Err(ProjectError::UnsupportedVersion {
-                version: 4,
+                version: 5,
                 saved_by: None
             })
         );

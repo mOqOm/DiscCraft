@@ -2,9 +2,12 @@
 //! to the build cache as an Annex B stream with access unit delimiters and parameter sets, and its times (Matroska
 //! keeps presentation times only, often rounded to milliseconds) are put on the frame grid with decode times.
 
+use std::collections::HashMap;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, PoisonError};
 
 use craft_media::matroska::{Codec, Demuxer, OpenOptions, TrackKind};
 use disccraft_transcode::hd::AccessUnit;
@@ -143,10 +146,129 @@ fn delimiter_first(mut nals: Vec<(u8, &[u8])>) -> Vec<(u8, &[u8])> {
     nals
 }
 
+/// M6.1784: the new order of the NAL units of the run in front of a picture's first slice (`kinds`: each one's type, and
+/// whether it is an SEI NAL unit whose first message is a buffering period's), where the buffering period's message is not
+/// the first of the first SEI NAL unit (ITU-T H.264 7.4.1.2.3) or a sequence parameter set comes after it (the set it refers
+/// to, 7.4.1.2.1): the delimiter, the parameter sets, that SEI NAL unit and the other messages, each in their own order.
+/// x264 without delimiters of its own writes the text that tells its settings as a message in front of the others, and
+/// ffmpeg keeps it there in an MP4 or a Matroska file, and in a transport stream it makes of one, in front of the
+/// parameter sets too. `None` where it is in order, where the run has other NAL units, or where its delimiter is not
+/// first ([`delimiter_first`]'s). (A buffering period behind another message in one SEI NAL unit stays as it is.)
+fn period_order(kinds: &[(u8, bool)]) -> Option<Vec<usize>> {
+    let period = kinds.iter().position(|(_, period)| *period)?;
+    let first = kinds.iter().position(|(kind, _)| *kind == 6)?;
+    let set_after = kinds.iter().skip(period).any(|(kind, _)| *kind == 7);
+    if (period == first && !set_after)
+        || kinds.iter().any(|(kind, _)| !matches!(kind, 6..=9))
+        || kinds.iter().skip(1).any(|(kind, _)| *kind == 9)
+    {
+        return None;
+    }
+    let rank = |(kind, period): (u8, bool)| match kind {
+        9 => 0,
+        7 | 8 => 1,
+        _ if period => 2,
+        _ => 3,
+    };
+    let mut order: Vec<usize> = (0..kinds.len()).collect();
+    order.sort_by_key(|at| kinds.get(*at).copied().map(rank));
+    Some(order)
+}
+
+/// M6.1784: the NAL units `nals` (each with its type) of a sample, each run in front of a picture's first slice in
+/// [`period_order`]'s order. `is_period`: whether an SEI NAL unit's first message is a buffering period's.
+fn period_first<T: Copy>(nals: Vec<(u8, T)>, is_period: impl Fn(T) -> bool) -> Vec<(u8, T)> {
+    let mut out = Vec::with_capacity(nals.len());
+    let mut run: Vec<(u8, T)> = Vec::new();
+    for nal in nals {
+        if !matches!(nal.0, 1..=5) {
+            run.push(nal);
+            continue;
+        }
+        let kinds: Vec<(u8, bool)> = (run.iter())
+            .map(|&(kind, data)| (kind, kind == 6 && is_period(data)))
+            .collect();
+        match period_order(&kinds) {
+            Some(order) => out.extend(order.iter().filter_map(|at| run.get(*at).copied())),
+            None => out.extend(run.iter().copied()),
+        }
+        run.clear();
+        out.push(nal);
+    }
+    out.extend(run);
+    out
+}
+
+/// M6.1784: the access unit `unit` of a transport stream (Annex B) with the NAL units in front of its first slice in
+/// [`period_order`]'s order, as long as it was: the zero bytes in front of a start code go with the NAL unit after it (the
+/// parameter sets keep theirs, B.1.2), those of the first with the first.
+fn buffering_period_first(unit: Vec<u8>) -> Vec<u8> {
+    const START_CODE: [u8; 3] = [0, 0, 1];
+    let starts = |from: usize| {
+        let rest = unit.get(from..).unwrap_or_default();
+        let at = rest.windows(3).position(|code| code == START_CODE)?;
+        at.checked_add(from)
+    };
+    let header = |at: usize| unit.get(at.saturating_add(3)).copied();
+    // (H.264's: MPEG-2's starts with a sequence header, a group or a picture.)
+    let h264 = |byte: u8| byte < 0x80 && matches!(byte & 0x1F, 6..=9);
+    let Some(first) = starts(0).filter(|at| header(*at).is_some_and(h264)) else {
+        return unit;
+    };
+    // Each NAL unit in front of the first slice: its type, where the zero bytes in front of its start code begin, and
+    // where that start code is.
+    let mut nals: Vec<(u8, usize, usize)> = Vec::new();
+    let (mut from, mut at) = (first, first);
+    let slice = loop {
+        let Some(kind) = header(at).map(|byte| byte & 0x1F) else {
+            return unit;
+        };
+        if matches!(kind, 1..=5) {
+            break from;
+        }
+        nals.push((kind, from, at));
+        let Some(next) = starts(at.saturating_add(3)) else {
+            return unit;
+        };
+        from = next;
+        while from > at.saturating_add(4) && unit.get(from.saturating_sub(1)) == Some(&0) {
+            from = from.saturating_sub(1);
+        }
+        at = next;
+    };
+    let kinds: Vec<(u8, bool)> = (nals.iter())
+        .map(|&(kind, _, at)| {
+            (
+                kind,
+                kind == 6 && unit.get(at.saturating_add(4)) == Some(&0),
+            )
+        })
+        .collect();
+    let Some(order) = period_order(&kinds) else {
+        return unit;
+    };
+    let mut out = Vec::with_capacity(unit.len());
+    out.extend_from_slice(unit.get(..first).unwrap_or_default());
+    for at in order {
+        let Some(&(_, from, _)) = nals.get(at) else {
+            return unit;
+        };
+        let end = nals.get(at.saturating_add(1)).map_or(slice, |nal| nal.1);
+        out.extend_from_slice(unit.get(from..end).unwrap_or_default());
+    }
+    out.extend_from_slice(unit.get(slice..).unwrap_or_default());
+    if out.len() == unit.len() { out } else { unit }
+}
+
 /// M6.1174: the access unit `unit` of a transport stream (Annex B) with its delimiter first, as long as it was: ffmpeg copies
 /// x264's video out of an MP4 or a Matroska file into one with that message in front ([`delimiter_first`]). MPEG-2 stays as
-/// it is.
+/// it is. M6.1784: and its buffering period's message the first ([`buffering_period_first`]).
 pub(crate) fn starting_with_its_delimiter(unit: Vec<u8>) -> Vec<u8> {
+    buffering_period_first(delimiter_first_in(unit))
+}
+
+/// [`starting_with_its_delimiter`]'s delimiter first.
+fn delimiter_first_in(unit: Vec<u8>) -> Vec<u8> {
     const START_CODE: [u8; 3] = [0, 0, 1];
     let starts = |from: usize| {
         let rest = unit.get(from..).unwrap_or_default();
@@ -192,7 +314,9 @@ fn annex_b_with(
 ) -> Option<Vec<u8>> {
     let nals = nals(sample, config.length_size)?;
     let nals = nals.into_iter().map(|nal| (nal_type(nal), nal)).collect();
-    let nals: Vec<&[u8]> = delimiter_first(nals).into_iter().map(|nal| nal.1).collect();
+    // M6.1784: and the buffering period's message the first (a delimiter missing in front goes in front of them below).
+    let nals = period_first(delimiter_first(nals), |nal: &[u8]| nal.get(1) == Some(&0));
+    let nals: Vec<&[u8]> = nals.into_iter().map(|nal| nal.1).collect();
     // Where a delimiter is missing: in front of the sample, and in front of a second picture's first slice, ahead
     // of the supplemental and parameter NALs that lead it.
     let mut delimit = vec![false; nals.len()];
@@ -446,22 +570,343 @@ pub(crate) fn sps_of(path: &Path) -> Option<h264_sps::Sps> {
 /// remembered on disk while the file stays as it is: the first estimate of every run of the program read all of the file
 /// (2.1 s of a 5 GB one that the system had in memory, half a minute from a hard disk).
 pub(crate) fn video_bytes(path: &Path) -> Option<u64> {
-    const BLOB: &str = "mkvvideo1";
     if !is_matroska(path) {
         return None;
     }
-    let known = disccraft_transcode::cached_blob(BLOB, path)
+    let known = disccraft_transcode::cached_blob(BYTES_BLOB, path)
         .and_then(|bytes| Some(u64::from_le_bytes(bytes.try_into().ok()?)));
     // (One that could not be read through, on a network folder that is away, is asked again.)
-    known.or_else(|| {
-        let bytes = read_video_bytes(path)?;
-        disccraft_transcode::store_blob(BLOB, path, &bytes.to_le_bytes());
-        Some(bytes)
-    })
+    known.or_else(|| read_through(path).map(|(bytes, _)| bytes))
 }
 
-/// [`video_bytes`], read through the file.
-fn read_video_bytes(path: &Path) -> Option<u64> {
+/// The name of what [`video_bytes`] remembers on disk.
+const BYTES_BLOB: &str = "mkvvideo1";
+
+/// M6.1700: the name of what [`video_pictures`] remembers on disk.
+const PICTURES_BLOB: &str = "mkvpictures1";
+
+/// M6.1700: how many frames the video track of the Matroska file `path` has ([`crate::demux::kept_video_pictures`]), read
+/// through it with [`video_bytes`] (remembered on disk in the same way); `None` when it is none or cannot be read.
+pub(crate) fn video_pictures(path: &Path) -> Option<u64> {
+    if !is_matroska(path) {
+        return None;
+    }
+    let known = disccraft_transcode::cached_blob(PICTURES_BLOB, path)
+        .and_then(|bytes| Some(u64::from_le_bytes(bytes.try_into().ok()?)));
+    known.or_else(|| read_through(path).map(|(_, frames)| frames))
+}
+
+/// M6.1716: [`video_bytes`] and [`video_pictures`] of `path`, read through it once while it stays as it is (and remembered on
+/// disk for both, when the media cache is on): each read all of the file for itself, so a run of the program without the
+/// media cache (the command line's `inspect`, `--no-media-cache`, `DISCCRAFT_NO_MEDIA_CACHE=1`) read a Matroska file that
+/// goes on a Blu-ray as it is through twice for its first estimate (M6.1700).
+///
+/// M6.1718: a thread that does not wait for what is read on a thread of its own ([`disccraft_transcode::NoWait`]: the
+/// window's) does not read it: it is read on a thread of its own, `None` is said meanwhile and the thread is told so
+/// ([`disccraft_transcode::note_not_waited`]). The window's pass read it through when it began the Project Preview of an HD
+/// title and it was not remembered (a file new to the media cache, or one whose video's bytes alone 0.1.0-alpha.31
+/// remembered): 1.15 s for 877 MB that the system had in memory, half a minute for 5 GB from a hard disk. A thread that
+/// waits (the estimate's, the check's, a build's, the command line's) and finds the file being read waits for that reading
+/// rather than read the file again. One that could not be read (a drive that went away on the way, a file cut short) is
+/// read again for a thread that waits, as before, and not for one that does not (it would be read again and again while the
+/// window looks again).
+fn read_through(path: &Path) -> Option<(u64, u64)> {
+    let waits = disccraft_transcode::waits_for_answers();
+    let Some(slot) = slot(path) else {
+        // (A file that is not there now: the reading says so at once.)
+        return waits.then(|| read_video_bytes(path)).flatten();
+    };
+    let mut through = lock(&slot.through);
+    loop {
+        match *through {
+            Through::Known(bytes, frames) => return Some((bytes, frames)),
+            Through::Reading if waits => {
+                through = slot
+                    .ended
+                    .wait(through)
+                    .unwrap_or_else(PoisonError::into_inner);
+            }
+            Through::Reading => {
+                drop(through);
+                disccraft_transcode::note_not_waited();
+                return None;
+            }
+            Through::Failed if !waits => return None,
+            Through::Unasked | Through::Failed => {
+                *through = Through::Reading;
+                drop(through);
+                let counted = Reading::begin();
+                if waits {
+                    return read_into(&slot, path, counted);
+                }
+                read_ahead(&slot, path, counted);
+                disccraft_transcode::note_not_waited();
+                return None;
+            }
+        }
+    }
+}
+
+/// M6.1718: whether the Matroska file at `path` (as it is now) is being read through for the bytes and the frames of its
+/// video ([`crate::file_still_looked_at`]).
+pub(crate) fn reading(path: &Path) -> bool {
+    let Some((len, time)) = disccraft_transcode::file_stamp(path) else {
+        return false;
+    };
+    let slot = lock(&SLOTS).get(&(path.to_path_buf(), len, time)).cloned();
+    slot.is_some_and(|slot| *lock(&slot.through) == Through::Reading)
+}
+
+/// M6.1718: whether any Matroska file is being read through so ([`crate::any_still_looked_at`]: the window looks again
+/// shortly).
+pub(crate) fn reading_any() -> bool {
+    READING.load(Ordering::Acquire) > 0
+}
+
+/// M6.1718: starts reading the Matroska file at `path` through on a thread of its own when the bytes and the frames of its
+/// video ([`video_bytes`], [`video_pictures`]) are not known, in memory or on disk; whether it is being read. (One that could
+/// not be read is read again: the user asks for something to be checked now.)
+pub(crate) fn look_ahead(path: &Path) -> bool {
+    if !is_matroska(path) {
+        return false;
+    }
+    let remembered = |blob| disccraft_transcode::cached_blob(blob, path).is_some();
+    if remembered(BYTES_BLOB) && remembered(PICTURES_BLOB) {
+        return false;
+    }
+    let Some(slot) = slot(path) else {
+        return false;
+    };
+    let mut through = lock(&slot.through);
+    match *through {
+        Through::Known(..) => false,
+        Through::Reading => true,
+        Through::Unasked | Through::Failed => {
+            *through = Through::Reading;
+            drop(through);
+            read_ahead(&slot, path, Reading::begin());
+            true
+        }
+    }
+}
+
+/// M6.1718: what is known of a file read through ([`read_through`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Through {
+    /// Not asked yet (or the thread that was to read it could not be started).
+    Unasked,
+    /// A thread reads it.
+    Reading,
+    /// The bytes and the frames of its video.
+    Known(u64, u64),
+    /// It could not be read.
+    Failed,
+}
+
+/// M6.1718: where what is known of one file (as it is) is kept, for every thread that asks of it.
+struct Slot {
+    through: Mutex<Through>,
+    /// Told when a reading of it ends.
+    ended: Condvar,
+}
+
+/// A file asked about: its path, size and time ([`disccraft_transcode::file_stamp`]).
+type Key = (PathBuf, u64, u64);
+
+/// M6.1718: the files asked about.
+static SLOTS: LazyLock<Mutex<HashMap<Key, Arc<Slot>>>> = LazyLock::new(Mutex::default);
+
+/// M6.1718: how many files are being read through ([`reading_any`]).
+static READING: AtomicUsize = AtomicUsize::new(0);
+
+/// M6.1718: how many files are known at the most; past that, all but those being read are forgotten (a few numbers each).
+const KEPT_FILES: usize = 10_000;
+
+/// Counts a file being read through while it lives ([`READING`]): from before its thread is started, so that a window that
+/// looks then finds it being read.
+struct Reading;
+
+impl Reading {
+    fn begin() -> Self {
+        let _ = READING.fetch_add(1, Ordering::AcqRel);
+        Self
+    }
+}
+
+impl Drop for Reading {
+    fn drop(&mut self) {
+        let _ = READING.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// `mutex`, locked (also when a thread ended in a panic while it held it: what it holds is set at once).
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Where what is known of the file at `path` as it is now is kept; `None` when it is not there.
+fn slot(path: &Path) -> Option<Arc<Slot>> {
+    let (len, time) = disccraft_transcode::file_stamp(path)?;
+    let key = (path.to_path_buf(), len, time);
+    let mut slots = lock(&SLOTS);
+    if slots.len() >= KEPT_FILES && !slots.contains_key(&key) {
+        slots.retain(|_, slot| *lock(&slot.through) == Through::Reading);
+    }
+    let slot = slots.entry(key).or_insert_with(|| {
+        Arc::new(Slot {
+            through: Mutex::new(Through::Unasked),
+            ended: Condvar::new(),
+        })
+    });
+    Some(Arc::clone(slot))
+}
+
+/// Reads the file at `path` through on this thread for `slot` (counted while it does), remembers what it found (on disk
+/// too), and tells the threads that wait for it. A panic of the reading is a file that could not be read.
+fn read_into(slot: &Slot, path: &Path, counted: Reading) -> Option<(u64, u64)> {
+    let found = if for_tests::read_from_the_file(path) {
+        std::panic::catch_unwind(|| read_video_bytes(path))
+            .ok()
+            .flatten()
+    } else {
+        None
+    };
+    if let Some((bytes, frames)) = found {
+        disccraft_transcode::store_blob(BYTES_BLOB, path, &bytes.to_le_bytes());
+        disccraft_transcode::store_blob(PICTURES_BLOB, path, &frames.to_le_bytes());
+    }
+    *lock(&slot.through) = found.map_or(Through::Failed, |(bytes, frames)| {
+        Through::Known(bytes, frames)
+    });
+    slot.ended.notify_all();
+    for_tests::read(path);
+    drop(counted);
+    found
+}
+
+/// Reads the file at `path` through for `slot` on a thread of its own.
+fn read_ahead(slot: &Arc<Slot>, path: &Path, counted: Reading) {
+    let (read, owned) = (Arc::clone(slot), path.to_path_buf());
+    let spawned = std::thread::Builder::new()
+        .name("disccraft-mkv-read".to_owned())
+        .spawn(move || {
+            let _ = read_into(&read, &owned, counted);
+        });
+    if spawned.is_err() {
+        // (No thread: the next asker reads it.)
+        *lock(&slot.through) = Through::Unasked;
+        slot.ended.notify_all();
+    }
+}
+
+thread_local! {
+    /// M6.1716: how many times this thread has read a Matroska file through for [`read_through`].
+    static READ_THROUGH: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// M6.1716: how many times this thread has read a Matroska file that goes on a Blu-ray as it is through for its video's
+/// bytes and frames (for a test of the estimate; M6.1718: and of the window's thread).
+#[doc(hidden)]
+#[must_use]
+pub fn matroska_read_throughs() -> u64 {
+    READ_THROUGH.with(std::cell::Cell::get)
+}
+
+pub use for_tests::{
+    fail_matroska_reads_for_tests, matroska_reads_for_tests, slow_matroska_reads_for_tests,
+};
+
+/// M6.1718: what tests change of how a Matroska file is read through ([`read_through`]): slower (a long file on a hard disk),
+/// failing (a drive that went away on the way), and counted. The files of the other tests running beside are not touched
+/// (each test names its own).
+mod for_tests {
+    use std::path::Path;
+    use std::sync::{Mutex, PoisonError};
+    use std::time::Duration;
+
+    /// The marks whose files are read slower, and by how much.
+    static SLOWER: Mutex<Vec<(String, Duration)>> = Mutex::new(Vec::new());
+    /// The marks whose files are counted, and how many readings of them ended.
+    static COUNTED: Mutex<Vec<(String, u64)>> = Mutex::new(Vec::new());
+    /// The marks whose files cannot be read.
+    static FAILING: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+    /// Whether the path `path` has `mark` in it.
+    fn marked(path: &Path, mark: &str) -> bool {
+        path.to_string_lossy().contains(mark)
+    }
+
+    /// The file at `path` is about to be read: where a test says so, later (until the delay is over, or the test ends it);
+    /// whether it can be read.
+    pub(super) fn read_from_the_file(path: &Path) -> bool {
+        let started = std::time::Instant::now();
+        loop {
+            let delay = {
+                let slower = SLOWER.lock().unwrap_or_else(PoisonError::into_inner);
+                slower
+                    .iter()
+                    .find(|(mark, _)| marked(path, mark))
+                    .map(|(_, delay)| *delay)
+            };
+            let left = delay.map_or(Duration::ZERO, |delay| {
+                delay.saturating_sub(started.elapsed())
+            });
+            if left.is_zero() {
+                break;
+            }
+            std::thread::sleep(left.min(Duration::from_millis(10)));
+        }
+        let failing = FAILING.lock().unwrap_or_else(PoisonError::into_inner);
+        !failing.iter().any(|mark| marked(path, mark))
+    }
+
+    /// A reading of the file at `path` ended (what it found is known).
+    pub(super) fn read(path: &Path) {
+        let mut counted = COUNTED.lock().unwrap_or_else(PoisonError::into_inner);
+        for (mark, count) in counted.iter_mut() {
+            if marked(path, mark) {
+                *count = count.saturating_add(1);
+            }
+        }
+    }
+
+    /// M6.1718, for tests: the Matroska files whose path has `mark` in it are read through `delay` later (a long file on a hard
+    /// disk); a zero delay ends it, also for those waiting to be read.
+    #[doc(hidden)]
+    pub fn slow_matroska_reads_for_tests(mark: &str, delay: Duration) {
+        let mut slower = SLOWER.lock().unwrap_or_else(PoisonError::into_inner);
+        slower.retain(|(known, _)| known != mark);
+        if !delay.is_zero() {
+            slower.push((mark.to_owned(), delay));
+        }
+    }
+
+    /// M6.1718, for tests: the Matroska files whose path has `mark` in it cannot be read through (`fails`) or can again.
+    #[doc(hidden)]
+    pub fn fail_matroska_reads_for_tests(mark: &str, fails: bool) {
+        let mut failing = FAILING.lock().unwrap_or_else(PoisonError::into_inner);
+        failing.retain(|known| known != mark);
+        if fails {
+            failing.push(mark.to_owned());
+        }
+    }
+
+    /// M6.1718, for tests: how many readings through of the Matroska files whose path has `mark` in it have ended since a test
+    /// first asked for `mark` (that first ask starts the count and says 0).
+    #[doc(hidden)]
+    pub fn matroska_reads_for_tests(mark: &str) -> u64 {
+        let mut counted = COUNTED.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((_, count)) = counted.iter().find(|(known, _)| known == mark) {
+            return *count;
+        }
+        counted.push((mark.to_owned(), 0));
+        0
+    }
+}
+
+/// [`video_bytes`] and (M6.1700) [`video_pictures`], read through the file.
+fn read_video_bytes(path: &Path) -> Option<(u64, u64)> {
+    READ_THROUGH.with(|reads| reads.set(reads.get().saturating_add(1)));
     let options = OpenOptions {
         index: false,
         verify_crc: false,
@@ -469,13 +914,14 @@ fn read_video_bytes(path: &Path) -> Option<u64> {
     };
     let mut demuxer = Demuxer::with_options(fs::File::open(path).ok()?, options).ok()?;
     let track = demuxer.file().track_of_kind(TrackKind::Video)?;
-    let mut bytes = 0_u64;
+    let (mut bytes, mut frames) = (0_u64, 0_u64);
     while let Some(packet) = demuxer.next_packet().ok()? {
         if packet.track == track {
             bytes = bytes.saturating_add(u64::try_from(packet.data.len()).unwrap_or(u64::MAX));
+            frames = frames.saturating_add(1);
         }
     }
-    Some(bytes)
+    Some((bytes, frames))
 }
 
 /// Whether the file starts with an EBML header.
@@ -587,6 +1033,10 @@ pub struct H264Samples {
     /// file's own, which ask for more of a buffer than a Blu-ray player has ([`crate::hrd_rewritten`]); `None`: they go on
     /// the disc as they are.
     told: Option<std::sync::Arc<[u8]>>,
+    /// M6.1785: where the recording's own sequence parameter set changes on the way, and DiscCraft's HRD is written into its
+    /// new one there ([`crate::h264_mended`]): each part's first sample (where it is in the file, [`Self::stream_unit`]) and
+    /// its set.
+    told_later: crate::h264_cut::LaterSets,
     /// M6.1367: what a decoder's buffer takes of each unit, read on the way when the file was read to tell how it plays
     /// ([`crate::demux::Keys::Unmarked`]): it is not read a second time to count the frames a decoder keeps.
     taken: Option<std::sync::Arc<[Option<h264_kept::Taken>]>>,
@@ -644,6 +1094,49 @@ impl H264Samples {
         Self { told, ..self }
     }
 
+    /// M6.1778: [`Self::told`] part by part, as a transport stream's ([`crate::TsUnits::told_parts`]). M6.1785: of a recording
+    /// whose own sequence parameter set changes on the way, too (it was written into one).
+    #[must_use]
+    pub fn told_parts(&self) -> Vec<(usize, std::sync::Arc<[u8]>)> {
+        crate::h264_cut::told_parts(
+            self.told.as_ref(),
+            &self.told_later,
+            self.units.len(),
+            |unit| self.stream_unit(unit),
+        )
+    }
+
+    /// M6.1785: [`Self::with_told`], and `later` the sets of the parts after the first, where the recording's own changes on
+    /// the way ([`Self::told_parts`]). Where its samples are not in the file in the order of its pictures (an MP4 file may
+    /// have them anywhere), where they are does not tell the parts: it stays as it is, as it did before.
+    pub(crate) fn with_told_parts(
+        self,
+        told: Option<std::sync::Arc<[u8]>>,
+        later: crate::h264_cut::LaterSets,
+    ) -> Self {
+        if later.is_empty() {
+            return self.with_told(told);
+        }
+        let at = (0..self.samples.len()).filter_map(|unit| self.stream_unit(unit));
+        if !at.is_sorted_by(|one, next| one < next) {
+            return self;
+        }
+        Self {
+            told,
+            told_later: later,
+            ..self
+        }
+    }
+
+    /// M6.1785: where in the file the sample of access unit `unit` is (its first field's), which its part is told by, as a
+    /// transport stream's by its unit of the stream ([`crate::TsUnits::stream_unit`]); `None` for a picture made anew.
+    pub(crate) fn stream_unit(&self, unit: usize) -> Option<usize> {
+        let place = self.samples.get(unit)?;
+        (place.first.1 > 0)
+            .then(|| usize::try_from(place.first.0).ok())
+            .flatten()
+    }
+
     /// M6.1367: what a decoder's buffer takes of each of [`Self::units`], when it was read on the way
     /// ([`h264_kept::Kept::take`]; `None` for a unit it could not tell).
     pub(crate) fn taken(&self) -> Option<&[Option<h264_kept::Taken>]> {
@@ -698,6 +1191,7 @@ impl H264Samples {
             encoded: 0,
             middle: self.middle,
             told: self.told.clone(),
+            told_later: std::sync::Arc::clone(&self.told_later),
             taken: None,
         }
     }
@@ -864,6 +1358,7 @@ impl H264Samples {
             encoded: u32::from_le_bytes(*encoded),
             middle: Tick(i64::from_le_bytes(*middle)),
             told: None,
+            told_later: std::sync::Arc::from([]),
             taken: None,
         })
     }
@@ -1103,6 +1598,7 @@ pub(crate) fn demux_pictures(
             encoded: 0,
             middle: Tick(late.beside.saturating_add(half_a_frame(format.rate))),
             told: None,
+            told_later: std::sync::Arc::from([]),
             taken: None,
         };
         let opened = if is_held_late(late, format.rate) {
@@ -1337,6 +1833,123 @@ mod tests {
         assert_eq!(starting_with_its_delimiter(mpeg2.clone()), mpeg2);
         for end in 0..unit.len() {
             let cut = unit.get(..end).unwrap().to_vec();
+            assert_eq!(starting_with_its_delimiter(cut).len(), end);
+        }
+    }
+
+    /// M6.1784: x264 without delimiters of its own writes the text that tells its settings as a message in front of its
+    /// buffering period's, and ffmpeg keeps that in an MP4 or a Matroska file: the buffering period's message goes first
+    /// (ITU-T H.264 7.4.1.2.3), after the parameter sets it refers to (7.4.1.2.1).
+    #[test]
+    fn a_buffering_period_is_the_first_of_the_messages() {
+        let text: &[u8] = &[6, 5, 2, 0xAB, 0xCD, 0x80];
+        let period: &[u8] = &[6, 0, 1, 0x84, 0x80];
+        let timing: &[u8] = &[6, 1, 1, 0x42, 0x80];
+        let slice: &[u8] = &[0x65, 0x88];
+        let payloads = |out: &[u8]| -> Vec<u8> {
+            out.array_windows()
+                .filter(|&&[a, b, c, kind, _]| [a, b, c, kind] == [0, 0, 1, 6])
+                .map(|&[.., payload]| payload)
+                .collect()
+        };
+        let out = annex_b(
+            &sample(&[text, period, timing, slice]),
+            &test_config(),
+            true,
+        )
+        .unwrap();
+        assert_eq!(types(&out), [9, 7, 8, 6, 6, 6, 5]);
+        assert_eq!(payloads(&out), [0, 5, 1]);
+        // Its own parameter sets behind the message, and one behind the buffering period.
+        let sets: [&[u8]; 2] = [&[0x67, 1], &[0x68, 2]];
+        let input = sample(&[text, sets[0], sets[1], period, timing, slice]);
+        let out = annex_b(&input, &test_config(), true).unwrap();
+        assert_eq!(types(&out), [9, 7, 8, 6, 6, 6, 5]);
+        assert_eq!(payloads(&out), [0, 5, 1]);
+        let input = sample(&[period, sets[0], sets[1], slice]);
+        let out = annex_b(&input, &test_config(), true).unwrap();
+        assert_eq!(types(&out), [9, 7, 8, 6, 5]);
+        // In order, without a buffering period, and one behind another message in one SEI NAL unit: as they are.
+        let both: &[u8] = &[6, 5, 1, 0xAB, 0, 1, 0x84, 0x80];
+        for nals in [
+            vec![period, text, timing, slice],
+            vec![text, timing, slice],
+            vec![both, slice],
+        ] {
+            let out = annex_b(&sample(&nals), &test_config(), true).unwrap();
+            let mut right = [&DELIMITER[..], &test_config().parameter_sets].concat();
+            for nal in nals {
+                right.extend([&[0, 0, 0, 1][..], nal].concat());
+            }
+            assert_eq!(out, right);
+        }
+    }
+
+    /// M6.1784: the same in a transport stream ffmpeg made of one, which has the parameter sets behind x264's message too:
+    /// the zero bytes in front of each start code go with the NAL unit after them.
+    #[test]
+    fn a_unit_of_a_transport_stream_gets_its_buffering_period_first() {
+        let nal = |zeros: usize, nal: &[u8]| [vec![0; zeros], vec![0, 0, 1], nal.to_vec()].concat();
+        let delimiter: &[u8] = &[9, 0xF0];
+        let text: &[u8] = &[6, 5, 2, 0xAB, 0xCD, 0x80];
+        let sets: [&[u8]; 2] = [&[0x67, 1], &[0x68, 2]];
+        let period: &[u8] = &[6, 0, 1, 0x84, 0x80];
+        let timing: &[u8] = &[6, 1, 1, 0x42, 0x80];
+        let slice: &[u8] = &[0x65, 0x88, 7];
+        let unit = |nals: &[(usize, &[u8])]| -> Vec<u8> {
+            nals.iter()
+                .flat_map(|(zeros, bytes)| nal(*zeros, bytes))
+                .collect()
+        };
+        // As ffmpeg writes it: four-byte start codes up to the parameter sets, three after them.
+        let made = unit(&[
+            (1, delimiter),
+            (1, text),
+            (1, sets[0]),
+            (1, sets[1]),
+            (0, period),
+            (0, timing),
+            (0, slice),
+        ]);
+        let right = unit(&[
+            (1, delimiter),
+            (1, sets[0]),
+            (1, sets[1]),
+            (0, period),
+            (1, text),
+            (0, timing),
+            (0, slice),
+        ]);
+        assert_eq!(starting_with_its_delimiter(made.clone()), right);
+        // A parameter set behind the buffering period.
+        let behind = unit(&[
+            (1, delimiter),
+            (0, period),
+            (1, sets[0]),
+            (1, sets[1]),
+            (0, slice),
+        ]);
+        let after = unit(&[
+            (1, delimiter),
+            (1, sets[0]),
+            (1, sets[1]),
+            (0, period),
+            (0, slice),
+        ]);
+        assert_eq!(starting_with_its_delimiter(behind), after);
+        // x264's own stays as it is.
+        let own = unit(&[
+            (1, delimiter),
+            (1, sets[0]),
+            (1, sets[1]),
+            (0, period),
+            (0, text),
+            (0, timing),
+            (0, slice),
+        ]);
+        assert_eq!(starting_with_its_delimiter(own.clone()), own);
+        for end in 0..made.len() {
+            let cut = made.get(..end).unwrap().to_vec();
             assert_eq!(starting_with_its_delimiter(cut).len(), end);
         }
     }

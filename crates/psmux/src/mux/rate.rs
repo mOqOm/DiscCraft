@@ -85,18 +85,15 @@ pub fn video_room(packed: u32) -> u32 {
     u32::try_from(bits.saturating_sub(TIMES)).unwrap_or(u32::MAX)
 }
 
-/// What DTS of `rate` bits a second takes of the mux rate with its packs, which hold whole frames: only one `frame` of
-/// 1,024 bytes (768 kbit/s) goes in each, which takes the room of two. (The usual ones, of 1,006 and 2,013 bytes, fill
-/// them, and count as they are.)
+/// What DTS of `rate` bits a second takes of the mux rate with its packs, which hold whole frames, as many of `frame` as go
+/// in one: of 1,024 bytes (768 kbit/s) only one, which takes the room of two. M6.1732: any that fill less than the whole
+/// pack, as [`packed_lpcm_rate`]. Those that filled nine tenths of it or more were counted as they are: of 1,884 bytes
+/// (1,411.2 kbit/s), alone in a pack of 2,016 bytes, the VOBs came out larger than the estimate by 12.6 kB a second (7.5 MB
+/// of ten minutes). (The usual ones, of 1,006 and 2,013 bytes, leave 4 and 3 bytes.)
 #[must_use]
 pub fn packed_dts_rate(rate: u32, frame: crate::es::DtsFrame) -> u32 {
     let length = u64::try_from(frame.len).unwrap_or(u64::MAX).max(1);
-    let filled = AUDIO_CAPACITY.saturating_sub(AUDIO_CAPACITY % length);
-    if filled == 0 || filled.saturating_mul(10) >= AUDIO_CAPACITY * 9 {
-        return rate;
-    }
-    let packed = u64::from(rate).saturating_mul(AUDIO_CAPACITY) / filled;
-    u32::try_from(packed).unwrap_or(u32::MAX)
+    in_packs(rate, length, AUDIO_CAPACITY as usize)
 }
 
 /// How long `packs` packs take at the mux rate (27 MHz).
@@ -472,6 +469,9 @@ mod tests {
     }
 
     /// M6.868: DTS whose frames do not fill the packs takes the room of what does: in the multiplexer's packs, as counted.
+    /// M6.1732: of any frames that go in a pack. Those that filled nine tenths of it or more were counted as they are: of
+    /// 1,884 bytes (1,411.2 kbit/s, as ffmpeg makes it), 437 packs for the 468 of five seconds; of 1,964 bytes, 456; of 960
+    /// (720 kbit/s, two in a pack), 223 for 234; of 640 (three), 149 for 156.
     #[test]
     fn dts_frames_that_leave_packs_empty_count_for_the_room_they_take() {
         let packed = |len: usize, rate: u32| {
@@ -482,50 +482,73 @@ mod tests {
             };
             super::packed_dts_rate(rate, frame)
         };
-        assert_eq!(packed(1_006, 754_500), 754_500);
-        assert_eq!(packed(2_013, 1_509_750), 1_509_750);
-        assert_eq!(packed(1_024, 768_000), 1_512_000);
-        assert_eq!(packed(4_096, 3_072_000), 3_072_000);
-
-        // Five seconds of video beside 468 frames: a pack each.
+        // Five seconds of video beside 468 frames of 512 samples at 48 kHz, of each length: the packs counted are those the
+        // multiplexer makes (but for the first, which tells the decoder's buffer, and may hold a frame fewer).
         let video = video(10, 2_000_000, 1);
-        let frames = (0..468)
-            .map(|index| Ac3Frame {
-                offset: index * 1_024,
-                len: 1_024,
-                pts: 8_100_000 + FRAME + index as i64 * 288_000,
+        let bytes = vec![0_u8; video.pictures.iter().map(|picture| picture.len).sum()];
+        let lengths = [
+            512, 640, 960, 1_006, 1_008, 1_024, 1_280, 1_536, 1_708, 1_792, 1_880, 1_884, 1_964,
+            2_013, 2_016,
+        ];
+        let counted: Vec<(usize, usize, i64)> = lengths
+            .into_iter()
+            .map(|len| {
+                let frames = (0..468)
+                    .map(|index| Ac3Frame {
+                        offset: index * len,
+                        len,
+                        pts: 8_100_000 + FRAME + index as i64 * 288_000,
+                    })
+                    .collect();
+                let stream = crate::es::DtsStream {
+                    sample_rate: 48_000,
+                    bit_rate_kbps: 768,
+                    channels: 2,
+                    lfe: false,
+                    frame_samples: 512,
+                    frames,
+                };
+                let sound = vec![0_u8; 468 * len];
+                let mut sink = MemorySink::default();
+                let input = MuxInput {
+                    video: &video,
+                    video_data: &bytes,
+                    audio: vec![AudioSource::Dts {
+                        stream: &stream,
+                        data: &sound,
+                    }],
+                    audio_start_pts: 8_100_000 + FRAME,
+                    subpictures: Vec::new(),
+                    cell_starts: vec![0],
+                    vob_id: 1,
+                    ntsc: true,
+                };
+                let result = mux_vobs(&input, &mut sink);
+                assert!(result.is_ok(), "{len}: {result:?}");
+                let packs = sink.sectors.iter();
+                // (Private stream 1, after the 14 bytes of the pack header.)
+                let sounds = packs.filter(|pack| pack.get(14..18) == Some(&[0, 0, 1, 0xBD]));
+                // (Five seconds less a millisecond, as long as the frames.)
+                let rate = u32::try_from(len * 750).unwrap();
+                let said = f64::from(packed(len, rate)) / 8.0 / 2016.0 * (468.0 * 512.0 / 48_000.0);
+                (len, sounds.count(), said.round() as i64)
             })
             .collect();
-        let stream = crate::es::DtsStream {
-            sample_rate: 48_000,
-            bit_rate_kbps: 768,
-            channels: 2,
-            lfe: false,
-            frame_samples: 512,
-            frames,
-        };
-        let bytes = vec![0_u8; video.pictures.iter().map(|picture| picture.len).sum()];
-        let sound = vec![0_u8; 468 * 1_024];
-        let mut sink = MemorySink::default();
-        let input = MuxInput {
-            video: &video,
-            video_data: &bytes,
-            audio: vec![AudioSource::Dts {
-                stream: &stream,
-                data: &sound,
-            }],
-            audio_start_pts: 8_100_000 + FRAME,
-            subpictures: Vec::new(),
-            cell_starts: vec![0],
-            vob_id: 1,
-            ntsc: true,
-        };
-        let result = mux_vobs(&input, &mut sink);
-        assert!(result.is_ok(), "{result:?}");
-        let packs = sink.sectors.iter();
-        // (Private stream 1, after the 14 bytes of the pack header.)
-        let sounds = packs.filter(|pack| pack.get(14..18) == Some(&[0, 0, 1, 0xBD]));
-        assert_eq!(sounds.count(), 468);
+        let wrong: Vec<_> = counted
+            .iter()
+            .filter(|(_, packs, said)| (*packs as i64 - said).abs() > 1)
+            .collect();
+        assert!(
+            wrong.is_empty(),
+            "(frame, packs, counted): {wrong:?} of {counted:?}"
+        );
+        // (The usual ones leave 4 and 3 bytes of a pack.)
+        assert_eq!(packed(1_006, 754_500), 756_000);
+        assert_eq!(packed(2_013, 1_509_750), 1_512_000);
+        assert_eq!(packed(1_024, 768_000), 1_512_000);
+        assert_eq!(packed(1_884, 1_413_000), 1_512_000);
+        assert_eq!(packed(2_016, 1_512_000), 1_512_000);
+        assert_eq!(packed(4_096, 3_072_000), 3_072_000);
     }
 
     /// M6.868: what the multiplexer will refuse is told from the sizes of the pictures: what it takes is never called

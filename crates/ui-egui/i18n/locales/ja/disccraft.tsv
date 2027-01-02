@@ -1145,6 +1145,8 @@
 	Audio track {n}: “{file}” would be converted to Dolby Digital, and Require LPCM for FLAC is on. Blu-ray LPCM takes FLAC of 16 or 24 bits at 48, 96 or 192 kHz, in a speaker layout it has.	オーディオトラック {n} の「{file}」は Dolby Digital に変換されますが、「FLAC は LPCM のみ許可」がオンになっています。Blu-ray の LPCM に入る FLAC は、16 か 24 ビット、48・96・192 kHz で、LPCM にあるスピーカーの並びのものです。
 	Some videos of the title have DTS sound and others sound of another kind: DTS goes on the disc as it is, so it cannot play on with other sound. Give the timeline audio tracks.	タイトルのビデオに、DTS の音のものとほかの種類の音のものがあります。DTS はそのままディスクに入るので、ほかの音と続けて再生できません。タイムラインにオーディオトラックを作ってください。
 	The title plays without the {kinds} sound of its video, which DiscCraft cannot decode.	ビデオに入っている {kinds} の音は、DiscCraft ではデコードできないので、このタイトルでは鳴りません。
+	Its Dolby Digital is damaged in {n} places from {time} of the file ({seconds} seconds in all): the disc is silent there. If that sound matters, use another recording or file of it that is not damaged there.	ファイルの {time} から {n} か所で、Dolby Digital が壊れています（合わせて {seconds} 秒）。ディスクではそこが無音になります。その音が大事なら、そこが壊れていない別の録画かファイルを使ってください。
+	Its Dolby Digital is damaged at {time} of the file ({seconds} seconds): the disc is silent there. If that sound matters, use another recording or file of it that is not damaged there.	ファイルの {time} で、Dolby Digital が壊れています（{seconds} 秒）。ディスクではそこが無音になります。その音が大事なら、そこが壊れていない別の録画かファイルを使ってください。
 	The ROM content cannot go on the disc: {message}	ROM コンテンツをディスクに入れられません: {message}
 	The slideshow has no slides.	スライドショーにスライドがありません。
 	The playlist has no items.	プレイリストに項目がありません。
@@ -1183,6 +1185,8 @@
 	On a DVD, random and shuffle play pick from the first 64 entries only.	DVD では、ランダム再生とシャッフル再生は先頭の 64 エントリーからだけ選びます。
 	The project needs about {needed}, more than the disc holds ({capacity}).	プロジェクトには約 {needed} 必要で、ディスクに入る量 ({capacity}) を超えています。
 	The project does not fit on the disc: {message}	プロジェクトがディスクに収まりません: {message}
+	The sound, the menus and the rest of the disc leave no room for the video to convert ({seconds} s), which needs {least} at least. Take something off the disc, or choose a larger one.	音、メニューなど、ディスクのほかのものが場所を取り、変換するビデオ（{seconds} 秒）の入る所が残りません（少なくとも {least} 要ります）。ディスクに入れるものを減らすか、大きいディスクを選んでください。
+	The video to convert ({seconds} s) would have {rate} on this disc, less than the {least} it needs at least. Take something off the disc, or choose a larger one.	変換するビデオ（{seconds} 秒）は、このディスクでは {rate} にしかならず、少なくとも要る {least} に足りません。ディスクに入れるものを減らすか、大きいディスクを選んでください。
 	The disc's size cannot be estimated: {message}	ディスクの使用量を見積もれません: {message}
 	The video's bit rate ({rate}) is below {least}: the picture may be poor. Shorten the titles or choose a larger disc.	ビデオのビットレート ({rate}) が {least} を下回っています。画質が落ちることがあります。タイトルを短くするか、大きいディスクを選んでください。
 	The video's bit rate is low: the picture may be poor.	ビデオのビットレートが低く、画質が落ちることがあります。
@@ -1560,6 +1564,8 @@
 	A GOP of {n} frames at {time}: a DVD takes up to {most}	{time} に {n} フレームの GOP があります (DVD は {most} フレームまで)
 	A GOP of {n} frames at {time}: MPEG-2 on a Blu-ray takes up to {most}	{time} に {n} フレームの GOP があります (Blu-ray の MPEG-2 は {most} フレームまで)
 	A buffer of {asked} Mbit at {rate} Mbit/s: its level allows {most} Mbit at {top} Mbit/s	{rate} Mbit/s で {asked} Mbit のバッファーを使います (レベルの上限は {top} Mbit/s で {most} Mbit)
+	{layout} channels at {kbps} kbit/s and {khz} kHz	{layout} チャンネル、{kbps} kbit/s、{khz} kHz
+	Its Dolby Digital changes from {from} to {to} at {time} of the file: it is converted into one form for the disc	ファイルの {time} で Dolby Digital が {from} から {to} に変わります (ディスクには 1 つの形に変換して入れます)
 	A buffer of {asked} Mbit at {rate} Mbit/s: more than a Blu-ray player has ({most} Mbit at {top} Mbit/s), as graphics cards' exports often ask	{rate} Mbit/s で {asked} Mbit のバッファーを使います (Blu-ray のプレーヤーの上限 {top} Mbit/s で {most} Mbit より大きい。グラフィックスカードの書き出しによくあります)
 	A decoder keeps {kept} of its frames, more than the {room} the stream says or its level allows, as graphics cards' exports that refer to B pictures do	デコーダーがフレームを {kept} 枚持ちます (ストリームの言う数かレベルの上限の {room} 枚より多い。B ピクチャーを参照するグラフィックスカードの書き出しによくあります)
 	Its pictures' messages say other times than they can be decoded at	絵のメッセージ (SEI) の言う時刻にデコードできません
@@ -1850,6 +1856,7 @@ xmp:tiff	Copyright	著作権
 	{kind}, rewritable, with data on it	{kind}、書き換え可能、データあり
 	{kind}, not blank	{kind}、空ではありません
 	Writing discs is not available on this system yet.	このシステムではディスクへの書き込みはまだ利用できません。
+	DiscCraft cannot write discs on this system yet. Choose {folder} or {image} in the Output list, and write what is built to a disc with other software.	このシステムでは、DiscCraft はまだディスクに書き込めません。出力の一覧で {folder} か {image} を選び、ビルドしたものをほかのソフトでディスクに書き込んでください。
 	The recorder is not available.	レコーダーが利用できません。
 	There is no disc in the recorder.	レコーダーにディスクが入っていません。
 	The disc in the recorder ({kind}) cannot be written.	レコーダーのディスク ({kind}) には書き込めません。
@@ -1980,7 +1987,7 @@ xmp:tiff	Copyright	著作権
 	Stops the build; what is already transcoded is kept for the next build	ビルドを止めます。トランスコードが済んだ分は次のビルドのために残ります
 	More comes before the layer break than layer 0 holds.	レイヤーブレークまでの分がレイヤー 0 に入りきりません。
 	More comes after the layer break than before it (layer 1 holds no more than layer 0).	レイヤーブレークのあとの分が前の分より多くなっています (レイヤー 1 はレイヤー 0 以下)。
-	Video and sound {streams}, menus {menus}, subtitles {subtitles}, multiplexing {mux}, ROM content {rom}	ビデオと音声 {streams}、メニュー {menus}、字幕 {subtitles}、多重化 {mux}、ROM コンテンツ {rom}
+	Video and sound {streams}, menus {menus}, subtitles {subtitles}, multiplexing {mux}, ROM content {rom}, file system and navigation {fs}	ビデオと音声 {streams}、メニュー {menus}、字幕 {subtitles}、多重化 {mux}、ROM コンテンツ {rom}、ファイルシステムとナビゲーション {fs}
 	Layer 0 (up to the layer break): about {layer0} of {most}. Layer 1: about {layer1}, at most as much as layer 0.	レイヤー 0 (レイヤーブレークまで): 約 {layer0} / {most}。レイヤー 1: 約 {layer1} (レイヤー 0 以下)。
 	Room left: {room0} on layer 0, {room1} on layer 1.	空き: レイヤー 0 に {room0}、レイヤー 1 に {room1}。
 	{size} used for multiplexing.	多重化に {size} を使います。
@@ -2012,6 +2019,7 @@ xmp:tiff	Copyright	著作権
 	Blu-ray Subtitles to Subtitle Tracks	Blu-ray の字幕を字幕トラックに
 	Change Graphic	グラフィックを変更
 	Change Graphic Order	グラフィックの順序を変更
+	Change Layer Lock	レイヤーのロックを変更
 	Change Layer Visibility	レイヤーの表示を変更
 	Change Menu Preferences	メニューの環境設定を変更
 	Change Motion Buttons	モーションボタンを変更
@@ -2227,6 +2235,8 @@ xmp:tiff	Copyright	著作権
 	Untitled project	名前のないプロジェクト
 	Autosave failed: {error}. Save the project to keep the changes.	自動保存できませんでした: {error}。変更を残すには、プロジェクトを保存してください。
 	Recovered: {name}	復元しました: {name}
+	{name} was recovered in another DiscCraft: it is open there, with its unsaved changes.	{name} はほかの DiscCraft で復元されました。保存していない変更とともに、そちらで開いています。
+	The autosaved copy of {name} is no longer there: its project was saved, closed or discarded in another DiscCraft, or the copy was deleted.	{name} の自動保存のコピーはもうありません。ほかの DiscCraft でプロジェクトを保存したか、閉じたか、破棄したか、コピーが削除されています。
 	The autosaved copy could not be opened: {error}	自動保存のコピーを開けませんでした: {error}
 	The autosaved copy could not be opened: {error}. It is kept as {path} and not offered again.	自動保存のコピーを開けませんでした: {error}。{path} として残したので、次からは聞きません。
 	Recover Unsaved Work	保存していない作業の復元
@@ -2336,6 +2346,8 @@ xmp:tiff	Copyright	著作権
 	A file the build reads changed while the build ran. Build again once it is as it should be.	ビルドが読むファイルが、ビルドの途中で変わりました。ファイルがそろってから、もう一度ビルドしてください。
 	Another build writes the disc to the same Location now. Wait until it ends, or choose another Location.	ほかのビルドが、同じ「場所」にディスクを書いています。それが終わるのを待つか、別の「場所」を選んでください。
 	The image built before at the Location is read-only, so the build cannot replace it. Clear its read-only setting, or choose another file name.	「場所」にある前にビルドしたイメージが読み取り専用なので、ビルドで置き換えられません。イメージの読み取り専用を外すか、別のファイル名を選んでください。
+	The image at the Location is a DVD's, which a Blu-ray Disc build does not replace: it may be the only copy of that disc. Choose another file name, or move or delete that image first.	「場所」のイメージは DVD のものなので、Blu-ray Disc のビルドでは置き換えません（そのディスクのただ 1 つのコピーかもしれません）。別のファイル名を選ぶか、先にそのイメージを移すか消してください。
+	The image at the Location is a Blu-ray Disc's, which a DVD build does not replace: it may be the only copy of that disc. Choose another file name, or move or delete that image first.	「場所」のイメージは Blu-ray Disc のものなので、DVD のビルドでは置き換えません（そのディスクのただ 1 つのコピーかもしれません）。別のファイル名を選ぶか、先にそのイメージを移すか消してください。
 	The path of a file is too long for the system. Choose a Location with a shorter path.	ファイルのパスが長すぎます。パスの短い「場所」を選んでください。
 	The video and the sound of “{name}” together are more than a DVD plays in time. Lower the video's bit rate in Transcode Settings, or use fewer or smaller audio tracks.	「{name}」は、ビデオと音声を合わせると、DVD で再生が間に合う量を超えます。「トランスコード設定」でビデオのビットレートを下げるか、オーディオトラックを減らすか、小さくしてください。
 	A folder has the name chosen for the image: choose another file name.	イメージに選んだ名前のフォルダーがあります。別のファイル名を選んでください。

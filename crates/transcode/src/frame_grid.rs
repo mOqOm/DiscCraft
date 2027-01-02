@@ -56,6 +56,16 @@ impl Shown {
             .or_else(|| Moved::steady(path).map(|steady| Self::Moved(Arc::new(steady))))
     }
 
+    /// M6.1789: when the first picture is really shown, in nanoseconds from the file's start.
+    pub(crate) fn first(&self) -> Option<i64> {
+        let ticks = match self {
+            Self::Even(grid) => grid.start,
+            Self::Moved(moved) => moved.shown.first()?.0.checked_add(SLACK)?,
+        };
+        let ns = i128::from(ticks) * 1_000_000_000 / i128::from(TICKS_PER_SECOND);
+        i64::try_from(ns).ok()
+    }
+
     /// The time at which to ask for the picture shown at `time`.
     pub(crate) fn asked(&self, time: Tick) -> Tick {
         match self {
@@ -382,7 +392,7 @@ struct Known {
 /// The rate and the start of the file at `path` when its pictures are evenly spaced but for their rounding. The answer is
 /// remembered.
 fn rounded(path: &Path) -> Option<Known> {
-    const FACT: &str = "rounded times";
+    const FACT: &str = "rounded times 2";
     if let Some(known) = crate::media_cache::fact(FACT, path) {
         let mut numbers = known.split(' ').map(str::parse::<i64>);
         let mut number = || numbers.next()?.ok();
@@ -406,6 +416,11 @@ fn rounded(path: &Path) -> Option<Known> {
     );
     crate::media_cache::remember(FACT, path, &value);
     answer
+}
+
+/// M6.1789: the rate of the file at `path` when its pictures' times are rounded to milliseconds.
+pub(crate) fn rate_of(path: &Path) -> Option<FrameRate> {
+    rounded(path).map(|known| known.rate)
 }
 
 /// The beginning of a file whose times are milliseconds.
@@ -818,10 +833,11 @@ mod tests {
         let fields = steps_of(&source, FAST, 320);
         let twice = fields[3..].windows(2).all(|pair| pair[0] + pair[1] == 1);
         assert!(twice, "{fields:?}");
-        // For the graphics card's path, in 100 ns: the fourth picture, at 108.1 ms and stored at 110.
+        // For the graphics card's path, in 100 ns: the fourth picture, at 108.1 ms and stored at 110, is the disc's fourth
+        // (M6.1789: the first one, 8 ms after the sound's start, its first).
         assert_eq!(wavering(3), 110);
         let own = source.own_time(1_100_000);
-        assert!((own - 1_081_000).abs() < 8_000, "{own}");
+        assert!((own - 1_001_000).abs() < 8_000, "{own}");
 
         // Pictures that come when something changes have no rate to be at.
         let still = file(dir.path(), "still.mkv", |index| {

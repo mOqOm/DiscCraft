@@ -28,7 +28,8 @@ pub(crate) fn highlight_view(action: Action) -> bool {
 }
 
 /// M6.1272: the Edit menu's rows that are grey while the Properties panel is the one in use (Encore CS6: all but Undo,
-/// Redo, History and Preferences), whose keys then do nothing.
+/// Redo, History and Preferences), whose keys then do nothing. M6.1692: the Flowchart's and the Monitor's too
+/// ([`DiscCraftApp::edit_rows_shut`]).
 pub(crate) fn greyed_in_properties(action: Action) -> bool {
     matches!(
         action,
@@ -48,16 +49,108 @@ pub(crate) fn greyed_in_properties(action: Action) -> bool {
     )
 }
 
+/// M6.1706 (Encore CS6, docs/encore-behavior.md 9.160): the panels in use where every row of Encore's Object menu is
+/// grey and its keys do nothing, whatever is chosen (measured; the Menu Viewer and the Layers panel use them, the panels
+/// not measured are as before).
+const OBJECT_ROWS_SHUT_IN: [Panel; 10] = [
+    Panel::Project,
+    Panel::Menus,
+    Panel::Timelines,
+    Panel::Build,
+    Panel::Properties,
+    Panel::Character,
+    Panel::Metadata,
+    Panel::Library,
+    Panel::Styles,
+    Panel::TimelineViewer,
+];
+
+/// M6.1706: whether `action` is a row of the Object menu ([`DiscCraftApp::object_items`]).
+pub(crate) fn object_row(action: Action) -> bool {
+    matches!(
+        action,
+        Action::ConvertToButton
+            | Action::ConvertToReplacementLayer
+            | Action::ConvertToObject
+            | Action::CreateSubpicture
+            | Action::ThreadText
+            | Action::UnthreadText
+            | Action::SpecifyLink
+            | Action::DropShadow
+            | Action::FlipHorizontal
+            | Action::FlipVertical
+            | Action::Rotate180
+            | Action::RotateClockwise
+            | Action::RotateCounterClockwise
+            | Action::BringToFront
+            | Action::BringForward
+            | Action::SendBackward
+            | Action::SendToBack
+            | Action::AlignLeft
+            | Action::AlignHorizontalCenter
+            | Action::AlignRight
+            | Action::AlignTop
+            | Action::AlignVerticalCenter
+            | Action::AlignBottom
+            | Action::AlignToSafeArea
+            | Action::DistributeVertically
+            | Action::DistributeHorizontally
+            | Action::DistributeToSafeArea
+    )
+}
+
+/// M6.1706: the Object menu's rows written to `sink`, every one grey that [`DiscCraftApp::object_row_shut`] says is.
+struct ShutObjectRows<'a> {
+    sink: &'a mut dyn MenuSink,
+    app: &'a DiscCraftApp,
+}
+
+impl MenuSink for ShutObjectRows<'_> {
+    fn action(&mut self, action: Action, enabled: bool) {
+        self.sink
+            .action(action, enabled && !self.app.object_row_shut(action));
+    }
+    fn action_as(&mut self, label: &str, action: Action, enabled: bool) {
+        self.sink
+            .action_as(label, action, enabled && !self.app.object_row_shut(action));
+    }
+    fn check(&mut self, action: Action, checked: bool) {
+        self.sink
+            .check_if(action, checked, !self.app.object_row_shut(action));
+    }
+    fn check_if(&mut self, action: Action, checked: bool, enabled: bool) {
+        self.sink.check_if(
+            action,
+            checked,
+            enabled && !self.app.object_row_shut(action),
+        );
+    }
+    fn command(&mut self, label: String, command: MenuCommand, enabled: bool, radio: Option<bool>) {
+        self.sink.command(label, command, enabled, radio);
+    }
+    fn note(&mut self, text: &str) {
+        self.sink.note(text);
+    }
+    fn separator(&mut self) {
+        self.sink.separator();
+    }
+    fn submenu(&mut self, label: &str, enabled: bool, build: &mut dyn FnMut(&mut dyn MenuSink)) {
+        let app = self.app;
+        self.sink.submenu(label, enabled, &mut |sink| {
+            build(&mut ShutObjectRows { sink, app });
+        });
+    }
+}
+
 /// The room around each menu's name in the bar.
 const MENU_NAME_PADDING: egui::Vec2 = egui::vec2(9.0, 3.0);
 
 /// 状態を持つビュー（タイムラインのズームと再生ヘッド）への依頼。次にそのビューを描くときに取り出す。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ViewRequest {
-    /// ズームイン。
-    ZoomIn,
-    /// ズームアウト。
-    ZoomOut,
+    /// ズームイン（正）/ ズームアウト（負）の段の数（M6.1742: 1 回のパスに何度押しても、その分だけ。前はズームインと
+    /// ズームアウトの 1 つずつで、何度押しても 1 段）。
+    Zoom(i32),
     /// 全体をウィンドウに合わせる。
     Fit,
     /// 再生ヘッドの位置にチャプターポイントを追加する。
@@ -98,7 +191,9 @@ impl DiscCraftApp {
         // M6.969: the window behind a dialog takes no shortcut, as its menus take no click: Ctrl+M made a menu there,
         // also while a build ran. The start screen's own choices keep theirs.
         if modal {
-            let start = self.welcome.open && self.welcome.new_project.is_none();
+            // (M6.1768: not up yet while the question about unsaved work is.)
+            let start =
+                self.welcome.open && self.welcome.new_project.is_none() && !self.recovery.asks();
             pressed.retain(|action| {
                 start
                     && matches!(
@@ -168,6 +263,10 @@ impl DiscCraftApp {
                 self.run_menu_command(ui, command);
             }
         }
+        // M6.1696: the text of a Ctrl+V is its paste's alone. One that no paste took (in another panel, behind a dialog, or
+        // a row copied here pasted) stayed, and a later Edit ▸ Paste from the bar pasted the buttons it held, copied in
+        // another DiscCraft before, in the place of those copied here since.
+        self.pasted_text = None;
         self.bar_lets_typing_go(&ctx);
         if let Some((timeline, track)) = self.subtitle_export.take() {
             self.export_subtitles(timeline, track);
@@ -437,8 +536,9 @@ impl DiscCraftApp {
         self.history_menu(m);
         m.separator();
         self.clipboard_items(m);
-        // M6.1272: as in Encore, the rows for what is chosen are grey while the Properties panel is the one in use.
-        let open = !self.in_properties();
+        // M6.1272: as in Encore, the rows for what is chosen are grey while the Properties panel is the one in use
+        // (M6.1692: the Flowchart or the Monitor too).
+        let open = !self.edit_rows_shut();
         // Encore: ソースからマーカーを更新（すべてのマーカーを置換）。
         m.action(
             Action::UpdateMarkersFromSource,
@@ -563,11 +663,14 @@ impl DiscCraftApp {
         let alone = self.clip_chosen_alone().is_some();
         let paste_cue = self.subtitle_paste_track().is_some();
         let track_copy = self.subtitle_track_to_duplicate().is_some();
-        // M6.1272: grey while the Properties panel is the one in use (Encore).
-        let open = !self.in_properties();
+        // M6.1272: grey while the Properties panel is the one in use (Encore; M6.1692: the Flowchart or the Monitor too).
+        let open = !self.edit_rows_shut();
+        // M6.1692: buttons chosen in the Menus panel in use are copied, not cut nor duplicated (Encore CS6).
+        let kept = !self.buttons_chosen_in_the_menus_panel();
         m.action(
             Action::Cut,
-            open && (selected || graphic || psd_layer || objects || cue || several || alone),
+            open && kept
+                && (selected || graphic || psd_layer || objects || cue || several || alone),
         );
         m.action(
             Action::Copy,
@@ -590,8 +693,17 @@ impl DiscCraftApp {
         );
         m.action(
             Action::Duplicate,
-            open && (selected || objects || duplicate_item || track_copy),
+            open && kept && (selected || objects || duplicate_item || track_copy),
         );
+    }
+
+    /// M6.1692 (Encore CS6, docs/encore-behavior.md 9.158): whether buttons of a menu are chosen in the Menus panel in use
+    /// (its list of the menu's buttons), where Encore's Edit ▸ Cut and Duplicate are grey and their keys do nothing (Copy,
+    /// Rename…, Clear, Select All and Deselect All work).
+    pub(crate) fn buttons_chosen_in_the_menus_panel(&self) -> bool {
+        self.active_panel == Some(Panel::Menus)
+            && self.edit_menu_target().is_some()
+            && !self.selected_buttons.is_empty()
     }
 
     /// M6.1305: whether View ▸ Show Menu Image and the three Show … Subpicture rows (Ctrl+2 to Ctrl+5) can be chosen:
@@ -603,8 +715,45 @@ impl DiscCraftApp {
 
     /// M6.1272: whether the Properties panel is the one in use, where Encore's Edit menu has only Undo, Redo, History
     /// and Preferences: the rows for what is chosen are grey, and their keys do nothing ([`greyed_in_properties`]).
-    pub(crate) fn in_properties(&self) -> bool {
-        self.active_panel == Some(Panel::Properties)
+    /// M6.1692 (Encore CS6, docs/encore-behavior.md 9.158): the Flowchart and the Monitor in use too, whatever is chosen
+    /// or copied (before, Copy, Paste, Duplicate, Rename… and Edit Menu in PhotoCraft were not grey there, and Ctrl+D
+    /// duplicated the menu chosen).
+    pub(crate) fn edit_rows_shut(&self) -> bool {
+        matches!(
+            self.active_panel,
+            Some(Panel::Properties | Panel::Flowchart | Panel::Monitor)
+        )
+    }
+
+    /// M6.1706 (Encore CS6, docs/encore-behavior.md 9.160): the panel in use that greys every row of the Object menu and
+    /// stops their keys ([`OBJECT_ROWS_SHUT_IN`]): the Project, Menus, Timelines, Build, Properties, Character,
+    /// Metadata, Library and Styles panels and the Timeline Viewer, as Encore's (a click in the Menu Viewer or the Layers
+    /// panel makes them usable again). Before, they worked from any panel: an arrow key or Align moved buttons chosen in
+    /// the Menus panel, also those of a locked set of the menu's PSD, which Encore never moves.
+    pub(crate) fn object_rows_shut_by(&self) -> Option<Panel> {
+        self.active_panel
+            .filter(|panel| OBJECT_ROWS_SHUT_IN.contains(panel))
+    }
+
+    /// M6.1706: whether the Object menu's row `action` is grey and its key and the control channel's `ui.action` do
+    /// nothing ([`Self::object_rows_shut_by`]). Specify Link… of a timeline, slideshow, playlist or chapter playlist is
+    /// not (Encore was measured with buttons and a menu chosen).
+    pub(crate) fn object_row_shut(&self, action: Action) -> bool {
+        object_row(action)
+            && self.object_rows_shut_by().is_some()
+            && (action != Action::SpecifyLink || matches!(self.selection, Selection::Menu(_)))
+    }
+
+    /// M6.1706: why the control channel's `ui.action` does not run the Object menu's row `action`
+    /// ([`Self::object_row_shut`]).
+    pub(crate) fn object_row_refusal(&self, action: Action) -> Option<String> {
+        let panel = self.object_rows_shut_by()?;
+        self.object_row_shut(action).then(|| {
+            format!(
+                "`{action:?}` is a row of the Object menu, grey while the {panel:?} panel is the one in use (as in \
+                 Encore); click in the Menu Viewer or the Layers panel first (ui.click)"
+            )
+        })
     }
 
     /// Whether `action`'s row is grey for a Mixed Selection (buttons chosen with a text, an image or a layer in no set):
@@ -632,6 +781,16 @@ impl DiscCraftApp {
     /// オブジェクト ▸ アレンジ / 整列 / 均等配置（メニューバーとキャンバスの右クリックで共通）。`link` names the
     /// Specify Link… row (the menu canvas says there when it sets the menu's end action, M6.1141).
     pub(crate) fn object_items(&self, m: &mut dyn MenuSink, link: &str) {
+        // M6.1706: grey while a panel that is no Menu Viewer nor Layers panel is the one in use (Encore).
+        if self.object_rows_shut_by().is_some() {
+            self.object_rows(&mut ShutObjectRows { sink: m, app: self }, link);
+        } else {
+            self.object_rows(m, link);
+        }
+    }
+
+    /// The rows of [`Self::object_items`].
+    fn object_rows(&self, m: &mut dyn MenuSink, link: &str) {
         // Encore の並び: ボタンに変換 / オブジェクトに変換、それからアレンジ / 整列 / 均等配置。
         let target = self.edit_menu_target();
         // M6.1518 (docs/encore-behavior.md 9.132): every text and image chosen, also with buttons (Encore's Mixed
@@ -1074,8 +1233,13 @@ impl DiscCraftApp {
     /// 1 つのコマンドを実行する（メニューのクリックとショートカットで共通）。
     /// M6.697: as one Edit ▸ Undo, however many commands the action runs.
     pub(crate) fn run_action(&mut self, ui: &Ui, action: Action) {
-        // M6.1272: what the Edit menu greys while the Properties panel is in use, its keys too (Encore).
-        if self.in_properties() && greyed_in_properties(action) {
+        // M6.1272: what the Edit menu greys while the Properties panel is in use, its keys too (Encore; M6.1692: the
+        // Flowchart and the Monitor too).
+        if self.edit_rows_shut() && greyed_in_properties(action) {
+            return;
+        }
+        // M6.1706: the Object menu's rows while a panel that greys them is the one in use (Encore).
+        if self.object_row_shut(action) {
             return;
         }
         // M6.1305: Ctrl+2 to Ctrl+5 only while the Menu Viewer is the panel in use (Encore).
@@ -1086,6 +1250,12 @@ impl DiscCraftApp {
         // control channel's `ui.action` too (before, Ctrl+L opened the link dialog of the buttons chosen with the
         // text, and Ctrl+Alt+R asked the Properties panel for a Name field it does not show).
         if self.greyed_for_a_mixed_choice(action) {
+            return;
+        }
+        // M6.1692: Cut and Duplicate of buttons chosen in the Menus panel in use (Encore greys them there).
+        if matches!(action, Action::Cut | Action::Duplicate)
+            && self.buttons_chosen_in_the_menus_panel()
+        {
             return;
         }
         // M6.1520: with what is typed in the Properties panel's Name or Button text field, as a row chosen from the
@@ -1147,8 +1317,13 @@ impl DiscCraftApp {
             .as_deref()
             .is_some_and(|text| crate::button_edit::parse_clipboard(text).is_some());
         let item = self.copies(self.project_clipboard);
+        // M6.1696: buttons there after Copy put the name of the Project panel row on it were copied after the row, in
+        // another DiscCraft (buttons copied here forget it), as after things chosen together (M6.1498): they are what
+        // Paste makes, and not the row. The row was pasted in their place: on the menu in the Menu Viewer (M6.1687: a
+        // sound copied made the menu's audio, a video a timeline), else a copy of it.
+        let later = from_system && item && self.project_clipboard_told;
         let buttons = self.edit_menu_target().is_some()
-            && (!self.button_clipboard.buttons.is_empty() || (from_system && !item));
+            && (!self.button_clipboard.buttons.is_empty() || (from_system && (!item || later)));
         // M6.1498: what was chosen together and copied last (buttons copied in another DiscCraft after it
         // are on the system's clipboard, and pasted).
         let objects =
@@ -1160,6 +1335,8 @@ impl DiscCraftApp {
         } else if self.subtitle_paste_track().is_some() {
             // M6.1230: a copied subtitle clip, at the playhead of the timeline in the viewer.
             self.paste_subtitle_clip(ui.ctx());
+        } else if later {
+            // M6.1696: (Not the row copied before them, where they are not pasted.)
         } else if let Some(menu) = self.menu_paste_target() {
             // M6.1687: the Project panel row copied last goes on the menu (Encore CS6).
             self.paste_on_menu(menu);
@@ -1604,20 +1781,17 @@ impl DiscCraftApp {
         }
     }
 
-    /// 「一定間隔でチャプターポイントを追加」ダイアログを、選択中のタイムラインに開く。
+    /// 「一定間隔でチャプターポイントを追加」ダイアログを、選択中のタイムラインに開く。M6.1741: over the whole timeline
+    /// ([`Self::timeline_seconds`]: its clips, its sound and its subtitles), as the ruler's menu counts it (the timeline's
+    /// first video clip was counted: of one of several clips, only the points in the first were added).
     fn open_chapter_interval(&mut self) {
         let Some(id) = self.selected_timeline() else {
             return;
         };
-        let Some(video) = self
-            .session
-            .project
-            .timeline(id)
-            .map(|timeline| timeline.video)
-        else {
+        if self.session.project.timeline(id).is_none() {
             return;
-        };
-        let duration = self.asset_seconds(video).unwrap_or(0.0);
+        }
+        let duration = self.timeline_seconds(id);
         self.chapter_interval = Some(crate::context_menus::ChapterInterval {
             timeline: id,
             minutes: 5.0,
@@ -1892,8 +2066,15 @@ impl DiscCraftApp {
             return;
         }
         let request = match action {
-            Action::ZoomIn => ViewRequest::ZoomIn,
-            Action::ZoomOut => ViewRequest::ZoomOut,
+            Action::ZoomIn | Action::ZoomOut => {
+                // M6.1742: the presses of a pass add up (`crate::actions::repeats`).
+                let step = if action == Action::ZoomIn { 1 } else { -1 };
+                let before = match self.view_request {
+                    Some(ViewRequest::Zoom(steps)) => steps,
+                    _ => 0,
+                };
+                ViewRequest::Zoom(before.saturating_add(step))
+            }
             Action::FitInWindow => ViewRequest::Fit,
             // 100% はメニュービューアだけ。
             _ => return,
@@ -1917,12 +2098,9 @@ impl DiscCraftApp {
         };
         if self.active_panel == Some(Panel::Monitor) {
             let now = self.monitor_playhead(ctx, crate::monitor_show::OnMonitor::Timeline(id));
+            // (M6.1757: 0.4 seconds from the others, `add_chapter_at`.)
             if self.chapter_adds_at(id, now) {
-                let time = crate::timeline_view::seconds_to_ticks(now);
-                let _ = self.run_command(
-                    "timeline.addChapter",
-                    serde_json::json!({ "timeline": id.0, "time": time }),
-                );
+                let _ = self.add_chapter_at(id, crate::timeline_view::seconds_to_ticks(now));
             }
             return;
         }
@@ -2197,7 +2375,7 @@ mod tests {
         app.run_view_action(Action::ActualSize);
         assert!(app.view_request.is_none(), "no 100 % for the timeline");
         app.run_view_action(Action::ZoomIn);
-        assert_eq!(app.view_request, Some(super::ViewRequest::ZoomIn));
+        assert_eq!(app.view_request, Some(super::ViewRequest::Zoom(1)));
         assert_eq!(
             app.menu_zoom,
             MonitorZoom::Percent(100),

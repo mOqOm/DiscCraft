@@ -100,6 +100,7 @@ impl DtsSound {
 impl Coding for Cores {
     type Form = DtsForm;
     const NAME: &'static str = "DTS";
+    const STARTS_ON_TIME: bool = false;
 
     fn take(&mut self, piece: &[u8], time: Option<i64>) -> Vec<(Option<i64>, Vec<u8>)> {
         Cores::take(self, piece, time)
@@ -650,6 +651,39 @@ mod tests {
                     "{name} {late}: {count}"
                 );
             }
+        }
+    }
+
+    /// M6.1790: all of the DTS of a recording that starts a little before its pictures goes with them, from its first frame on:
+    /// that one was left out, and the first 7 ms of a title were silent. One of which less than half is heard is left out.
+    #[test]
+    fn a_first_frame_before_the_picture_goes_with_it() {
+        let Some((dir, sound)) = material("dts-opens") else {
+            return;
+        };
+        for name in ["a.ts", "a.vob", "b.ts"] {
+            let (early, first) = match name {
+                "b.ts" => ("0.008", 1),
+                _ => ("0.004", 0),
+            };
+            let arguments = ["-itsoffset", early, "-i", "v.mkv", "-i", "s.dts"];
+            let coding = ["-map", "0:v", "-map", "1:a", "-c", "copy", name];
+            ffmpeg(&dir, &[&arguments[..], &coding].concat());
+            let path = dir.join(name);
+            let whole = SoundClip {
+                path: &path,
+                stream: 0,
+                at: 0,
+                from: 0,
+                to: None,
+                moved: None,
+            };
+            let out = dir.join("out.dts");
+            let delay = write_dts(&[whole], &out).unwrap();
+            let written = frames(&fs::read(&out).unwrap());
+            assert_eq!(written.first(), sound.get(first), "{name}: {delay}");
+            let late = if first == 0 { 0 } else { FRAME - 720 };
+            assert!((delay - late).abs() <= 45, "{name}: {delay}");
         }
     }
 

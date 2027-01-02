@@ -2,7 +2,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use disccraft_project::{DiscKind, MAX_AUDIO_TRACKS, Project, Timeline, VideoStandard};
+use disccraft_project::{Capacity, DiscKind, MAX_AUDIO_TRACKS, Project, Timeline, VideoStandard};
 use disccraft_psmux::es::{
     Ac3Stream, EsError, LpcmStream, VideoStream, WavSamples, open_wav, parse_ac3_from,
     parse_video_reader, parse_wav,
@@ -16,7 +16,54 @@ use disccraft_project::Tick;
 use disccraft_psmux::mux::{FileBytes, SubpictureUnit, VideoBytes};
 use disccraft_spu::{Bitmap, SpuParams, encode_spu, spu_delay_from_90k};
 
+/// The most bytes of a file of the project's own (an asset's) that a title is read from (M6.1701: [`input_bytes`]).
 const MAX_INPUT_BYTES: u64 = 8_589_934_592;
+
+#[cfg(test)]
+thread_local! {
+    /// M6.1701: in a test of this crate, the most bytes of a file of the project's own on this thread
+    /// ([`max_input_bytes`]); `None` for [`MAX_INPUT_BYTES`].
+    pub(crate) static SMALLER_INPUTS: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// M6.1701: [`MAX_INPUT_BYTES`] (in a test of this crate, what it sets: [`SMALLER_INPUTS`]).
+pub(crate) fn max_input_bytes() -> u64 {
+    #[cfg(test)]
+    if let Some(bytes) = SMALLER_INPUTS.with(std::cell::Cell::get) {
+        return bytes;
+    }
+    MAX_INPUT_BYTES
+}
+
+/// M6.1701: the most bytes of a file that a build of `project` wrote in its cache for a title, and that the title is read
+/// from a part at a time as it is written (the video it converted, joined of clips, or whose GOPs or picture shape it changed,
+/// and the sound it made): twice the disc (of no larger a disc than BDXL's 128 GB), and no fewer than a file of the
+/// project's own may have ([`MAX_INPUT_BYTES`]). Such a file was refused past 8 GiB as a file of the project's own is: one
+/// title of a Blu-ray Disc in SD that took 8 GiB or more (one title on most of a BD-25) stopped its build ("asset larger
+/// than 8 GiB"), and so did sound of 5.1 LPCM of 24 bits of 2 hours 46 minutes or more.
+pub(crate) fn built_input_bytes(project: &Project) -> u64 {
+    let disc = project
+        .settings
+        .capacity
+        .bytes()
+        .min(Capacity::Bd128.bytes());
+    disc.saturating_mul(2).max(max_input_bytes())
+}
+
+/// M6.1701: the most bytes the file at `path` that a title of `project` is read from may have: one of the project's own
+/// (an asset's file) [`MAX_INPUT_BYTES`], and one its build wrote [`built_input_bytes`]. (Told apart by the project's
+/// files, not by their names: a file of the project named as the cache's are is the project's.)
+pub(crate) fn input_bytes(project: &Project, path: &Path) -> u64 {
+    let theirs = project
+        .assets
+        .values()
+        .any(|asset| Path::new(&asset.path) == path || asset.media_file().as_ref() == path);
+    if theirs {
+        max_input_bytes()
+    } else {
+        built_input_bytes(project)
+    }
+}
 pub(crate) const START_DTS: i64 = 8_100_000;
 const MAX_CELLS: usize = 255;
 
@@ -61,10 +108,11 @@ pub(crate) enum SoundBytes {
 static NO_BYTES: Vec<u8> = Vec::new();
 
 impl SoundBytes {
-    fn open(path: &Path, kind: DiscKind) -> Result<Self, DvdError> {
+    /// M6.1701: of a Blu-ray Disc, read a part at a time, of at most `room` bytes ([`input_bytes`]).
+    fn open(path: &Path, (kind, room): (DiscKind, u64)) -> Result<Self, DvdError> {
         match kind {
             DiscKind::Dvd => Self::read(path),
-            DiscKind::BluRay => open_path(path).map(Self::File),
+            DiscKind::BluRay => open_path(path, room).map(Self::File),
         }
     }
 
@@ -290,7 +338,8 @@ pub(crate) fn load_title_breaking(
     standard: VideoStandard,
     (prepared, at): (&PreparedTitle, Option<u64>),
 ) -> Result<LoadedTitle, DvdError> {
-    let (video, video_data) = load_video(&prepared.video_path)?;
+    let video_path = &prepared.video_path;
+    let (video, video_data) = load_video(video_path, input_bytes(project, video_path))?;
 
     validate_video(&video, standard)?;
     let first_pts = first_pts(&video)?;
@@ -339,7 +388,7 @@ pub(crate) fn load_title_breaking(
         first_pts,
         &prepared.audio_tracks,
         disc_language,
-        project.settings.kind,
+        project,
     )?;
     // The title is as long as its video: sound that goes on past the last picture (a longer file, a clip moved
     // along its track) is left off, so no cell ends in sound without pictures, and so are subtitles (M6.806).
@@ -365,7 +414,7 @@ pub(crate) fn load_title_breaking(
             path,
             first_pts + prepared.soundtrack_delay,
             disc_language,
-            project.settings.kind,
+            project,
         )?);
     }
     if let Some(end) = end {
@@ -409,7 +458,7 @@ pub(crate) fn load_title_without_video(
         first_pts,
         &prepared.audio_tracks,
         disc_language,
-        project.settings.kind,
+        project,
     )?;
     if audio.is_empty()
         && let Some(path) = &prepared.transcoded_audio
@@ -418,7 +467,7 @@ pub(crate) fn load_title_without_video(
             path,
             first_pts + prepared.soundtrack_delay,
             disc_language,
-            project.settings.kind,
+            project,
         )?);
     }
     Ok(LoadedTitle {
@@ -829,23 +878,13 @@ pub(crate) fn channels_u8<T: TryInto<u8>>(value: T) -> Result<u8, DvdError> {
 }
 
 /// The video elementary stream at `path`, parsed as it is read and then read again from the file as it is muxed:
-/// a title's video is never in memory whole (bounded by MAX_INPUT_BYTES, as a DVD's titles are).
+/// a title's video is never in memory whole (M6.1701: its pictures' places and times are, 56 bytes a picture: 60 MB of 10
+/// hours of NTSC). Of at most `room` bytes ([`input_bytes`]; [`MAX_INPUT_BYTES`] for a file of the project's own).
 pub(crate) fn load_video(
     path: &Path,
+    room: u64,
 ) -> Result<(VideoStream, Box<dyn VideoBytes + Send + Sync>), DvdError> {
-    let metadata = fs::metadata(path).map_err(|err| crate::io_error(path, err))?;
-    if !metadata.is_file() {
-        return Err(DvdError::Invalid(format!(
-            "asset is not a file: {}",
-            path.display()
-        )));
-    }
-    if metadata.len() > MAX_INPUT_BYTES {
-        return Err(DvdError::Unsupported(format!(
-            "asset larger than 8 GiB: {}",
-            path.display()
-        )));
-    }
+    check_path(path, room)?;
     let file = fs::File::open(path).map_err(|err| crate::io_error(path, err))?;
     let video = parse_video_reader(std::io::BufReader::new(file), START_DTS)
         .map_err(|err| DvdError::Invalid(format!("video parse error: {err}")))?;
@@ -853,20 +892,20 @@ pub(crate) fn load_video(
     Ok((video, Box::new(bytes.rest())))
 }
 
-/// Opens an input file (bounded by MAX_INPUT_BYTES) to read it a part at a time.
-fn open_path(path: &Path) -> Result<FileBytes, DvdError> {
-    check_path(path)?;
+/// Opens an input file of at most `room` bytes ([`input_bytes`]) to read it a part at a time.
+fn open_path(path: &Path, room: u64) -> Result<FileBytes, DvdError> {
+    check_path(path, room)?;
     FileBytes::open(path).map_err(|err| crate::io_error(path, err))
 }
 
-/// Read a whole input file (bounded by MAX_INPUT_BYTES).
+/// Read a whole input file (bounded by [`MAX_INPUT_BYTES`]: M6.1701, whoever's it is, as it is read into memory whole).
 fn read_path(path: &Path) -> Result<Vec<u8>, DvdError> {
-    check_path(path)?;
+    check_path(path, max_input_bytes())?;
     fs::read(path).map_err(|err| crate::io_error(path, err))
 }
 
-/// An input file is a file of at most MAX_INPUT_BYTES.
-fn check_path(path: &Path) -> Result<(), DvdError> {
+/// An input file is a file of at most `room` bytes.
+fn check_path(path: &Path, room: u64) -> Result<(), DvdError> {
     let metadata = fs::metadata(path).map_err(|err| crate::io_error(path, err))?;
 
     if !metadata.is_file() {
@@ -875,13 +914,24 @@ fn check_path(path: &Path) -> Result<(), DvdError> {
             path.display()
         )));
     }
-    if metadata.len() > MAX_INPUT_BYTES {
-        return Err(DvdError::Unsupported(format!(
-            "asset larger than 8 GiB: {}",
-            path.display()
-        )));
+    if metadata.len() > room {
+        return Err(DvdError::Unsupported(too_large(path, room)));
     }
     Ok(())
+}
+
+/// M6.1701: what is said of the file at `path`, larger than `room` bytes: of a file of the project's own as before ("asset
+/// larger than 8 GiB"), of one the build wrote how large it may be.
+fn too_large(path: &Path, room: u64) -> String {
+    if room <= max_input_bytes() {
+        return format!("asset larger than 8 GiB: {}", path.display());
+    }
+    // `as`: bytes of a disc.
+    let gib = room as f64 / f64::from(1_u32 << 30);
+    format!(
+        "a file the build made is larger than {gib:.2} GiB ({room} bytes): {}",
+        path.display()
+    )
 }
 
 /// The fastest MPEG-1 video a DVD carries, bit/s.
@@ -1169,8 +1219,10 @@ fn load_audio(
     first_pts: i64,
     prepared: &[PreparedAudio],
     disc_language: Option<[u8; 2]>,
-    kind: DiscKind,
+    project: &Project,
 ) -> Result<Vec<LoadedAudio>, DvdError> {
+    let kind = project.settings.kind;
+    let reading = |path: &Path| (kind, input_bytes(project, path));
     if timeline.audio.len() != prepared.len() {
         return Err(DvdError::Invalid(
             "prepared audio track count mismatch".to_string(),
@@ -1191,7 +1243,7 @@ fn load_audio(
                     PreparedAudio::DelayedAc3 { delay, .. } => *delay,
                     _ => 0,
                 };
-                let data = SoundBytes::open(path, kind)?;
+                let data = SoundBytes::open(path, reading(path))?;
                 let stream = parse_ac3_from(data.bytes(), first_pts + delay)
                     .map_err(|err| DvdError::Invalid(format!("AC-3 parse error: {err}")))?;
                 validate_ac3(&stream)?;
@@ -1206,7 +1258,7 @@ fn load_audio(
                     PreparedAudio::DelayedDts { delay, .. } => *delay,
                     _ => 0,
                 };
-                let data = SoundBytes::open(path, kind)?;
+                let data = SoundBytes::open(path, reading(path))?;
                 let stream = disccraft_psmux::es::parse_dts_from(data.bytes(), first_pts + delay)
                     .map_err(|err| DvdError::Invalid(format!("DTS parse error: {err}")))?;
                 validate_dts(&stream)?;
@@ -1218,7 +1270,7 @@ fn load_audio(
             }
             PreparedAudio::Wav(path) => {
                 // A Blu-ray's LPCM is also 192 kHz and more than 6.144 Mbit/s (M6.347).
-                let (stream, samples) = load_wav(path, kind, true)?
+                let (stream, samples) = load_wav(path, reading(path), true)?
                     .map_err(|err| DvdError::Invalid(format!("WAV parse error: {err}")))?;
                 validate_lpcm(&stream)?;
                 LoadedAudio::Lpcm {
@@ -1260,28 +1312,31 @@ fn load_audio(
 /// that a Blu-ray alone takes too).
 fn load_wav(
     path: &Path,
-    kind: DiscKind,
+    (kind, room): (DiscKind, u64),
     its_own: bool,
 ) -> Result<Result<(LpcmStream, Option<WavSamples>), EsError>, DvdError> {
     Ok(match kind {
         DiscKind::Dvd => parse_wav(&read_path(path)?).map(|stream| (stream, None)),
-        DiscKind::BluRay => open_wav(open_path(path)?, its_own)
+        DiscKind::BluRay => open_wav(open_path(path, room)?, its_own)
             .map(|(stream, samples)| (stream, Some(samples.rest()))),
     })
 }
 
-/// A transcoded soundtrack: AC-3 (`.ac3`, as the build makes them) or LPCM from a WAV, in `language`, for a disc of `kind`.
+/// A transcoded soundtrack: AC-3 (`.ac3`, as the build makes them) or LPCM from a WAV, in `language`, for a disc of
+/// `project`.
 pub(crate) fn load_soundtrack(
     path: &Path,
     first_pts: i64,
     language: Option<[u8; 2]>,
-    kind: DiscKind,
+    project: &Project,
 ) -> Result<LoadedAudio, DvdError> {
+    let kind = project.settings.kind;
+    let reading = (kind, input_bytes(project, path));
     let ac3 = path
         .extension()
         .is_some_and(|ext| ext.eq_ignore_ascii_case("ac3"));
     if ac3 {
-        let data = SoundBytes::open(path, kind)?;
+        let data = SoundBytes::open(path, reading)?;
         let stream = parse_ac3_from(data.bytes(), first_pts)
             .map_err(|err| DvdError::Invalid(format!("transcoded audio: {err}")))?;
         validate_ac3(&stream)?;
@@ -1291,7 +1346,7 @@ pub(crate) fn load_soundtrack(
             language,
         })
     } else {
-        let (stream, samples) = load_wav(path, kind, false)?
+        let (stream, samples) = load_wav(path, reading, false)?
             .map_err(|err| DvdError::Invalid(format!("transcoded audio: {err}")))?;
         validate_lpcm(&stream)?;
         Ok(LoadedAudio::Lpcm {
@@ -1945,7 +2000,7 @@ mod audio_end_tests {
         std::fs::write(&path, &wav)?;
 
         let load = |kind| {
-            let (stream, samples) = load_wav(&path, kind, true)??;
+            let (stream, samples) = load_wav(&path, (kind, super::MAX_INPUT_BYTES), true)??;
             let mut audio = LoadedAudio::Lpcm {
                 stream,
                 samples,
@@ -1987,7 +2042,7 @@ mod audio_end_tests {
         let mut wav = b"RIFF\x24\xEE\x02\0WAVEfmt \x10\0\0\0\x01\0\x02\0\x80\xBB\0\0\0\xEE\x02\0\x04\0\x10\0data\0\xEE\x02\0".to_vec();
         wav.extend_from_slice(&samples);
         std::fs::write(&path, &wav)?;
-        let (stream, samples) = load_wav(&path, DiscKind::Dvd, true)??;
+        let (stream, samples) = load_wav(&path, (DiscKind::Dvd, super::MAX_INPUT_BYTES), true)??;
         let mut lpcm = LoadedAudio::Lpcm {
             stream,
             samples,
@@ -2132,5 +2187,42 @@ mod color_tests {
         assert_eq!(palette.get(4).copied(), entry([255, 0, 0]));
         assert_eq!(palette.get(6).copied(), entry([0, 0, 255]));
         assert_eq!(spu_look(&set, 1), ([0, 4, 5, 6], [0, 7, 0, 15]));
+    }
+}
+
+#[cfg(test)]
+mod room_tests {
+    use super::{MAX_INPUT_BYTES, input_bytes};
+    use disccraft_project::{Capacity, Project};
+    use std::path::Path;
+
+    /// M6.1701: a file a build of a project wrote in its cache may be as large as twice the disc, of no larger a disc than
+    /// BDXL's 128 GB (whatever capacity a project says), and no smaller than 8 GiB; a file of the project's own 8 GiB, also
+    /// one named as the cache's are.
+    #[test]
+    fn a_file_the_build_wrote_may_be_twice_the_disc() -> Result<(), Box<dyn std::error::Error>> {
+        let mut project = Project::default();
+        let theirs = std::path::absolute(Path::new("cache").join("0123456789abcdef.joined.m2v"))?;
+        let _ = project.add_asset(&theirs)?;
+        let built = std::path::absolute(Path::new("cache").join("fedcba9876543210.joined.m2v"))?;
+        for (capacity, bytes) in [
+            (Capacity::Dvd5, 9_400_000_000),
+            (Capacity::Dvd9, 17_080_000_000),
+            (Capacity::Bd25, 50_050_629_632),
+            (Capacity::Bd50, 100_101_259_264),
+            (Capacity::Bd100, 200_206_712_832),
+            (Capacity::Bd128, 256_003_538_944),
+            (Capacity::Custom { bytes: u64::MAX }, 256_003_538_944),
+            (Capacity::Custom { bytes: 1_000_000 }, MAX_INPUT_BYTES),
+        ] {
+            project.settings.capacity = capacity;
+            assert_eq!(input_bytes(&project, &built), bytes, "{capacity:?}");
+            assert_eq!(
+                input_bytes(&project, &theirs),
+                MAX_INPUT_BYTES,
+                "{capacity:?}"
+            );
+        }
+        Ok(())
     }
 }

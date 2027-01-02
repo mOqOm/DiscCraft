@@ -333,6 +333,9 @@ impl DiscCraftApp {
             response.disabled_tip(tl!(
                 "Transcode Now or Render is running: wait for it, or stop it in the Progress panel"
             ))
+        } else if !ready && !self.disc.drives.system_writes() {
+            // M6.1797: no recorders on Linux and macOS yet.
+            response.disabled_tip(self.no_recorder_words())
         } else {
             response
         };
@@ -639,9 +642,11 @@ impl DiscCraftApp {
                 usage.subtitle_bytes,
                 usage.mux_bytes,
                 usage.rom_bytes,
+                usage.file_system_bytes,
             ];
+            // (M6.1694: and the file system and the navigation files.)
             let made_of = tlf!(
-                "Video and sound {streams}, menus {menus}, subtitles {subtitles}, multiplexing {mux}, ROM content {rom}",
+                "Video and sound {streams}, menus {menus}, subtitles {subtitles}, multiplexing {mux}, ROM content {rom}, file system and navigation {fs}",
                 streams = format_bytes(
                     others
                         .into_iter()
@@ -650,7 +655,8 @@ impl DiscCraftApp {
                 menus = format_bytes(usage.menu_bytes),
                 subtitles = format_bytes(usage.subtitle_bytes),
                 mux = format_bytes(usage.mux_bytes),
-                rom = format_bytes(usage.rom_bytes)
+                rom = format_bytes(usage.rom_bytes),
+                fs = format_bytes(usage.file_system_bytes)
             );
             ui.horizontal(|ui| {
                 swatch(ui, USED_COLOR);

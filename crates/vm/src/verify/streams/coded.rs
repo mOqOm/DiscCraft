@@ -12,6 +12,11 @@ use std::ops::Range;
 const NEAR: f64 = 1e-6;
 /// A millisecond (90 kHz).
 const LITTLE: f64 = 90.0;
+/// M6.1734: how far (90 kHz) the times the bits of a picture come at may be from those the model of the buffer works out of
+/// a stream's messages, for its encoder's rounding: a tick of the clock its first delays are said in (other encoders',
+/// cameras' and broadcasters' H.264 are a tick off). A build that puts a recording on a disc as it is goes by the same
+/// ([`super::H264Messages`]).
+const ROUNDED: f64 = 1.0;
 
 impl Avc {
     /// Each run of pictures whose parameter sets have HRD parameters.
@@ -88,21 +93,17 @@ impl Avc {
             }
         }
         let held = buffer.held(&removed);
-        let over = (held.iter().zip(&buffer.came).enumerate())
-            .filter(|(_, (held, came))| **held > came.size as f64 + 1.0)
+        let sizes = buffer.sizes(&removed);
+        let over = (held.iter().zip(&sizes).enumerate())
+            .filter(|(_, (held, size))| **held > **size as f64 + 1.0)
             .max_by(|(_, (one, _)), (_, (other, _))| one.total_cmp(other));
-        if let Some((at, (most, came))) = over {
+        if let Some((at, (most, size))) = over {
             found.add(
                 // (Encore CS6's discs do it too when their rate is constant.)
                 if slices { Warning } else { Error },
                 ("buffer", "overflow"),
                 || self.place(run.start + at),
-                || {
-                    format!(
-                        "the buffer of {} bits has to hold {most:.0} when it is decoded ({which})",
-                        came.size
-                    )
-                },
+                || format!("the buffer of {size} bits has to hold {most:.0} when it is decoded ({which})"),
             );
         }
         let most = held.into_iter().reduce(f64::max)?;
@@ -217,7 +218,7 @@ impl Buffer {
             bits: bits as f64,
             size: hrd.size,
         });
-        if last <= time + NEAR {
+        if last <= time + ROUNDED / 90_000.0 + NEAR {
             return wrong;
         }
         let late = (last - time) * 1e3;
@@ -240,7 +241,7 @@ impl Buffer {
         let before = self.sum.replace(sum);
         self.first = (self.first.0.min(delay), self.first.1.max(delay));
         let full = hrd.size as f64 / hrd.rate as f64 * 90_000.0;
-        if delay == 0 || f64::from(delay) > full + NEAR {
+        if delay == 0 || f64::from(delay) > full + ROUNDED + NEAR {
             let message = format!("a first delay of {delay}; the buffer fills in {full:.0}");
             return Some((Error, "delay", message));
         }
@@ -263,6 +264,41 @@ impl Buffer {
             let message = format!("the two delays of its buffering period make {sum}, others' not");
             (Error, "sum", message)
         })
+    }
+
+    /// M6.1773: how large it is just before each picture is taken out, at the times `removed`. Where the parameter sets
+    /// change (at an IDR picture, 7.4.1.2.1), a larger buffer takes effect as the first bit of the first picture of the new
+    /// one comes, a smaller one once that picture is taken out (C.1.1); till then the one before. (Each picture's own, as
+    /// it was, held more of the bits of the pictures behind it than a smaller buffer of the picture before allowed.)
+    fn sizes(&self, removed: &[f64]) -> Vec<i64> {
+        // Where the size changes: from which picture, from when, whether after that time alone, and to what.
+        let mut changes: Vec<(f64, bool, i64)> = Vec::new();
+        let mut last = None;
+        for (at, came) in self.came.iter().enumerate() {
+            let change = match last {
+                None => (f64::MIN, false, came.size),
+                Some(before) if came.size > before => (came.first, false, came.size),
+                Some(before) if came.size < before => {
+                    let taken = removed.get(at).copied().unwrap_or(f64::MAX);
+                    (taken, true, came.size)
+                }
+                Some(_) => continue,
+            };
+            changes.push(change);
+            last = Some(came.size);
+        }
+        let size = |time: &f64| {
+            let taken = changes.iter().rev().find(|(from, after, _)| {
+                if *after {
+                    *time > *from
+                } else {
+                    *time >= *from
+                }
+            });
+            taken.map_or(0, |(_, _, size)| *size)
+        };
+        let pictures = self.came.len();
+        removed.iter().take(pictures).map(size).collect()
     }
 
     /// What it holds just before each picture is taken out, at the times `removed`.

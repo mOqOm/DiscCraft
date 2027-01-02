@@ -100,6 +100,23 @@ impl Plays {
         plays.any(|(id, trim)| *id == timeline && trim.is_some())
     }
 
+    /// M6.1722: the timelines one of whose clips is the video at `path`, each once, in their order.
+    pub(crate) fn clip_timelines(&self, path: &Path) -> Vec<TimelineId> {
+        let mut timelines: Vec<TimelineId> = Vec::new();
+        for (id, trim) in self.files.get(path).into_iter().flatten() {
+            if trim.is_some() && timelines.last() != Some(id) {
+                timelines.push(*id);
+            }
+        }
+        timelines
+    }
+
+    /// M6.1717: the timelines that play the video at `path`, in a clip or a parental alternative of theirs, each once.
+    pub(crate) fn timelines(&self, path: &Path) -> std::collections::BTreeSet<TimelineId> {
+        let plays = self.files.get(path).into_iter().flatten();
+        plays.map(|(id, _)| *id).collect()
+    }
+
     /// The assets that are the file at `path`.
     pub(crate) fn assets(&self, path: &Path) -> &[AssetId] {
         self.assets.get(path).map_or(&[], Vec::as_slice)
@@ -217,6 +234,50 @@ pub(crate) fn plays_of(project: &Project) -> Option<Rc<Plays>> {
             .get_or_insert_with(|| Rc::new(Plays::of(project)));
         Some(Rc::clone(plays))
     })
+}
+
+/// M6.1722: the first asset of `project` that is the file at `path` (in the order of the assets): while it is looked at,
+/// from the assets of each file found once ([`Plays::assets`], as M6.1539's Blu-ray format of a file), else by going
+/// through them. The settings of a file's transcode (its rate, its rate mode, its quality, film, its rendering, its GOP,
+/// its field order) were each looked for so through all the assets, for each video: of 1,000 videos, some ten times a
+/// million paths compared for the keys of their transcodes.
+pub(crate) fn first_asset_of<'p>(
+    project: &'p Project,
+    path: &Path,
+) -> Option<&'p disccraft_project::Asset> {
+    match plays_of(project) {
+        Some(plays) => (plays.assets(path).first()).and_then(|asset| project.assets.get(asset)),
+        None => {
+            ASSET_WALKS.set(ASSET_WALKS.get().saturating_add(1));
+            (project.assets.values()).find(|asset| asset.media_file().as_ref() == path)
+        }
+    }
+}
+
+/// M6.1722: the assets of `project` that are the file at `path`, in their order ([`first_asset_of`]).
+pub(crate) fn assets_of(project: &Project, path: &Path) -> Vec<AssetId> {
+    match plays_of(project) {
+        Some(plays) => plays.assets(path).to_vec(),
+        None => {
+            ASSET_WALKS.set(ASSET_WALKS.get().saturating_add(1));
+            (project.assets.values())
+                .filter(|asset| asset.media_file().as_ref() == path)
+                .map(|asset| asset.id)
+                .collect()
+        }
+    }
+}
+
+thread_local! {
+    /// M6.1722: how many times this thread went through the assets of a project for those of a file ([`first_asset_of`]).
+    static ASSET_WALKS: Cell<u64> = const { Cell::new(0) };
+}
+
+/// M6.1722: how many times this thread has gone through all the assets of a project for those of one file (for tests, as
+/// [`clip_walks`]: a question about a project of many files finds the assets of each file once, not once for each file).
+#[must_use]
+pub fn asset_walks() -> u64 {
+    ASSET_WALKS.get()
 }
 
 /// M6.1414: the assets of the clips behind the first one of the titles each asset of `project` starts

@@ -1428,6 +1428,157 @@ fn a_row_copied_is_pasted_on_the_menu_in_the_menu_viewer() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// M6.1692 (Encore CS6, docs/encore-behavior.md 9.158): the buttons pasted on a menu in the Menu Viewer (the Library's
+/// default button) go, as Encore's, from the title-safe area's corner down a column a button high, past a button in the
+/// way and touching it (before: centred across, 16 px below the lowest button).
+#[test]
+fn buttons_pasted_on_a_menu_go_down_from_the_title_safe_corner() {
+    let dir = disccraft_test_support::TempDir::new("paste-spots").unwrap();
+    let state = State {
+        name: "",
+        kind: MENU,
+        set_up: |window| in_use(window, Panel::MenuViewer),
+    };
+    let (mut window, _) = window_in(dir.path(), &state);
+    let made = window.run("menu.create", json!({ "name": "Spots" }));
+    let menu = disccraft_project::MenuId(made["menu"].as_u64().unwrap());
+    let timeline = *window.app.session.project.timelines.keys().next().unwrap();
+    let paste = |window: &mut Window| {
+        window.app.select(Selection::Timeline(timeline));
+        in_use(window, Panel::Project);
+        act(window, Action::Copy);
+        window.app.select(Selection::Menu(menu));
+        in_use(window, Panel::MenuViewer);
+        act(window, Action::Paste);
+    };
+    let rects = |window: &Window| -> Vec<(u16, u16, u16, u16)> {
+        let menu = window.app.session.project.menu(menu).unwrap();
+        (menu.buttons.iter())
+            .map(|button| (button.rect.x, button.rect.y, button.rect.w, button.rect.h))
+            .collect()
+    };
+    paste(&mut window);
+    let (_, _, w, h) = *rects(&window).first().unwrap();
+    // A button in the way of the third place.
+    let _ = window.run(
+        "menu.addButton",
+        json!({ "menu": menu.0, "label": "In the way", "rect": {
+            "x": 100, "y": 48 + 2 * h + 4, "w": 20, "h": 10 } }),
+    );
+    paste(&mut window);
+    paste(&mut window);
+    let mut placed = rects(&window);
+    let _ = placed.remove(1);
+    assert_eq!(
+        placed,
+        [(72, 48, w, h), (72, 48 + h, w, h), (72, 48 + 3 * h, w, h)]
+    );
+}
+
+/// M6.1696: buttons copied in another DiscCraft after a Project panel row was copied here are what Ctrl+V pastes (they
+/// took the place of the row's name on the system's clipboard, which Copy put there), as after things chosen together
+/// (M6.1498): with the Menu Viewer in use they go on its menu, and with the Project panel in use the row is not copied.
+/// Before, the row copied here was pasted in their place: a sound was made the menu's audio (M6.1687), a timeline a button
+/// that plays it, or a copy of the timeline in the Project panel. And the text of a Ctrl+V is that paste's alone: one that
+/// no paste took (in the Timeline Viewer in use) was pasted by a later Edit ▸ Paste from the menu bar, in the place of the
+/// button copied here then.
+#[test]
+fn buttons_copied_in_another_disccraft_after_a_row_are_what_paste_makes() {
+    use crate::button_edit::{Clip, ClipButton, clipboard_text};
+    let dir = disccraft_test_support::TempDir::new("paste-other-buttons").unwrap();
+    let state = State {
+        name: "",
+        kind: MENU,
+        set_up: |window| in_use(window, Panel::MenuViewer),
+    };
+    let (mut window, _) = window_in(dir.path(), &state);
+    let Selection::Menu(menu) = window.app.selection else {
+        panic!("no menu chosen");
+    };
+    let project = &window.app.session.project;
+    let sound = (project.assets.iter())
+        .find(|(_, asset)| asset.kind == disccraft_project::AssetKind::Audio)
+        .map(|(id, _)| *id)
+        .unwrap();
+    let timeline = *project.timelines.keys().next().unwrap();
+    // What another DiscCraft put on the system's clipboard as it copied a button.
+    let mut other = Clip::default();
+    other.buttons = vec![ClipButton {
+        label: "Copied over there".to_owned(),
+        rect: disccraft_project::Rect {
+            x: 40,
+            y: 40,
+            w: 120,
+            h: 40,
+        },
+        target: disccraft_project::Link::Stop,
+        auto_activate: false,
+        button: None,
+    }];
+    let text = clipboard_text(&other).unwrap();
+    let shown = |window: &Window| window.app.session.project.menu(menu).unwrap().clone();
+    let timelines = |window: &Window| window.app.session.project.timelines.len();
+    let added = |window: &Window, before: usize| -> Vec<String> {
+        let buttons = shown(window).buttons.into_iter().skip(before);
+        buttons.map(|button| button.label).collect()
+    };
+    let key = |window: &mut Window, text: &str| {
+        let _ = window.pass(vec![egui::Event::Paste(text.to_owned())]);
+        let _ = window.settle_media();
+        let _ = window.settle();
+    };
+    let copy = |window: &mut Window, row: Selection| {
+        window.app.select(row);
+        in_use(window, Panel::Project);
+        act(window, Action::Copy);
+        assert_eq!(window.app.project_clipboard, row);
+    };
+    let mut wrong = Vec::new();
+    for row in [Selection::Asset(sound), Selection::Timeline(timeline)] {
+        copy(&mut window, row);
+        window.app.select(Selection::Menu(menu));
+        in_use(&mut window, Panel::MenuViewer);
+        let (before, count) = (shown(&window), timelines(&window));
+        key(&mut window, &text);
+        let now = shown(&window);
+        let pasted = added(&window, before.buttons.len());
+        if pasted != ["Copied over there"]
+            || now.audio != before.audio
+            || timelines(&window) != count
+        {
+            wrong.push(format!(
+                "{row:?} copied here, a button over there: pasted {pasted:?}, the audio {:?}",
+                now.audio
+            ));
+        }
+    }
+    // The Project panel in use: the timeline copied here is not copied.
+    copy(&mut window, Selection::Timeline(timeline));
+    let count = timelines(&window);
+    key(&mut window, &text);
+    if timelines(&window) != count {
+        wrong.push("in the Project panel: the timeline copied here was copied".to_owned());
+    }
+    // A Ctrl+V that no paste takes, then a button copied here and pasted from the menu bar.
+    window.app.select(Selection::Timeline(timeline));
+    in_use(&mut window, Panel::TimelineViewer);
+    key(&mut window, &text);
+    window.app.select(Selection::Menu(menu));
+    in_use(&mut window, Panel::MenuViewer);
+    window.app.select_only_button(menu, 0);
+    let own = shown(&window).buttons[0].label.clone();
+    act(&mut window, Action::Copy);
+    let before = shown(&window).buttons.len();
+    act(&mut window, Action::Paste);
+    let pasted = added(&window, before);
+    if pasted != [own.clone()] {
+        wrong.push(format!(
+            "the bar's Paste after {own:?} was copied here: pasted {pasted:?}"
+        ));
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 /// M6.1516: in the Timeline Viewer in use, the Edit menu is of what is chosen in the timeline, as in Encore CS6
 /// (docs/encore-behavior.md 9.130): with nothing chosen, Cut, Copy, Rename… and Ripple Delete are grey and their keys do
 /// nothing (Duplicate, Copy and Rename… acted on the timeline itself, and Ripple Delete took the video clip under the

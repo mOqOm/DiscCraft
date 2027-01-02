@@ -1066,6 +1066,19 @@ pub(crate) fn pressed_actions(ctx: &Context) -> Vec<Action> {
                 }
             }
             Trigger::Key(shortcut) if menu_key && shortcut.logical_key == Key::F10 => {}
+            // M6.1742: as many times as pressed (once: `consume_shortcut` takes every press).
+            Trigger::Key(shortcut) if repeats(action) => {
+                let alternate = shifted_alternate(shortcut);
+                let times = ctx.input_mut(|input| {
+                    let mut times = |shortcut: KeyboardShortcut| {
+                        crate::panel_keys::presses(input, shortcut.modifiers, shortcut.logical_key)
+                    };
+                    let first = times(shortcut);
+                    first + alternate.map_or(0, times)
+                });
+                let times = times.min(crate::panel_keys::MOST_PRESSES);
+                pressed.extend(std::iter::repeat_n(action, times));
+            }
             Trigger::Key(shortcut) => {
                 let alternate = shifted_alternate(shortcut);
                 if ctx.input_mut(|input| {
@@ -1155,6 +1168,24 @@ fn shifted_alternate(shortcut: KeyboardShortcut) -> Option<KeyboardShortcut> {
         _ => return None,
     };
     Some(KeyboardShortcut::new(shortcut.modifiers, key))
+}
+
+/// M6.1742: what goes a step further each time its key is pressed, and so runs as many times as it was pressed in a pass
+/// (presses quickly one after another, which a busy window gets in one pass): Undo and Redo, the zoom, J and L, and Bring
+/// Forward and Send Backward. Not what adds, takes away or opens something (Paste, Duplicate, Delete, a new menu, a
+/// dialog), nor what turns something on and off (Space's playback, the views): those run once, as before.
+fn repeats(action: Action) -> bool {
+    matches!(
+        action,
+        Action::Undo
+            | Action::Redo
+            | Action::ZoomIn
+            | Action::ZoomOut
+            | Action::PlayFaster
+            | Action::PlaySlower
+            | Action::BringForward
+            | Action::SendBackward
+    )
 }
 
 /// Cut, Copy and Paste, which arrive as clipboard events rather than key presses (and Ripple Delete: Windows makes

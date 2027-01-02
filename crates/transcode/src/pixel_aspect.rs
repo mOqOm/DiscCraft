@@ -99,7 +99,24 @@ pub fn pixel_aspect(input: &Path) -> Result<(u32, u32), TranscodeError> {
 #[must_use]
 pub fn drew_others_with_its_pixels(input: &Path) -> bool {
     // (M6.1674: its pixels first: that its pictures change is looked for through all of its key pictures.)
-    pixel_aspect(input).is_ok_and(|par| par.0 != par.1) && !crate::other_kinds(input).is_empty()
+    remembered_pixel_aspect(input).is_some_and(|par| par.0 != par.1)
+        && !crate::other_kinds(input).is_empty()
+}
+
+/// M6.1722: [`pixel_aspect`] of `input`, remembered with the file ([`crate::media_cache::fact`]). The keys of a Blu-ray's
+/// encodes ask it of each video ([`drew_others_with_its_pixels`]), and each time it opened the file, once the files were
+/// more than the program keeps open: of the window's transcode status after each edit, a third of the time of 300 videos of
+/// an HD Blu-ray, each in a title of its own, in a test build.
+fn remembered_pixel_aspect(input: &Path) -> Option<(u32, u32)> {
+    const FACT: &str = "pixel aspect";
+    let known = crate::media_cache::fact(FACT, input).or_else(|| {
+        let (num, den) = pixel_aspect(input).ok()?;
+        let told = format!("{num} {den}");
+        crate::media_cache::remember(FACT, input, &told);
+        Some(told)
+    })?;
+    let (num, den) = known.split_once(' ')?;
+    Some((num.parse().ok()?, den.parse().ok()?))
 }
 
 /// M6.836: whether the pictures of the video at `input` were drawn too narrow on a disc of `standard`, on a title that is
@@ -269,6 +286,24 @@ mod tests {
         still_own_aspect,
     };
     use std::path::Path;
+
+    /// M6.1722: what a video's pixels are is remembered with the file as it is (each key of a Blu-ray's encodes of it opened
+    /// it again), not of a file that does not open, and is asked again of the file that takes its place.
+    #[test]
+    fn a_videos_pixels_are_remembered_with_the_file_as_it_is() {
+        let dir = disccraft_test_support::TempDir::new("pixels-remembered").unwrap();
+        let (video, broken) = (dir.join("video.m2v"), dir.join("broken.m2v"));
+        disccraft_test_support::made::video(&video).unwrap();
+        std::fs::write(&broken, b"not a video").unwrap();
+        let known = |path: &Path| crate::media_cache::fact("pixel aspect", path);
+        let asked = [&video, &broken].map(|path| super::drew_others_with_its_pixels(path));
+        let kept = [&video, &broken].map(|path| known(path).is_some());
+        std::fs::write(&video, b"another file in its place").unwrap();
+        assert_eq!(
+            (asked, kept, known(&video)),
+            ([false, false], [true, false], None)
+        );
+    }
 
     /// M6.1297: Encore CS6's Interpret Footage names stills' pixels by what the file states (PNG `pHYs`, PSD resource
     /// 1064), between bounds open at both ends, and those of a DVD frame's size that it would name square as standard

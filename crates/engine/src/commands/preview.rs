@@ -52,6 +52,9 @@ pub(crate) struct Preview {
     project: Option<Box<Project>>,
     /// プロジェクトから開いたとき、ビルドがディスクに入れないもの。
     left_off: Vec<disccraft_build::LeftOff>,
+    /// M6.1746: whether the Title key of the Blu-ray that the project makes goes nowhere
+    /// ([`disccraft_build::top_menu_goes_nowhere`]).
+    title_key_goes_nowhere: bool,
     /// M6.1538: the menu's play, in a preview of the project (not of a built disc).
     menu_play: Option<MenuPlay>,
     /// M6.1680: the preview of a built DVD, whose MENU key in a menu does what the disc's navigation does (the root menu
@@ -478,6 +481,7 @@ impl Default for Preview {
             bd: None,
             project: None,
             left_off: Vec::new(),
+            title_key_goes_nowhere: false,
             menu_play: None,
             disc_menu_key: false,
         }
@@ -644,7 +648,10 @@ impl Preview {
             .filter(|op| vm.prohibits(op.uop()))
             .collect();
         if self.bluray {
-            return disccraft_build::prohibited_by(disccraft_build::uo_mask(&[&ops]));
+            // M6.1744: a disc whose Top Menu key goes nowhere masks the key.
+            let nowhere = *vm.location() != Location::Stopped && self.title_key_goes_nowhere;
+            let key: &[UserOp] = if nowhere { &[UserOp::TitleMenu] } else { &[] };
+            return disccraft_build::prohibited_by(disccraft_build::uo_mask(&[&ops, key]));
         }
         ops
     }
@@ -723,13 +730,15 @@ impl Preview {
     /// M6.1002: `1`〜`9` は出ているメニュー（ポップアップも）のその番号のボタンを選んで決定する（Encore のプレビューの
     /// 数字のキー。プレーヤーのリモコンの数字と同じ）。メニューが出ていない、その番号のボタンがないときは何もしない。
     pub(crate) fn press(&mut self, key: &str) -> Result<(), String> {
-        // M6.1659: the chapter keys the disc prohibits do nothing (before, they went there).
-        let chapter_key = match key {
+        // M6.1659: the chapter keys the disc prohibits do nothing (before, they went there); M6.1744: and the Title key,
+        // which goes nowhere on some Blu-rays.
+        let operation = match key {
+            "title" => Some(UserOp::TitleMenu),
             "next" => Some(UserOp::NextChapter),
             "previous" => Some(UserOp::PreviousChapter),
             _ => None,
         };
-        if chapter_key.is_some_and(|op| self.prohibits(op)) {
+        if operation.is_some_and(|op| self.prohibits(op)) {
             return Ok(());
         }
         if let Some(bd) = self.bd.as_mut() {
@@ -1396,6 +1405,9 @@ fn run_open(session: &mut Session, params: &Value) -> CommandResult {
             session.preview.open_model(model, start, parental)?;
             session.preview.set_country(country);
             session.preview.set_bluray(&project);
+            // (Of the project as the build has it: a playlist of an empty chapter playlist alone is there.)
+            session.preview.title_key_goes_nowhere =
+                disccraft_build::top_menu_goes_nowhere(&session.project.with_faults_as_built());
             session.preview.set_project(project, left_off);
             session.preview.follow_menus();
         }
@@ -2998,6 +3010,173 @@ mod tests {
             }
             assert_eq!(at, [Some(1), Some(2), None], "{from}");
         }
+        Ok(())
+    }
+
+    /// M6.1744: the Title key of a Blu-ray without a menu whose Title button names nothing does nothing, in a project's
+    /// preview as in its disc's, and the state says it is prohibited. Before, the disc played its first title again from
+    /// the start. A Title button that names the first title still plays it.
+    #[test]
+    fn a_blurays_title_key_without_a_place_to_go_does_nothing() -> Result<(), Box<dyn Error>> {
+        use disccraft_project::{DiscKind, Link, Tick, UserOp};
+        let videos = disccraft_test_support::TempDir::new("no-top-menu-video")?;
+        let video = videos.join("video.m2v");
+        disccraft_test_support::made::video(&video)?;
+        let dir = disccraft_test_support::TempDir::new("no-top-menu")?;
+        let mut session = Session::new();
+        let p = &mut session.project;
+        p.settings.kind = DiscKind::BluRay;
+        let asset = p.add_asset(&video)?;
+        let timeline = p.add_timeline(asset, None)?;
+        p.add_chapter(timeline, Tick(3 * 254_016_000_000), None)?;
+        p.settings.first_play = Link::Timeline {
+            id: timeline,
+            chapter: 1,
+        };
+        let empty = p.add_playlist(None)?;
+        let whole = Link::Timeline {
+            id: timeline,
+            chapter: 0,
+        };
+        let cases = [
+            (Link::NotSet, true),
+            // Nothing in it, so no title of the disc.
+            (Link::Playlist { id: empty }, true),
+            (Link::Playlist { id: 99 }, true),
+            (Link::Slideshow { id: 99 }, true),
+            (whole, false),
+        ];
+        for (index, (title_remote, nowhere)) in cases.into_iter().enumerate() {
+            session.project.settings.title_remote = title_remote;
+            for (from, open) in project_and_disc(&session, &dir.join(format!("disc{index}")))? {
+                let before = session.execute("preview.open", &open)?;
+                let prohibited = before.get("prohibited").and_then(Value::as_array);
+                let named = prohibited
+                    .is_some_and(|names| names.contains(&json!(UserOp::TitleMenu.name())));
+                assert_eq!(named, nowhere, "{index} {from}: {before}");
+                let after = session.execute("preview.key", &json!({ "key": "title" }))?;
+                let chapter = |state: &Value| state.pointer("/location/title/chapter").cloned();
+                assert_eq!(chapter(&before), Some(json!(2)), "{index} {from}");
+                let expected = if nowhere { 2 } else { 1 };
+                assert_eq!(chapter(&after), Some(json!(expected)), "{index} {from}");
+            }
+        }
+        Ok(())
+    }
+
+    /// M6.1746: a Blu-ray's links to a chapter playlist without an entry and to a playlist without an item, which make no
+    /// title of the disc, go in the project's preview where they go on the disc: the Title key to the first menu (or
+    /// nowhere), a button nowhere, and from the first play and an end action the disc stops; a playlist plays its other items.
+    /// Before, a project with a chapter playlist without an entry did not open, and the Title key to an empty playlist
+    /// stopped. A Title button that is not set goes to the first menu, on a DVD too.
+    #[test]
+    fn a_link_to_an_empty_list_goes_where_the_disc_does() -> Result<(), Box<dyn Error>> {
+        use disccraft_project::{DiscKind, Link, PlaylistItem, Tick};
+        let videos = disccraft_test_support::TempDir::new("empty-lists-video")?;
+        let video = videos.join("video.m2v");
+        disccraft_test_support::made::video(&video)?;
+        let dir = disccraft_test_support::TempDir::new("empty-lists")?;
+        let menu = |button: u64, pgcn: u64| json!({ "menu": { "button": button, "pgcn": pgcn } });
+        let title =
+            |title: u64, chapter: u64| json!({ "title": { "title": title, "chapter": chapter } });
+        let mut wrong = Vec::new();
+        for (kind, with_menus) in [
+            (DiscKind::BluRay, false),
+            (DiscKind::BluRay, true),
+            (DiscKind::Dvd, true),
+        ] {
+            let blu_ray = kind == DiscKind::BluRay;
+            let mut project = disccraft_project::Project::default();
+            let p = &mut project;
+            p.settings.kind = kind;
+            let asset = p.add_asset(&video)?;
+            let film = p.add_timeline(asset, None)?;
+            p.add_chapter(film, Tick(3 * 254_016_000_000), None)?;
+            let other = p.add_timeline(asset, None)?;
+            let play = |id, chapter| Link::Timeline { id, chapter };
+            p.settings.first_play = play(film, 1);
+            let mut second = None;
+            if with_menus {
+                for name in ["First", "Second"] {
+                    let id = p.add_menu(Some(name.to_owned()))?;
+                    p.menus.get_mut(&id).ok_or("menu")?.buttons.clear();
+                    p.add_button(id, "Play".to_owned(), None, play(other, 0))?;
+                    second = Some(id);
+                }
+            }
+            let mut links = vec![(Link::NotSet, None)];
+            if blu_ray {
+                let entries = p.add_chapter_playlist(film, None)?;
+                let nothing = PlaylistItem::ChapterPlaylist(entries);
+                links.push((Link::chapter_playlist(entries), None));
+                for (items, goes) in [
+                    (vec![], None),
+                    (vec![nothing], Some(title(2, 1))),
+                    (
+                        vec![nothing, PlaylistItem::Timeline(other)],
+                        Some(title(2, 1)),
+                    ),
+                ] {
+                    let id = p.add_playlist(None)?;
+                    let list = p.playlists.get_mut(&id).ok_or("playlist")?;
+                    list.items = items;
+                    list.end_action = play(other, 0);
+                    links.push((Link::Playlist { id }, goes));
+                }
+            }
+            for (number, (link, goes)) in links.into_iter().enumerate() {
+                for place in ["title", "first", "end", "button"] {
+                    // (What is not set there is another matter.)
+                    if place != "title" && link == Link::NotSet || place == "button" && !with_menus
+                    {
+                        continue;
+                    }
+                    let mut session = Session::new();
+                    session.project = project.clone();
+                    let p = &mut session.project;
+                    let (keys, nowhere): (&[&str], Value) = match (place, second) {
+                        ("title", _) => {
+                            p.settings.title_remote = link.clone();
+                            let first = if with_menus { menu(1, 1) } else { title(1, 2) };
+                            (&["title"], first)
+                        }
+                        ("button", Some(second)) => {
+                            p.add_button(second, "Empty".to_owned(), None, link.clone())?;
+                            p.settings.first_play = Link::Menu {
+                                id: second,
+                                button: None,
+                            };
+                            (&["2"], menu(2, 2))
+                        }
+                        ("end", _) => {
+                            p.timeline_mut(film).ok_or("timeline")?.end_action = link.clone();
+                            (&["finish"], json!("stopped"))
+                        }
+                        _ => {
+                            p.settings.first_play = link.clone();
+                            (&[], json!("stopped"))
+                        }
+                    };
+                    let expected = goes.clone().unwrap_or(nowhere);
+                    let out = dir.join(format!("{kind:?}{with_menus}{number}{place}"));
+                    for (from, open) in project_and_disc(&session, &out)? {
+                        let mut state = session.execute("preview.open", &open);
+                        for key in keys {
+                            if state.is_ok() {
+                                state = session.execute("preview.key", &json!({ "key": key }));
+                            }
+                        }
+                        let at = state.map(|state| state.get("location").cloned());
+                        if at != Ok(Some(expected.clone())) {
+                            wrong.push(format!(
+                                "{kind:?}, menus {with_menus}, {link:?}, {place}, {from}: {at:?}, not {expected}"
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
         Ok(())
     }
 

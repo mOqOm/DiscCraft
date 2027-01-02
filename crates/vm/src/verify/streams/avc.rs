@@ -33,8 +33,8 @@ fn kinds(kinds: u8) -> String {
     names.collect::<Vec<_>>().join(", ")
 }
 
-/// A level's limits (Table A-1): macroblocks a second, of a frame and of the frames kept, the factors of the rate and the
-/// buffer, and the least compression.
+/// A level's limits (Table A-1): macroblocks a second, of a frame and of the frames kept, the factors of the rate (M6.1767:
+/// the multiplexer's, [`disccraft_m2tsmux::avc_max_bit_rate`]) and the buffer, and the least compression.
 struct Level {
     speed: f64,
     frame: u32,
@@ -45,32 +45,33 @@ struct Level {
 }
 
 fn level(number: u32) -> Option<Level> {
-    let (speed, frame, kept, rate, buffer, compression) = match number {
-        30 => (40_500, 1_620, 8_100, 10_000, 10_000, 2),
-        31 => (108_000, 3_600, 18_000, 14_000, 14_000, 4),
-        32 => (216_000, 5_120, 20_480, 20_000, 20_000, 4),
-        40 => (245_760, 8_192, 32_768, 20_000, 25_000, 4),
-        41 => (245_760, 8_192, 32_768, 50_000, 62_500, 2),
-        42 => (522_240, 8_704, 34_816, 50_000, 62_500, 2),
+    let (speed, frame, kept, buffer, compression) = match number {
+        30 => (40_500, 1_620, 8_100, 10_000, 2),
+        31 => (108_000, 3_600, 18_000, 14_000, 4),
+        32 => (216_000, 5_120, 20_480, 20_000, 4),
+        40 => (245_760, 8_192, 32_768, 25_000, 4),
+        41 => (245_760, 8_192, 32_768, 62_500, 2),
+        42 => (522_240, 8_704, 34_816, 62_500, 2),
         _ => return None,
     };
     Some(Level {
         speed: f64::from(speed),
         frame,
         kept,
-        rate,
+        rate: i64::try_from(disccraft_m2tsmux::avc_max_bit_rate(number)?).ok()?,
         buffer,
         compression: f64::from(compression),
     })
 }
 
-/// The factors of the rate and the buffer for the NAL units and for the slices alone (Table A-2, A.3.1).
+/// The factors of the rate and the buffer for the NAL units and for the slices alone (Table A-2, A.3.1; M6.1767: the
+/// multiplexer's, [`disccraft_m2tsmux::avc_rate_factors`]).
 fn factors(sps: &Sps) -> (i64, i64) {
-    if sps.profile == 100 {
-        (1_500, 1_250)
-    } else {
-        (1_200, 1_000)
-    }
+    let (all, slices) = disccraft_m2tsmux::avc_rate_factors(sps.profile);
+    (
+        i64::try_from(all).unwrap_or(i64::MAX),
+        i64::try_from(slices).unwrap_or(i64::MAX),
+    )
 }
 
 /// How many frames a decoder of the level of `sps` keeps (`MaxDpbFrames`).
@@ -79,16 +80,17 @@ pub(super) fn frames_allowed(sps: &Sps) -> u32 {
     level(sps.level).map_or(16, |level| (level.kept / frame).min(16))
 }
 
-/// The buffers of the decoder of video with `sps` (H.222.0 2.14.3.1).
+/// The buffers of the decoder of video with `sps` (H.222.0 2.14.3.1). M6.1767: the transport buffer empties at the rate
+/// the multiplexer sends the video by ([`disccraft_m2tsmux::avc_transport_rate`]).
 pub(super) fn sizes(sps: &Sps) -> Option<Sizes> {
     let level = level(sps.level)?;
     let highest = 1_200 * level.rate;
-    let (rate, buffer) = match &sps.nal_hrd {
-        Some(hrd) => (hrd.rate, hrd.size),
-        None => (factors(sps).0 * level.rate, 1_200 * level.buffer),
+    let buffer = match &sps.nal_hrd {
+        Some(hrd) => hrd.size,
+        None => 1_200 * level.buffer,
     };
     Some(Sizes {
-        transport_rate: rate * 12 / 10,
+        transport_rate: sps.transport_rate?,
         rate: highest,
         multiplex: highest / 250 + highest / 750 + (1_200 * level.buffer - buffer).max(0),
         elementary: buffer,

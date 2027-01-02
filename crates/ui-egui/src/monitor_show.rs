@@ -33,7 +33,7 @@ fn playhead_key(id: u64) -> egui::Id {
 }
 
 /// The slide on screen at `now` among `places`.
-fn slide_showing(places: &[SlidePlace], now: f64) -> Option<usize> {
+pub(crate) fn slide_showing(places: &[SlidePlace], now: f64) -> Option<usize> {
     let starts: Vec<f64> = places.iter().map(|place| place.start).collect();
     crate::monitor::chapter_number(&starts, now)
         .checked_sub(1)
@@ -350,13 +350,15 @@ impl DiscCraftApp {
     }
 
     /// Slide `index` of show `id` was clicked in the slideshow viewer: the Monitor goes to where the transition into it
-    /// ends, as Encore's does (M6.1437: and a playback goes on from there).
+    /// ends, as Encore's does (M6.1437: and a playback goes on from there; M6.1740: however near that is to where it
+    /// played, as for a slide moved).
     pub(crate) fn go_to_slide(&mut self, ctx: &egui::Context, id: u64, index: usize) {
         let place = self
             .viewed_show(id)
             .and_then(|(_, places)| places.get(index).copied());
         if let Some(place) = place {
             self.set_monitor_playhead(ctx, OnMonitor::Show(id), place.alone);
+            self.note_playhead_put(OnMonitor::Show(id));
         }
     }
 
@@ -586,6 +588,103 @@ mod tests {
         assert!(near(at(&window, show), 0.0), "{}", at(&window, show));
     }
 
+    /// M6.1749, as Encore CS6's Monitor (docs/encore-behavior.md 9.162): → and Page Down go to the next slide, ← and Page Up
+    /// to the one before, End to the last one, each where the transition into it ends (as a click on it); nowhere from the
+    /// last forward and the first back; from the slide at the playhead, past the show's end from the one chosen. Home goes
+    /// to the start. Step Forward steps past the end; with Alt the playhead stays, and the show stops playing. (The arrows
+    /// stepped a frame, End went to the end, Page Up and Page Down to the slides' first frames and the end, Step Forward
+    /// stopped at the end, and with Alt stepped a frame.)
+    #[test]
+    fn the_keys_go_from_slide_to_slide() {
+        use egui::Key;
+        let dir = disccraft_test_support::TempDir::new("monitor-show-keys").unwrap();
+        let (mut window, show) = show_of_three(dir.path(), 6, 2.0);
+        let on = OnMonitor::Show(show);
+        let ctx = window.ctx.clone();
+        window.ctx.enable_accesskit();
+        window.app.show_panel(Panel::Monitor);
+        let _ = window.settle();
+        let frame = 1001.0 / 30_000.0;
+        let frames = |window: &Window| (at(window, show) / frame).round();
+        let key = |window: &mut Window, key: Key| {
+            let _ = window.press(key, egui::Modifiers::NONE);
+            frames(window)
+        };
+        let put = |window: &mut Window, frames: f64| {
+            window.app.set_monitor_playhead(&ctx, on, frames * frame);
+            let _ = window.settle();
+        };
+        // The second slide alone from 7;00 (210), the third from 13;00 (390).
+        let walk = [
+            Key::ArrowRight,
+            Key::ArrowRight,
+            Key::ArrowRight,
+            Key::Home,
+            Key::End,
+            Key::ArrowLeft,
+            Key::PageDown,
+            Key::PageDown,
+            Key::PageUp,
+            Key::ArrowLeft,
+            Key::ArrowLeft,
+        ]
+        .map(|pressed| key(&mut window, pressed));
+        assert_eq!(
+            walk,
+            [
+                210.0, 390.0, 390.0, 0.0, 390.0, 210.0, 390.0, 390.0, 210.0, 0.0, 0.0
+            ]
+        );
+        assert_eq!(window.app.slide_focus, Some((show, 0)));
+        // From inside the slides (5;00, 7;15, 15;00) and past the end (20;00), after the slide chosen by the key before.
+        let from = |window: &mut Window, place: f64, pressed: Key| {
+            put(window, place);
+            key(window, pressed)
+        };
+        let went = [
+            from(&mut window, 150.0, Key::ArrowRight),
+            from(&mut window, 150.0, Key::ArrowLeft),
+            from(&mut window, 225.0, Key::ArrowLeft),
+            from(&mut window, 450.0, Key::ArrowRight),
+            from(&mut window, 450.0, Key::End),
+            from(&mut window, 600.0, Key::PageUp),
+            from(&mut window, 600.0, Key::ArrowRight),
+            from(&mut window, 600.0, Key::PageDown),
+            from(&mut window, 600.0, Key::ArrowLeft),
+        ];
+        assert_eq!(
+            went,
+            [210.0, 150.0, 0.0, 450.0, 390.0, 210.0, 390.0, 600.0, 210.0]
+        );
+        // The Monitor's Step Forward at the end, and with Alt in the show, still and playing.
+        let click = |window: &mut Window, name: &str, keys: egui::Modifiers| {
+            let (_, node) = window
+                .told()
+                .iter()
+                .rev()
+                .find(|(_, node)| node.label() == Some(name))
+                .unwrap_or_else(|| panic!("no {name:?}"));
+            let b = node.bounds().unwrap();
+            let middle = egui::pos2(((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32);
+            let _ = window.click_with_keys(middle, keys);
+            frames(window)
+        };
+        let forward = crate::i18n::tl!("Step Forward - Hold Alt for next GOP");
+        let end = (window.app.monitor_seconds(on) / frame).round();
+        put(&mut window, end);
+        assert_eq!(
+            click(&mut window, forward, egui::Modifiers::NONE),
+            end + 1.0
+        );
+        put(&mut window, 90.0);
+        assert_eq!(click(&mut window, forward, egui::Modifiers::ALT), 90.0);
+        window.app.toggle_playback(&ctx);
+        let _ = window.pass(Vec::new());
+        assert!(window.app.is_playing());
+        let _ = click(&mut window, forward, egui::Modifiers::ALT);
+        assert!(!window.app.is_playing(), "it stops");
+    }
+
     /// M6.1424: a changed slideshow is drawn anew where it is.
     #[test]
     fn a_changed_slideshow_is_shown_as_it_is_now() {
@@ -738,6 +837,37 @@ mod tests {
         assert!(window.app.monitor_slide_subtitle(&ctx, show).is_none());
     }
 
+    /// M6.1740, as in Encore CS6's Monitor (docs/encore-behavior.md 9.105): a click on the slide that plays, just after
+    /// where its transition ends, plays on from there however near that is. (Within a quarter of a second of where it
+    /// played, the playback went on from where it played.)
+    #[test]
+    fn a_click_on_the_slide_that_plays_plays_on_from_its_start() {
+        let dir = disccraft_test_support::TempDir::new("monitor-show-clicked").unwrap();
+        let (mut window, show) = show_of_three(dir.path(), 6, 2.0);
+        let on = OnMonitor::Show(show);
+        let ctx = window.ctx.clone();
+        window.app.set_monitor_playhead(&ctx, on, 7.15);
+        window.app.toggle_playback(&ctx);
+        let _ = window.pass(Vec::new());
+        assert!(window.app.is_playing());
+        let began = window.app.playback_from();
+        assert!(
+            began.is_some_and(|began| near(began, 7.15)),
+            "from {began:?}"
+        );
+        // The second slide, alone from 7 s.
+        window.app.go_to_slide(&ctx, show, 1);
+        let put = at(&window, show);
+        assert!(near(put, 7.0), "to {put}");
+        let _ = window.pass(Vec::new());
+        assert!(window.app.is_playing());
+        let began = window.app.playback_from();
+        assert!(
+            began.is_some_and(|began| (began - put).abs() < 1e-9),
+            "it plays from {began:?}, put at {put}"
+        );
+    }
+
     /// M6.1437: edits of a show that plays, as in Encore's Monitor: slides taken away, or put back by an undo, stop it (the
     /// slide after those taken away is chosen and shown), and another order and other options go on. It played on what was
     /// there when it began, whatever was changed.
@@ -790,10 +920,14 @@ mod tests {
             "slideshow.moveSlides",
             json!({ "slideshow": show, "slides": [2], "before": 0 }),
         );
+        let went = Instant::now();
         window.app.go_to_slide(&ctx, show, 0);
         let _ = window.pass(Vec::new());
         assert!(window.app.is_playing());
-        assert!(at(&window, show) < 10.0, "{}", at(&window, show));
+        // M6.1738: from the first slide's start, as far on as the time since at the most (it was to be under 10 s, whatever
+        // the time).
+        let (here, since) = (at(&window, show), went.elapsed().as_secs_f64());
+        assert!(here < since + 0.1, "{here}, {since:.3} s after");
         let started = Instant::now();
         while window
             .app

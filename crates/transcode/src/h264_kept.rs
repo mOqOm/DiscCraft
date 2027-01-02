@@ -16,6 +16,8 @@ const SAME: i64 = 2;
 
 /// PPS NAL units' type (table 7-1).
 const PPS: u8 = 8;
+/// M6.1778: and an IDR picture's slices'.
+const IDR: u8 = 5;
 
 /// A picture a decoder keeps.
 #[derive(Debug, Clone, Copy)]
@@ -40,6 +42,8 @@ pub struct Kept {
     units: i64,
     /// The most frames it may keep.
     room: usize,
+    /// M6.1778: it goes on where the sequence parameter set changes ([`Self::through_changes`]).
+    follows: bool,
 }
 
 impl Kept {
@@ -50,6 +54,19 @@ impl Kept {
         let sps = h264_sps::parse(set.get(1..)?)?;
         let room = usize::try_from(room(set)?).ok()?;
         Self::with(sps, room)
+    }
+
+    /// M6.1778: [`Self::new`] of a recording whose sequence parameter set may change on the way, at an IDR picture
+    /// (7.4.1.2.1): the buffer goes on there with as many frames as the new one has room for. Those decoded before that
+    /// wait to be shown are kept until they are (C.2.2: at an IDR picture all are no longer referred to, and they are
+    /// taken out without being shown only where `no_output_of_prior_pics_flag` is 1 or taken to be, which is not read:
+    /// they are counted, as many as may be kept).
+    #[must_use]
+    pub fn through_changes(set: &[u8]) -> Option<Self> {
+        Some(Self {
+            follows: true,
+            ..Self::new(set)?
+        })
     }
 
     /// M6.1361: the buffer of a stream whose first access unit (Annex B) is `unit`, by the sequence parameter set in it.
@@ -68,10 +85,12 @@ impl Kept {
             held: Vec::new(),
             units: 0,
             room,
+            follows: false,
         })
     }
 
-    /// The most frames it may keep: what the stream says a decoder needs, no more than its level allows.
+    /// The most frames it may keep: what the stream says a decoder needs, no more than its level allows (M6.1778: what the
+    /// last sequence parameter set says, [`Self::through_changes`]).
     #[must_use]
     pub fn room(&self) -> usize {
         self.room
@@ -92,8 +111,8 @@ impl Kept {
 
     /// M6.1361: [`Self::decode`], and how many frames the buffer has then (more than [`Self::room`] too). `None` when what
     /// the unit does with them cannot be told: its slices' headers cannot be read (long-term references among them), it
-    /// has another sequence parameter set, it ends all references (`memory_management_control_operation` 5), or it is
-    /// more than a frame's two fields.
+    /// has another sequence parameter set (M6.1778: but at an IDR picture of [`Self::through_changes`]'s), it ends all
+    /// references (`memory_management_control_operation` 5), or it is more than a frame's two fields.
     pub fn held(&mut self, unit: &[u8], times: (i64, i64)) -> Option<usize> {
         let taken = self.take(unit)?;
         Some(self.held_taken(&taken, times))
@@ -104,10 +123,22 @@ impl Kept {
     /// `None` as for [`Self::held`].
     pub fn take(&mut self, unit: &[u8]) -> Option<Taken> {
         let found = nals(unit, self.sps.frame_mbs_only);
+        let idr = found.iter().any(|nal| nal.kind == IDR);
         for nal in &found {
             let bytes = unit.get(nal.start..nal.end)?;
             match nal.kind {
-                SPS if h264_sps::parse(bytes.get(1..)?)? != self.sps => return None,
+                SPS => {
+                    let sps = h264_sps::parse(bytes.get(1..)?)?;
+                    if sps != self.sps {
+                        if !self.follows || !idr {
+                            return None;
+                        }
+                        // M6.1778: (the IDR picture's slices are read by the new one.)
+                        self.room = usize::try_from(room(bytes)?).ok()?;
+                        self.references = References::cut_off(&sps)?;
+                        self.sps = sps;
+                    }
+                }
                 PPS => {
                     let pps = Pps::parse(bytes)?;
                     self.sets.retain(|known| known.id != pps.id);
@@ -253,6 +284,51 @@ mod tests {
             }
         }
         pictures.len()
+    }
+
+    /// M6.1778: a buffer that goes on through changes ([`Kept::through_changes`]) takes another sequence parameter set at an
+    /// IDR picture, with its room, and counts on those decoded before it that wait to be shown; at another picture what it
+    /// keeps cannot be told, nor at an IDR picture by one that does not go on through them (as before).
+    #[test]
+    fn another_parameter_set_is_taken_at_an_idr_picture() {
+        // (The processor's 1080i, which says its clock: level_idc 4.1, and 4.0 in the other one.)
+        let own = crate::h264_hrd::tests::FIELDS.to_vec();
+        let sps = h264_sps::parse(&own[1..]).unwrap();
+        let mut other = own.clone();
+        other[3] = 40;
+        let pps = made::pps(false, 26);
+        let frame = 3_750;
+        let picture = |kind, reference: bool, frame_num| {
+            let mut header = made::header(kind, if reference { 3 } else { 0 });
+            header.frame_num = frame_num;
+            if kind == Kind::I {
+                header.idr = true;
+                header.marking = Marking::Idr;
+            }
+            unit(&header, &sps, &pps)
+        };
+        let with = |set: &[u8], unit: Vec<u8>| [&[0, 0, 0, 1][..], set, &unit].concat();
+        let idr = |set: &[u8]| with(set, picture(Kind::I, true, 0));
+        let mut kept = Kept::through_changes(&own).unwrap();
+        let room = kept.room();
+        // An IDR picture shown two frames later, a P picture shown after the B picture decoded after it (the P picture
+        // with the same set again, which is no change).
+        assert_eq!(kept.held(&idr(&own), (0, 2 * frame)), Some(1));
+        let p = picture(Kind::P, true, 1);
+        assert_eq!(
+            kept.held(&with(&own, p.clone()), (frame, 4 * frame)),
+            Some(2)
+        );
+        let b = picture(Kind::B, false, 2);
+        assert_eq!(kept.held(&b, (2 * frame, 3 * frame)), Some(3));
+        // The other one at an IDR picture: the P picture is still to be shown.
+        assert_eq!(kept.held(&idr(&other), (3 * frame, 5 * frame)), Some(2));
+        assert_eq!(kept.room(), room);
+        // And back, at a P picture.
+        assert_eq!(kept.held(&with(&own, p), (4 * frame, 6 * frame)), None);
+        let mut first = Kept::new(&own).unwrap();
+        assert_eq!(first.held(&idr(&own), (0, frame)), Some(1));
+        assert_eq!(first.held(&idr(&other), (frame, 2 * frame)), None);
     }
 
     /// M6.1363: times at the ends of what they are counted in (a damaged file's) end no program.

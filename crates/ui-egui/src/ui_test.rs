@@ -64,6 +64,10 @@ pub(crate) fn threads_now(why: &str) -> String {
     format!("=== threads: {why}\n(told on Windows only)\n")
 }
 
+/// M6.1764: what each window of a floated panel gets in its next pass ([`Window::own_windows`]).
+pub(crate) type OwnEvents =
+    std::rc::Rc<std::cell::RefCell<std::collections::BTreeMap<egui::ViewportId, Vec<egui::Event>>>>;
+
 /// A window of DiscCraft with no project's welcome screen, in the sandbox (no program started, no disc written, no
 /// sound played, no update asked for); file dialogs are cancelled unless [`Window::answer_dialogs`] says otherwise.
 pub(crate) struct Window {
@@ -191,6 +195,22 @@ impl Window {
             .unwrap_or_else(|error| panic!("{id} {params}: {error}"))
     }
 
+    /// M6.1788: opens the media file at `path` on a thread of its own and waits until it is open (`LONGEST_WAIT` at the
+    /// most): a window that does not wait for reads puts off an edit that opens a program or a transport stream not open
+    /// yet (a timeline made of it, say) until it is, which [`Self::run`] does not wait for.
+    pub(crate) fn open(path: &std::path::Path) {
+        let started = std::time::Instant::now();
+        while !disccraft_build::media_open(path) {
+            disccraft_transcode::warm(path);
+            assert!(
+                started.elapsed() < disccraft_test_support::LONGEST_WAIT,
+                "{} not opened",
+                path.display()
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
     /// A timeline of a video whose file is not there (so of a length nobody knows), put into the project; its id.
     pub(crate) fn timeline_with_video(&mut self) -> u64 {
         let project = &mut self.app.session.project;
@@ -217,12 +237,17 @@ impl Window {
 
     /// One pass with `files` dropped on the window, then a few to settle.
     pub(crate) fn drop_files(&mut self, files: &[PathBuf]) -> &[(String, egui::Rect)] {
+        let _ = self.drop_pass(files);
+        self.settle()
+    }
+
+    /// M6.1723: the one pass with `files` dropped on the window.
+    pub(crate) fn drop_pass(&mut self, files: &[PathBuf]) -> &[(String, egui::Rect)] {
         let dropped = files
             .iter()
             .map(|path| -> egui::DroppedFileHandle { std::sync::Arc::new(Dropped(path.clone())) })
             .collect();
-        let _ = self.pass_with(|input| input.dropped_files = dropped);
-        self.settle()
+        self.pass_with(|input| input.dropped_files = dropped)
     }
 
     /// One pass of the window with the input `change` sets.
@@ -400,30 +425,60 @@ impl Window {
         &self.nodes
     }
 
-    /// The last pass's node named `name` (the last of them).
+    /// The last pass's node named `name`: the only one (M6.1795), but for those that are disabled when there is another.
     pub(crate) fn told_as(&self, name: &str) -> Option<&egui::accesskit::Node> {
-        let found = self.nodes.iter().rev();
-        found
-            .map(|(_, node)| node)
-            .find(|node| node.label() == Some(name))
+        self.only(name, |_| true).map(|(_, node)| node)
+    }
+
+    /// M6.1795: the last pass's node named `name` that is `wanted`, one that can be used before the disabled ones. Two of
+    /// them fail the test: the nodes come in no order of their own (a hash map's, which another computer's fonts, or a
+    /// busy one's moment, changes), and a test took the last, now one and now the other.
+    fn only(
+        &self,
+        name: &str,
+        wanted: impl Fn(&egui::accesskit::Node) -> bool,
+    ) -> Option<&(egui::accesskit::NodeId, egui::accesskit::Node)> {
+        let named = |disabled: bool| -> Vec<_> {
+            let nodes = self.nodes.iter().filter(|(_, node)| {
+                node.label() == Some(name) && node.is_disabled() == disabled && wanted(node)
+            });
+            nodes.collect()
+        };
+        let mut found = named(false);
+        if found.is_empty() {
+            found = named(true);
+        }
+        let told: Vec<_> = found
+            .iter()
+            .map(|(_, node)| (node.role(), node.bounds()))
+            .collect();
+        assert!(found.len() < 2, "{} named {name:?}: {told:?}", found.len());
+        found.pop()
     }
 
     /// Assistive technology asks for `action` of what is named `name`; then the window settles.
     pub(crate) fn ask(&mut self, name: &str, action: egui::accesskit::Action) {
-        let (id, _) = self
-            .nodes
-            .iter()
-            .rev()
-            .find(|(_, node)| node.label() == Some(name))
-            .unwrap_or_else(|| {
-                let names: Vec<_> = self
-                    .nodes
-                    .iter()
-                    .filter_map(|(_, node)| node.label())
-                    .collect();
-                panic!("nothing named {name:?}: {names:?}")
-            });
-        self.ask_of(*id, action);
+        let found = self.only(name, |_| true).map(|(id, _)| *id);
+        self.ask_of(found.unwrap_or_else(|| self.nothing_named(name)), action);
+    }
+
+    /// M6.1795: assistive technology presses the button `name` (the menu bar and the menus have rows of the same names);
+    /// then the window settles.
+    pub(crate) fn press_button(&mut self, name: &str) {
+        let is_button = |node: &egui::accesskit::Node| node.role() == egui::accesskit::Role::Button;
+        let found = self.only(name, is_button).map(|(id, _)| *id);
+        let id = found.unwrap_or_else(|| self.nothing_named(name));
+        self.ask_of(id, egui::accesskit::Action::Click);
+    }
+
+    /// M6.1795: what assistive technology was told, the other way round: it comes in any order.
+    pub(crate) fn told_in_another_order(&mut self) {
+        self.nodes.reverse();
+    }
+
+    fn nothing_named(&self, name: &str) -> ! {
+        let names = self.nodes.iter().filter_map(|(_, node)| node.label());
+        panic!("nothing named {name:?}: {:?}", names.collect::<Vec<_>>())
     }
 
     /// Assistive technology asks for `action` of the node `id`; then the window settles.
@@ -506,6 +561,56 @@ impl Window {
         key: egui::Key,
         modifiers: egui::Modifiers,
     ) -> &[(String, egui::Rect)] {
+        self.press_times(key, modifiers, 1)
+    }
+
+    /// M6.1764: the panels floated from now on are windows of their own, as the system shows them (else egui draws them
+    /// inside the main one), 600 by 400 points; what each gets in its next pass is put in what is returned.
+    pub(crate) fn own_windows(&self) -> OwnEvents {
+        let sent = OwnEvents::default();
+        let to_them = std::rc::Rc::clone(&sent);
+        self.ctx.set_embed_viewports(false);
+        egui::Context::set_immediate_viewport_renderer(move |ctx, viewport| {
+            let id = viewport.ids.this;
+            let events = to_them.borrow_mut().remove(&id).unwrap_or_default();
+            let mut input = egui::RawInput {
+                viewport_id: id,
+                time: Some(ctx.input_for(egui::ViewportId::ROOT, |input| input.time)),
+                events,
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(600.0, 400.0),
+                )),
+                ..Default::default()
+            };
+            let _ = input.viewports.insert(id, egui::ViewportInfo::default());
+            let mut draw = viewport.viewport_ui_cb;
+            // (Nothing is painted: its textures go nowhere.)
+            ctx.run_ui(input, |ui| draw(ui)).textures_delta.clear();
+        });
+        sent
+    }
+
+    /// M6.1764: `panel` floated into a window of its own ([`Self::own_windows`]); its window.
+    pub(crate) fn float_out(&mut self, panel: crate::workspace::Panel) -> egui::ViewportId {
+        let place = egui::Rect::from_min_size(egui::pos2(300.0, 200.0), egui::vec2(600.0, 400.0));
+        let float = craft_behavior::dock::Action::float(panel, place);
+        self.app.apply_dock(vec![float]);
+        let _ = self.settle();
+        let window = crate::framework::tab_window(&self.ctx, panel);
+        window
+            .filter(|window| *window != egui::ViewportId::ROOT)
+            .unwrap_or_else(|| panic!("{panel:?} has no window of its own: {window:?}"))
+    }
+
+    /// M6.1742: presses `key` with `modifiers` held `times` times in one pass (as a busy window gets presses made one
+    /// quickly after another), then lets the window settle.
+    pub(crate) fn press_times(
+        &mut self,
+        key: egui::Key,
+        modifiers: egui::Modifiers,
+        times: usize,
+    ) -> &[(String, egui::Rect)] {
         let event = |pressed| egui::Event::Key {
             key,
             physical_key: None,
@@ -517,7 +622,9 @@ impl Window {
         if modifiers != egui::Modifiers::NONE {
             events.push(egui::Event::ModifiersChanged(modifiers));
         }
-        events.extend([event(true), event(false)]);
+        for _ in 0..times {
+            events.extend([event(true), event(false)]);
+        }
         if modifiers != egui::Modifiers::NONE {
             events.push(egui::Event::ModifiersChanged(egui::Modifiers::NONE));
         }

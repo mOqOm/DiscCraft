@@ -141,7 +141,9 @@ fn check(
         project_cache: None,
     };
     let counted = disccraft_dvd::counted_on_the_disc(project).unwrap().0;
-    let estimate = disccraft_dvd::estimate(&counted).unwrap().estimated_bytes;
+    // (M6.1694: without the image's file system and navigation files, which the titles are not.)
+    let estimate = disccraft_dvd::estimate(&counted).unwrap();
+    let estimate = estimate.estimated_bytes - estimate.file_system_bytes;
     let asked = build_writes(project, &options)[1].1;
     let kept = bytes_in(cache);
     build(project, &options).unwrap();

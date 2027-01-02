@@ -156,7 +156,7 @@ fn taken_out(path: &Path, pid: u16) -> Option<TakenOut> {
     static TAKING: Mutex<()> = Mutex::new(());
     let _held = TAKING.lock().unwrap_or_else(PoisonError::into_inner);
     let fact = format!("ac3 beside truehd {pid}");
-    let out = crate::ts_audio::file_for(path, "true-hd", usize::from(pid), "ac3")?;
+    let out = crate::ts_audio::file_for(path, crate::ts_audio::TRUE_HD, usize::from(pid), "ac3")?;
     let take = || {
         let told = crate::media_cache::fact(&fact, path).filter(|_| out.is_file());
         if let Some(known) = told.and_then(|told| TakenOut::heard(&told, out.clone())) {

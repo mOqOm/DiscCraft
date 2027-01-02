@@ -166,7 +166,7 @@ impl MenuVideo {
     ///
     /// When the frame's time is out of range.
     pub fn is_past_its_end(&self, index: u64) -> Result<bool, TranscodeError> {
-        Ok(self.time_of(index)? >= self.source.info().duration)
+        Ok(self.source.is_over(self.time_of(index)?))
     }
 
     /// The time of the disc's frame `index`.

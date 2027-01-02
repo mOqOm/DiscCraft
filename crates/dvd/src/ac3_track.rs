@@ -16,12 +16,19 @@ use crate::dts_track::{clip_stream, files, of_each_file, taken_out};
 use crate::prepare::{PreparedAudio, container_ac3, passes_through, wants_pcm};
 
 /// The AC-3 of the sound stream `stream` of the file at `path` that a disc of `kind` carries as it is; of its first stream when
-/// it has fewer.
+/// it has fewer. M6.1769: not of an AC-3 file whose frames change their form on the way (its first frames' form is told of
+/// it, and it is converted into one: [`crate::prepare`]).
 pub(crate) fn disc_ac3(path: &Path, stream: u32, kind: DiscKind) -> Option<Ac3Form> {
     let fits = |form: &Ac3Form| {
         form.sample_rate == 48_000 && form.kbps <= crate::demux::max_ac3_kbps(kind)
     };
-    ac3_sound(path, clip_stream(path, stream)).filter(fits)
+    let changes = || {
+        is_ac3_file(path)
+            && disccraft_transcode::ac3_runs(path, 0).is_some_and(|runs| runs.len() > 1)
+    };
+    ac3_sound(path, clip_stream(path, stream))
+        .filter(fits)
+        .filter(|_| !changes())
 }
 
 /// What the Dolby Digital of `track` is when all of it is of one form and taken out of its files for the disc. (A track of AC-3
@@ -47,8 +54,16 @@ fn form_of(project: &Project, track: &AudioTrack) -> Option<Ac3Form> {
     if files.iter().all(|path| is_ac3_file(path)) {
         return None;
     }
-    // (M6.1571: each file asked once.)
-    let forms = of_each_file(&files, |path| disc_ac3(path, track.stream, kind));
+    // (M6.1571: each file asked once.) M6.1769: of a file whose frames change their form, of the parts the track plays.
+    let fits = |form: &Ac3Form| {
+        form.sample_rate == 48_000 && form.kbps <= crate::demux::max_ac3_kbps(kind)
+    };
+    let forms = of_each_file(&files, |path| {
+        match crate::prepare::track_ac3_form(project, track, path) {
+            Some(played) => played.filter(fits),
+            None => disc_ac3(path, track.stream, kind),
+        }
+    });
     let mut forms = forms.into_iter();
     let first = forms.next()??;
     forms.all(|form| form == Some(first)).then_some(first)
@@ -76,7 +91,7 @@ pub(crate) fn plays_its_ac3(project: &Project, asset: AssetId) -> bool {
 }
 
 /// How the Dolby Digital taken out of its files is named in the cache ([`crate::dts_track::Named`]).
-pub(crate) const TAKEN_OUT: crate::dts_track::Named = ("ac3 3", "ac3in", "ac3");
+pub(crate) const TAKEN_OUT: crate::dts_track::Named = ("ac3 5", "ac3in", "ac3");
 
 /// `track` for the multiplexer, its frames taken out into `cache_dir`; `None` when it has to be converted.
 ///

@@ -39,10 +39,11 @@ use clip::BuiltClip;
 pub use clip::ClipForImage;
 use menus::{MenuClip, MenuDirs};
 mod uo;
+pub use nav::top_menu_goes_nowhere;
 /// M6.1447: the user operations another disc's UO mask table prohibits, and the table of a list of them.
 pub use uo::{prohibited_by, uo_mask};
 
-pub use hd::STEP_AGAIN;
+pub use hd::{STEP_AGAIN, STEP_READ};
 pub use menus::PAGE_PICTURE_BUTTON;
 use nav::{MenuMotion, MenuNav, TitleMap, TitleNav};
 pub use pages::{menu_page_groups, popup_page_groups};
@@ -159,14 +160,77 @@ pub fn build_bdmv(project: &Project, out_dir: &Path) -> Result<BdBuildReport, Bd
 }
 
 /// Whether the HD video a build of `project` makes from `asset` is already in `cache_dir` (see
-/// [`transcode_now`]): every timeline clip that plays it, encoded for the project's format and bitrates.
+/// [`transcode_now`]): every timeline clip that plays it, encoded for the project's format and bitrates, that the build
+/// uses as it is ([`hd_cached`]).
 #[must_use]
 pub fn hd_transcoded(
     project: &Project,
     cache_dir: &Path,
     asset: disccraft_project::AssetId,
 ) -> bool {
-    project.settings.kind == DiscKind::BluRay && hd::hd_transcoded(project, cache_dir, asset)
+    hd_cached(project, cache_dir, asset) == HdCached::Made
+}
+
+/// M6.1711: what `cache_dir` has of the HD video a build of `project` makes from `asset` (see [`transcode_now`]): of every
+/// timeline clip that plays it, for the project's format and bitrates, as the build finds it.
+#[must_use]
+pub fn hd_cached(
+    project: &Project,
+    cache_dir: &Path,
+    asset: disccraft_project::AssetId,
+) -> HdCached {
+    if project.settings.kind != DiscKind::BluRay {
+        return HdCached::Unmade;
+    }
+    hd::hd_cached(project, cache_dir, asset)
+}
+
+/// M6.1717: [`hd_cached`] of each of `assets`, the project's bit rates worked out once and its titles gone through once (the
+/// transcode status of many videos asked it of each, which did both for each).
+#[must_use]
+pub fn hd_cached_of(
+    project: &Project,
+    cache_dir: &Path,
+    assets: &std::collections::BTreeSet<disccraft_project::AssetId>,
+) -> std::collections::BTreeMap<disccraft_project::AssetId, HdCached> {
+    if project.settings.kind != DiscKind::BluRay {
+        return assets
+            .iter()
+            .map(|asset| (*asset, HdCached::Unmade))
+            .collect();
+    }
+    hd::hd_cached_of(project, cache_dir, assets)
+}
+
+/// M6.1713: of each clip of `timeline`, a title the Blu-ray build of `project` encodes itself (`disccraft_dvd::encodes_title`)
+/// with `budget` (`disccraft_dvd::hd_budget`), the stream it encodes it into in `cache_dir`, and whether that is there to be
+/// used ([`hd_cached`]: also one it makes again in its place). Two titles of one clip encode it once when they make one
+/// stream of it, and twice when they make two (at 16:9 and 4:3 in SD, at a peak rate of each title's own). `None` for a clip
+/// whose stream cannot be named; nothing for a disc that is no Blu-ray Disc.
+#[must_use]
+pub fn clip_streams(
+    project: &Project,
+    cache_dir: &Path,
+    (timeline, budget): (&disccraft_project::Timeline, &disccraft_dvd::HdBudget),
+) -> Vec<Option<(PathBuf, bool)>> {
+    if project.settings.kind != DiscKind::BluRay {
+        return Vec::new();
+    }
+    hd::clip_streams(project, cache_dir, (timeline, budget))
+}
+
+/// M6.1711: what the transcode cache has of the HD video a build makes of an asset ([`hd_cached`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HdCached {
+    /// All of it, as the build uses it.
+    Made,
+    /// All of it, but some that the build takes away and encodes again in its place, as it came out over its bit rate
+    /// (M6.1679: kept over for want of room, where the drive has the room now; M6.1709: an earlier version's): the room
+    /// the build asks for before it begins counts none of it (the build makes it again only where the drive has the
+    /// room, and what it makes is smaller than what it takes away).
+    MadeAgain,
+    /// Not all of it (or the asset is not a Blu-ray's HD video): the build encodes some of it, beside what is there.
+    Unmade,
 }
 
 /// M6.1388: for tests, how many times a build read a recording whose path has `mark` in it through to tell whether DiscCraft's
@@ -206,12 +270,34 @@ pub fn revert_transcodes(
     cache_dir: &Path,
     asset: disccraft_project::AssetId,
 ) -> Result<usize, BdError> {
+    revert_transcodes_of(project, cache_dir, &[asset])
+}
+
+/// M6.1722: [`revert_transcodes`] of each of `assets`, with the disc's rates worked out once (Encore's Revert to Original of
+/// the assets chosen): each went through the whole project for them.
+///
+/// # Errors
+///
+/// When an asset does not exist or the cache folder cannot be read.
+pub fn revert_transcodes_of(
+    project: &Project,
+    cache_dir: &Path,
+    assets: &[disccraft_project::AssetId],
+) -> Result<usize, BdError> {
+    // (M6.1731: none, when one of them is not there: the others' HD video went first, and then it failed.)
+    if assets
+        .iter()
+        .any(|asset| !project.assets.contains_key(asset))
+    {
+        let missing = disccraft_dvd::DvdError::Invalid("asset does not exist".to_string());
+        return Err(BdError::Prepare(missing.to_string()));
+    }
     let hd = if disccraft_dvd::encodes_any_title(project) {
-        hd::revert_hd(project, cache_dir, asset)
+        hd::revert_hd(project, cache_dir, assets)
     } else {
         0
     };
-    disccraft_dvd::revert_transcodes(project, cache_dir, asset)
+    disccraft_dvd::revert_transcodes_of(project, cache_dir, assets)
         .map(|removed| removed + hd)
         .map_err(|error| BdError::Prepare(error.to_string()))
 }
@@ -477,9 +563,14 @@ fn build(
         disccraft_dvd::hd_budget(project).map_err(|error| BdError::Prepare(error.to_string()))?;
     let (hd_titles, late) =
         hd::hd_titles(project, &titles, cache_dir, hd_budget.as_ref(), progress)?;
-    // M6.1679: what of it was kept over its bit rate for want of room.
+    // M6.1679: what of it was kept over its bit rate for want of room. M6.1711: each stream once: the video of a file that
+    // several timelines (or clips) play with the same settings is one stream in the cache, made again once (it was told of
+    // each, and the window asked for its room as many times).
+    let mut streams = std::collections::BTreeSet::new();
     let kept_over: Vec<KeptOver> = (hd_titles.iter().flatten())
-        .flat_map(|title| title.kept_over.iter().cloned())
+        .flat_map(|title| title.kept_over.iter())
+        .filter(|(stream, _)| streams.insert(stream.clone()))
+        .map(|(_, kept)| kept.clone())
         .collect();
     // M6.1650: the files of the black each title encoded has, for the room the next build asks for to leave them out.
     let black = |id: u64| {

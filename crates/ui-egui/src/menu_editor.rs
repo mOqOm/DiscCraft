@@ -90,6 +90,47 @@ pub(crate) struct ThumbnailAsk {
     pub(crate) title: Option<bool>,
 }
 
+/// What the editor asks of a video's frame at a time (`asset.frame`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum FrameAsk {
+    /// For a video thumbnail.
+    Thumbnail(ThumbnailAsk),
+    /// M6.1782: the frame as its title shows it, fitted with bars into a frame of this size (width, height: square
+    /// pixels, of the title's shape), what a Blu-ray's pop-up menu is shown over ([`popup_title_box`]).
+    Title(u32, u32),
+}
+
+/// M6.1782: the frame, of its title's shape, that a pop-up menu over `timeline` (its Background Timeline) is shown over:
+/// as the Project Preview plays the title (HD at its size, always 16:9; SD 16:9 or 4:3 by the timeline), made at most
+/// 720 wide as `asset.frame` gives it. It asked the frame without a size, which is the 720 x 480 of a 4:3 screen: stretched
+/// over an HD or a 16:9 menu, a 16:9 video had black bands above and below and was drawn flattened, and a 4:3 one on an
+/// HD disc was drawn stretched with no bars beside it.
+fn popup_title_box(
+    project: &disccraft_project::Project,
+    timeline: &disccraft_project::Timeline,
+) -> (u32, u32) {
+    let (width, height) = crate::preview_playback::title_hd(project, timeline).map_or_else(
+        || {
+            crate::preview_playback::sd_size(
+                timeline.wide(&project.settings),
+                crate::preview_playback::title_standard(project, timeline),
+            )
+        },
+        |(width, height, _, _)| (width, height),
+    );
+    let (width, height) = (width.max(1), height.max(1));
+    if width <= POPUP_FRAME_EDGE {
+        return (width, height);
+    }
+    // (Rounded; at least one pixel.)
+    let scaled =
+        (u64::from(height) * u64::from(POPUP_FRAME_EDGE) + u64::from(width) / 2) / u64::from(width);
+    (POPUP_FRAME_EDGE, u32::try_from(scaled).unwrap_or(1).max(1))
+}
+
+/// The widest frame a pop-up menu's video is asked at (`asset.frame` gives no wider one).
+const POPUP_FRAME_EDGE: u32 = 720;
+
 /// ドラッグ中のボタン。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct CanvasDrag {
@@ -484,8 +525,11 @@ impl DiscCraftApp {
         }
         self.handle_canvas_drag(ui, menu, frame, canvas, under_pointer);
         self.tell_menu_objects(ui, menu, &response, |rect| to_canvas(rect, frame, canvas));
+        // M6.1706 (docs/encore-behavior.md 9.160): not while the Menus panel is the one in use (Encore's arrows move
+        // nothing there, nor a locked set chosen in its list).
         if self.canvas_drag.is_none()
             && self.marquee.is_none()
+            && self.active_panel != Some(crate::workspace::Panel::Menus)
             && !self.nudge_menu_choice(ui.ctx(), menu, frame)
             && !self.nudge_psd_layers(ui.ctx(), menu)
         {
@@ -1389,9 +1433,11 @@ impl DiscCraftApp {
             return;
         }
         let mut hits = marquee.base.clone();
+        // M6.1702: nor those of locked button sets of the menu's PSD (docs/encore-behavior.md 9.159).
+        let held = self.locked_psd_buttons(menu);
         for (index, button) in menu.buttons.iter().enumerate() {
             // Hidden and locked buttons (the Layers panel) are not picked.
-            if button.hidden || button.locked {
+            if button.hidden || button.locked || held.contains(&index) {
                 continue;
             }
             if area.intersects(to_canvas(button.rect, frame, canvas)) && !hits.contains(&index) {
@@ -1415,9 +1461,12 @@ impl DiscCraftApp {
         canvas: egui::Rect,
         point: egui::Pos2,
     ) -> Option<(usize, DragKind)> {
+        // M6.1702: nor one of a locked button set of the menu's PSD, or one in a locked group (Encore picks the menu
+        // under it: docs/encore-behavior.md 9.159).
+        let held = self.locked_psd_buttons(menu);
         for (index, button) in menu.buttons.iter().enumerate() {
             // A hidden or locked button (the Layers panel) is not picked in the viewer.
-            if button.hidden || button.locked {
+            if button.hidden || button.locked || held.contains(&index) {
                 continue;
             }
             let rect = to_canvas(button.rect, frame, canvas);
@@ -1540,7 +1589,7 @@ impl DiscCraftApp {
                     self.video_frame_from(
                         thumbnail.source.asset,
                         thumbnail.source.start,
-                        Some(ThumbnailAsk {
+                        FrameAsk::Thumbnail(ThumbnailAsk {
                             // (M6.1324: a picture kept in a converted button's frame is a still one.)
                             bright: !thumbnail.source.poster
                                 && (!menu.plays_buttons() || thumbnail.kept),
@@ -1562,9 +1611,14 @@ impl DiscCraftApp {
                 },
             )
             .collect();
+        // M6.1782: the frame as its title shows it on the disc.
+        let title_box = self.popup_box(menu);
         let popup_picture = self
             .with_known_lengths(|project, frames| project.popup_picture(menu, frames))
-            .and_then(|(video, time)| self.video_frame_at(video, time));
+            .zip(title_box)
+            .and_then(|((video, time), (width, height))| {
+                self.video_frame_from(video, time, FrameAsk::Title(width, height))
+            });
         // Blu-ray のポップアップの背景はディスクに出ない（下にタイトルが流れる）。背景タイムラインがなければ、Encore と
         // 同じく透明（市松）の上に描く（M6.407）。
         let popup_picture = popup_picture.or_else(|| {
@@ -1668,7 +1722,8 @@ impl DiscCraftApp {
         }
         // M6.893: the video behind a pop-up menu, when the clips of its timeline change.
         if let Some((video, time)) = self.session.project.popup_picture(menu, &frames) {
-            (video.0, time.0).hash(&mut hasher);
+            // (M6.1782: and the shape of its title.)
+            (video.0, time.0, self.popup_box(menu)).hash(&mut hasher);
         }
         hasher.finish()
     }
@@ -1682,25 +1737,24 @@ impl DiscCraftApp {
         self.first_video_frame(asset, wide)
     }
 
-    /// ビデオのアセットの `time` のフレーム（`asset.frame`。アセットと時刻ごとに 1 回だけ取り出して覚える）。
-    fn video_frame_at(
-        &mut self,
-        asset: disccraft_project::AssetId,
-        time: disccraft_project::Tick,
-    ) -> Option<(std::sync::Arc<Vec<u8>>, usize, usize)> {
-        self.video_frame_from(asset, time, None)
+    /// M6.1782: the frame (width, height) the pop-up menu `menu` is shown over in the editor: its Background
+    /// Timeline's title's ([`popup_title_box`]). `None` without one.
+    fn popup_box(&self, menu: &Menu) -> Option<(u32, u32)> {
+        let background = menu.popup_background.filter(|_| menu.popup)?;
+        let timeline = self.session.project.timelines.get(&background.timeline)?;
+        Some(popup_title_box(&self.session.project, timeline))
     }
 
-    /// The frame at `time` (`asset.frame`, remembered). A video thumbnail (`thumbnail` is `Some`) takes the picture
+    /// The frame at `time` (`asset.frame`, remembered). A video thumbnail ([`FrameAsk::Thumbnail`]) takes the picture
     /// without letterbox bars (on a DVD the title's whole frame, M6.1287) and, when `bright`, the first bright frame
-    /// from there.
+    /// from there; a pop-up menu's ([`FrameAsk::Title`]) the frame fitted into its title's.
     fn video_frame_from(
         &mut self,
         asset: disccraft_project::AssetId,
         time: disccraft_project::Tick,
-        thumbnail: Option<ThumbnailAsk>,
+        ask: FrameAsk,
     ) -> Option<(std::sync::Arc<Vec<u8>>, usize, usize)> {
-        let key = (asset.0, time.0, thumbnail);
+        let key = (asset.0, time.0, ask);
         if let Some(cached) = self.timed_frames.get(&key) {
             return cached.clone();
         }
@@ -1708,17 +1762,31 @@ impl DiscCraftApp {
         let mut asked = serde_json::json!({
             "asset": asset.0,
             "seconds": time.seconds().max(0.0),
-            "bright": thumbnail.is_some_and(|ask| ask.bright),
-            "bars": thumbnail.is_none(),
             "wait": false,
         });
-        if let (Some(wide), Some(fields)) =
-            (thumbnail.and_then(|ask| ask.title), asked.as_object_mut())
-        {
-            let _ = fields.insert(
-                "title".to_owned(),
-                serde_json::Value::from(if wide { "16:9" } else { "4:3" }),
-            );
+        if let Some(fields) = asked.as_object_mut() {
+            let more = match ask {
+                FrameAsk::Thumbnail(thumbnail) => {
+                    let mut more = vec![
+                        ("bright", serde_json::Value::from(thumbnail.bright)),
+                        ("bars", serde_json::Value::from(false)),
+                    ];
+                    if let Some(wide) = thumbnail.title {
+                        more.push((
+                            "title",
+                            serde_json::Value::from(if wide { "16:9" } else { "4:3" }),
+                        ));
+                    }
+                    more
+                }
+                FrameAsk::Title(width, height) => vec![
+                    ("width", serde_json::Value::from(width)),
+                    ("height", serde_json::Value::from(height)),
+                ],
+            };
+            for (name, value) in more {
+                let _ = fields.insert(name.to_owned(), value);
+            }
         }
         let frame = self.asset_frame(&asked)?.and_then(frame_bytes);
         let _ = self.timed_frames.insert(key, frame.clone());

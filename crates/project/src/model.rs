@@ -18,6 +18,17 @@ pub enum DiscKind {
     BluRay,
 }
 
+impl DiscKind {
+    /// The other kind of disc.
+    #[must_use]
+    pub fn other(self) -> Self {
+        match self {
+            Self::Dvd => Self::BluRay,
+            Self::BluRay => Self::Dvd,
+        }
+    }
+}
+
 /// Broadcast video standard.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
@@ -589,6 +600,27 @@ impl DiscSettings {
     #[must_use]
     pub fn bd_encodes_titles(&self) -> bool {
         self.kind == DiscKind::BluRay && (self.bd_video.hd().is_some() || self.bd_sd_h264())
+    }
+
+    /// The disc is made a disc of `kind`: one of the other kind takes that kind's first capacity. M6.1247: a DVD made a
+    /// Blu-ray takes Encore's Blu-ray format (1080i 59.94 or 50 in H.264) when it has none of its own; one it had before
+    /// stays (M6.1304: SD with the automatic codec too, once it was a Blu-ray). The menus are not moved onto its frame
+    /// ([`Project::retarget_menus`]).
+    pub fn take_kind(&mut self, kind: DiscKind) {
+        if self.kind == kind {
+            return;
+        }
+        self.kind = kind;
+        match kind {
+            DiscKind::BluRay => {
+                self.capacity = Capacity::Bd25;
+                let _ = self.take_blu_ray_defaults();
+            }
+            DiscKind::Dvd => {
+                self.capacity = Capacity::Dvd5;
+                self.was_blu_ray = true;
+            }
+        }
     }
 
     /// M6.1247: a DVD made a Blu-ray takes the Blu-ray format of Encore's project, [`BdVideo::blu_ray_default`] in

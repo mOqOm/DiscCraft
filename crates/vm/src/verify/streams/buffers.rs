@@ -6,9 +6,6 @@ use std::collections::VecDeque;
 
 /// Ticks a second.
 pub(super) const CLOCK: i64 = 27_000_000;
-/// The transport buffer, and a transport packet (bits).
-const TRANSPORT_BUFFER: i64 = 512 * 8;
-const TRANSPORT_PACKET: i64 = 188 * 8;
 
 /// How large the buffers are and how fast they empty.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -28,10 +25,14 @@ pub(super) struct Outcome {
     /// The most the transport buffer held (bits), and how many packets were too much for it.
     pub(super) transport_most: i64,
     pub(super) transport_over: Vec<i64>,
-    /// The most the two other buffers held together, and how much they were over at the most (bits; when).
+    /// The most the two other buffers held together, and how much they were over at the most (bits; when, and how large
+    /// the elementary stream and the multiplexing buffer were then: M6.1773).
     pub(super) most: i64,
     pub(super) over: Option<(i64, i64)>,
+    pub(super) over_of: (i64, i64),
     pub(super) overs: usize,
+    /// M6.1773: the largest the elementary stream buffer was (bits).
+    pub(super) elementary: i64,
     /// How long (27 MHz) before it is decoded the last of a picture was in: the least, and that picture's number.
     pub(super) spare: Option<(i64, usize)>,
     /// The pictures that were not all in: their numbers.
@@ -50,6 +51,10 @@ struct Waiting {
 /// The buffers at a time. Bits are counted in parts of which a second's ticks make a bit, so that rates are whole.
 pub(super) struct Buffers {
     sizes: Sizes,
+    /// M6.1773: the sizes of the parameter set of the pictures that come now ([`Buffers::change`]), and a smaller elementary
+    /// stream buffer they take after the picture decoded at a time (27 MHz).
+    said: Sizes,
+    smaller: Option<(i64, Sizes)>,
     now: i64,
     /// When the transport buffer is empty if nothing more comes.
     transport_empty: i64,
@@ -65,14 +70,42 @@ impl Buffers {
     pub(super) fn new(sizes: Sizes) -> Self {
         Self {
             sizes,
+            said: sizes,
+            smaller: None,
             now: i64::MIN,
             transport_empty: i64::MIN,
             multiplex: 0,
             elementary: 0,
             waiting: VecDeque::new(),
             coming: None,
-            outcome: Outcome::default(),
+            outcome: Outcome {
+                elementary: sizes.elementary,
+                ..Outcome::default()
+            },
         }
+    }
+
+    /// The sizes of the parameter set of the pictures that come now.
+    pub(super) fn said(&self) -> Sizes {
+        self.said
+    }
+
+    /// M6.1773: the buffers of another parameter set, whose first picture (decoded at `decoded`, 27 MHz) comes with the
+    /// next packet. Where the active parameter set changes, the rate its HRD parameters say takes effect as the first bits
+    /// of that picture come, and so does a larger buffer; a smaller one once the picture is decoded (ITU-T H.264 C.1.1).
+    /// H.222.0 2.14.3.1 says the rate out of the transport buffer and the size of the elementary stream buffer (and so of
+    /// the multiplexing buffer) by them.
+    pub(super) fn change(&mut self, sizes: Sizes, decoded: i64) {
+        self.said = sizes;
+        self.sizes.transport_rate = sizes.transport_rate;
+        self.sizes.rate = sizes.rate;
+        if sizes.elementary >= self.sizes.elementary {
+            self.sizes = sizes;
+            self.smaller = None;
+        } else {
+            self.smaller = Some((decoded, sizes));
+        }
+        self.outcome.elementary = self.outcome.elementary.max(sizes.elementary);
     }
 
     /// A picture that is decoded at `decoded` starts with the next packet, which arrives at `now`.
@@ -102,15 +135,21 @@ impl Buffers {
 
     /// A packet arrives at `now` with `payload` bytes of the stream.
     pub(super) fn packet(&mut self, now: i64, payload: usize) {
-        // All of a packet is in the transport buffer, and its last byte leaves it at the end.
-        let held = self.transport_empty.saturating_sub(now).max(0);
-        let held = held.saturating_mul(self.sizes.transport_rate) / CLOCK + TRANSPORT_PACKET;
-        self.outcome.transport_most = self.outcome.transport_most.max(held);
-        if held > TRANSPORT_BUFFER {
+        // All of a packet is in the transport buffer, and its last byte leaves it at the end. (M6.1767: as the multiplexer
+        // counts it.)
+        let rate = u64::try_from(self.sizes.transport_rate).unwrap_or(0);
+        let left = u64::try_from(self.transport_empty.saturating_sub(now)).unwrap_or(0);
+        let held = disccraft_m2tsmux::transport_held(left, rate);
+        self.outcome.transport_most = self
+            .outcome
+            .transport_most
+            .max(i64::try_from(held).unwrap_or(i64::MAX));
+        if disccraft_m2tsmux::transport_over(held) {
             self.outcome.transport_over.push(now);
         }
-        let takes = div_ceil(TRANSPORT_PACKET * CLOCK, self.sizes.transport_rate);
-        self.transport_empty = self.transport_empty.max(now) + takes;
+        let takes = disccraft_m2tsmux::transport_packet_ticks(rate).unwrap_or(u64::MAX);
+        let takes = i64::try_from(takes).unwrap_or(i64::MAX);
+        self.transport_empty = self.transport_empty.max(now).saturating_add(takes);
         self.go_to(self.transport_empty);
         let bits = i64::try_from(payload).unwrap_or(0) * 8;
         if let Some(coming) = self.coming.as_mut() {
@@ -135,6 +174,7 @@ impl Buffers {
             self.outcome.overs += 1;
             if self.outcome.over.is_none_or(|(most, _)| over > most) {
                 self.outcome.over = Some((over, self.now));
+                self.outcome.over_of = (self.sizes.elementary, self.sizes.multiplex);
             }
         }
     }
@@ -151,6 +191,12 @@ impl Buffers {
             } else {
                 self.elementary -= bits;
             }
+            if let Some((at, sizes)) = self.smaller
+                && next.at >= at
+            {
+                self.sizes = sizes;
+                self.smaller = None;
+            }
         }
         if now < i64::MAX {
             self.fill(now);
@@ -159,7 +205,7 @@ impl Buffers {
 
     fn fill(&mut self, now: i64) {
         let passed = now.saturating_sub(self.now).max(0);
-        let room = self.sizes.elementary * CLOCK - self.elementary;
+        let room = (self.sizes.elementary * CLOCK - self.elementary).max(0);
         let moved = passed
             .saturating_mul(self.sizes.rate)
             .min(room)
@@ -240,5 +286,73 @@ mod tests {
         }
         let outcome = buffers.end();
         assert_eq!(outcome.transport_over, [4 * APART, 5 * APART]);
+    }
+
+    /// M6.1773: where the stream's parameter set changes, the transport buffer empties at its rate from the first packet of
+    /// its first picture on, and the elementary stream buffer is its size.
+    #[test]
+    fn another_parameter_set_empties_at_its_own_rate() {
+        let slow = Sizes {
+            transport_rate: 9_600_000,
+            elementary: 500_000,
+            ..SIZES
+        };
+        let mut buffers = Buffers::new(slow);
+        // (A packet every 160 us, 9.4 Mbit/s, then at 47 Mbit/s.)
+        let mut now = 0;
+        buffers.begin(0, now, CLOCK);
+        for _ in 0..10 {
+            buffers.packet(now, 184);
+            now += 4_320;
+        }
+        buffers.change(SIZES, 2 * CLOCK);
+        assert_eq!(buffers.said(), SIZES);
+        buffers.begin(1, now, 2 * CLOCK);
+        for _ in 0..500 {
+            buffers.packet(now, 184);
+            now += APART;
+        }
+        let outcome = buffers.end();
+        assert!(outcome.transport_over.is_empty(), "{outcome:?}");
+        assert!(outcome.late.is_empty() && outcome.over.is_none());
+        assert_eq!(outcome.elementary, SIZES.elementary);
+        // (All at the first one's rate: over from the 11th packet on.)
+        let mut buffers = Buffers::new(slow);
+        buffers.begin(0, 0, CLOCK);
+        for number in 0..20 {
+            buffers.packet(number * APART, 184);
+        }
+        assert!(!buffers.end().transport_over.is_empty());
+    }
+
+    /// M6.1773: a smaller elementary stream buffer is taken once the first picture of its parameter set is decoded: what
+    /// came before fits in the larger one till then, and a picture that comes after does not.
+    #[test]
+    fn a_smaller_buffer_is_taken_once_its_first_picture_is_decoded() {
+        let smaller = Sizes {
+            elementary: 100_000,
+            ..SIZES
+        };
+        let mut buffers = Buffers::new(SIZES);
+        // (736,000 bits, then 73,600 of the smaller one's first picture, then 147,200 after it is decoded.)
+        buffers.begin(0, 0, CLOCK / 10);
+        for number in 0..500 {
+            buffers.packet(number * APART, 184);
+        }
+        buffers.change(smaller, CLOCK / 5);
+        assert_eq!(buffers.said(), smaller);
+        buffers.begin(1, 500 * APART, CLOCK / 5);
+        for number in 500..550 {
+            buffers.packet(number * APART, 184);
+        }
+        let later = CLOCK / 4;
+        buffers.begin(2, later, CLOCK * 3 / 10);
+        for number in 0..100 {
+            buffers.packet(later + number * APART, 184);
+        }
+        let outcome = buffers.end();
+        assert!(outcome.over.is_none(), "{outcome:?}");
+        assert_eq!(outcome.late, [2]);
+        assert_eq!(outcome.elementary, SIZES.elementary);
     }
 }

@@ -148,8 +148,9 @@ pub use menu::{
 };
 pub use menu::{
     ButtonDefaults, ButtonKind, ConvertedPsdSet, ConvertedThumbnail, DeletedPsdSet,
-    MAX_LAYER_PLACE_OFF, MAX_LAYER_PLACE_SIDE, MAX_PSD_LAYER_SETS, MAX_PSD_REPLACEMENT_LAYERS,
-    NO_PSD_PAGE, PopupBackground, PsdLayerEye, PsdLayerPlace, PsdLayerSet, RouteOptions, WrapMode,
+    MAX_LAYER_PLACE_OFF, MAX_LAYER_PLACE_SIDE, MAX_PSD_LAYER_LOCKS, MAX_PSD_LAYER_SETS,
+    MAX_PSD_REPLACEMENT_LAYERS, NO_PSD_PAGE, PopupBackground, PsdLayerEye, PsdLayerLock,
+    PsdLayerPlace, PsdLayerSet, RouteOptions, WrapMode,
 };
 pub use menu::{
     ColorSet, DEFAULT_ACTIVATED_COLOR, Guide, GuideOrientation, HighlightGroup, MAX_BUTTON_OFFSET,

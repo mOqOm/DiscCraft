@@ -203,7 +203,9 @@ impl crate::app::DiscCraftApp {
             .get("command")
             .and_then(Value::as_str)
             .unwrap_or_default();
-        let what = if id.starts_with("timeline.") {
+        // (M6.1725: a Replace opens its new file, as a timeline does: it was asked only what an import asks, and opened on
+        // the window's thread.)
+        let what = if id.starts_with("timeline.") || id == "asset.setPath" {
             disccraft_build::Ahead::Timeline
         } else {
             disccraft_build::Ahead::Import
@@ -212,9 +214,24 @@ impl crate::app::DiscCraftApp {
         named
             .iter()
             .for_each(|path| disccraft_build::ask_ahead(path, what));
-        named
+        if named
             .iter()
             .any(|path| disccraft_build::asking_ahead(path, what))
+        {
+            return true;
+        }
+        // (And then how long the sound plays of a video an import or a Replace marks (M6.1394): it was worked out on
+        // the window's thread as the command ran, which read all of a program stream. Whether a file's sound may play
+        // on so is known once it is asked ahead: that reads its head.)
+        if !matches!(id, "asset.import" | "asset.setPath") {
+            return false;
+        }
+        // (Each file's is begun, not only the first's.)
+        let looking: Vec<bool> = named
+            .iter()
+            .map(|path| disccraft_build::look_at_sound_end(path))
+            .collect();
+        looking.contains(&true)
     }
 
     /// M6.1675: answers the requests that wait ([`Self::control_waits`]), and those come since, with an error, and runs none
@@ -458,6 +475,10 @@ impl crate::app::DiscCraftApp {
                     .into_iter()
                     .find(|action| format!("{action:?}") == name)
                     .ok_or_else(|| format!("ui.action: no action `{name}`"))?;
+                // M6.1706: a row of the Object menu that the panel in use greys, with why.
+                if let Some(why) = self.object_row_refusal(action) {
+                    return Err(format!("ui.action: {why}"));
+                }
                 self.run_action(ui, action);
             }
             "ui.preview" => {
@@ -720,6 +741,119 @@ mod tests {
         assert_ne!(undone[1].0, "Tool");
         assert_eq!(undone[1].1, vec![asset("a")]);
         assert!(undone[2].1.is_empty());
+    }
+
+    /// M6.1725: a Replace the channel sends (`asset.setPath`) of a file a drive answers slowly waits off the window's
+    /// thread while its new file is opened and asked ahead there, as a timeline's, and how long its sound plays (the
+    /// window goes on), and its reply comes once it is made, the asset pointed at the file, as before. So does an
+    /// import of such a file (`asset.import`) for its sound. Both were asked only what an import asks, and the window's
+    /// thread read all of a program stream then.
+    #[test]
+    fn a_replace_the_channel_sends_opens_its_file_off_the_windows_thread() {
+        let mark = "m1725-channel-replace";
+        let dir = disccraft_test_support::TempDir::new(mark).unwrap();
+        let old = dir.join("old.m2v");
+        crate::evening_tests::video(&old, 2);
+        let new = dir.join(format!("{mark}.mpg"));
+        let other = dir.join(format!("{mark}-import.mpg"));
+        if !crate::replace_reads_tests::program_stream(&new, 2, 4)
+            || !crate::replace_reads_tests::program_stream(&other, 2, 4)
+        {
+            return;
+        }
+        let mut window = crate::ui_test::Window::new();
+        window.app.new_project();
+        let asset = window.run("asset.import", json!({ "path": old }))["asset"]
+            .as_u64()
+            .unwrap();
+        window.app.wait_reads = false;
+        let _ = window.settle();
+        window.app.control = Some(start(&window.ctx, 0, Some(TOKEN)).unwrap());
+        let address = window.app.control.as_ref().unwrap().address();
+        let never = Duration::from_secs(60 * 60);
+        disccraft_transcode::count_reads_for_tests();
+        // (The file of each command is the one read slowly: once the asset is pointed at the new file, the window reads its
+        // head for whether it is a movie shown to the end of its sound, a reading of its own.)
+        let mut send = |command: &str, params: Value, file: &std::path::Path| {
+            let mark = file.file_name().unwrap().to_string_lossy().into_owned();
+            disccraft_transcode::troubled_reads_for_tests(&mark, never, Some(u64::MAX));
+            let before = disccraft_transcode::reads_here_for_tests().bytes;
+            let command = command.to_owned();
+            let client = std::thread::spawn(move || {
+                let mut client = ControlClient::connect(address, TOKEN).unwrap();
+                client.call("command", json!({ "command": command, "params": params }))
+            });
+            // (The drive answers in a while.)
+            let answers = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_secs(2));
+                disccraft_transcode::troubled_reads_for_tests(&mark, Duration::ZERO, None);
+            });
+            let (began, mut longest) = (Instant::now(), Duration::ZERO);
+            while !client.is_finished() {
+                assert!(began.elapsed() < disccraft_test_support::LONGEST_WAIT);
+                let pass = Instant::now();
+                let _ = window.pass(Vec::new());
+                longest = longest.max(pass.elapsed());
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            answers.join().unwrap();
+            let read = disccraft_transcode::reads_here_for_tests().bytes - before;
+            (client.join().unwrap(), read, longest)
+        };
+        let replaced = send(
+            "asset.setPath",
+            json!({ "asset": asset, "path": new }),
+            &new,
+        );
+        let imported = send("asset.import", json!({ "path": other }), &other);
+        let size = |path: &std::path::Path| std::fs::metadata(path).unwrap().len();
+        let project = &window.app.session.project;
+        let file = project
+            .assets
+            .get(&disccraft_project::AssetId(asset))
+            .map(|asset| std::path::PathBuf::from(&asset.path));
+        let marked = |path: &std::path::Path| {
+            project
+                .assets
+                .values()
+                .find(|asset| std::path::Path::new(&asset.path) == path)
+                .map(|asset| (asset.sound_past_pictures, asset.sound_unknown))
+        };
+        println!(
+            "M1725 replace read {} of {} ({:?}), import read {} of {} ({:?}) on the window's thread",
+            replaced.1,
+            size(&new),
+            replaced.2,
+            imported.1,
+            size(&other),
+            imported.2,
+        );
+        assert!(
+            replaced.0.is_ok() && imported.0.is_ok(),
+            "{replaced:?} {imported:?}"
+        );
+        assert_eq!(file.as_deref(), Some(new.as_path()));
+        // (The sound plays 4 seconds: 2 on after the pictures.)
+        assert_eq!(
+            (marked(&new), marked(&other)),
+            (Some((true, false)), Some((true, false)))
+        );
+        assert!(
+            replaced.2.max(imported.2) < Duration::from_secs(1),
+            "{replaced:?} {imported:?}"
+        );
+        assert!(
+            replaced.1 < size(&new) / 2,
+            "{} of {}",
+            replaced.1,
+            size(&new)
+        );
+        assert!(
+            imported.1 < size(&other) / 2,
+            "{} of {}",
+            imported.1,
+            size(&other)
+        );
     }
 
     /// M6.1675: Exit in the dialog that waits for an import (of a drive that does not answer) leaves out a command the
@@ -1052,6 +1186,49 @@ mod tests {
             (&status["unsaved"], &status["job"]),
             (&json!(false), &Value::Null)
         );
+    }
+
+    /// M6.1706 (docs/encore-behavior.md 9.160): `ui.action` with a row of the Object menu while a panel that greys it is
+    /// the one in use answers why (before, it answered `{}` and did nothing); other rows, and the Layers panel in use,
+    /// are as before.
+    #[test]
+    fn an_object_row_the_panel_in_use_greys_is_refused_with_why() {
+        let ctx = egui::Context::default();
+        crate::framework::install_headless(&ctx);
+        let mut app = crate::app::DiscCraftApp::new(&ctx);
+        app.control = Some(start(&ctx, 0, Some(TOKEN)).unwrap());
+        let made = app
+            .run_command("menu.create", json!({ "name": "Main" }))
+            .unwrap();
+        let menu = disccraft_project::MenuId(made["menu"].as_u64().unwrap());
+        for label in ["One", "Two"] {
+            assert!(
+                app.run_command("menu.addButton", json!({ "menu": menu.0, "label": label }))
+                    .is_some()
+            );
+        }
+        app.set_button_selection(menu, vec![0, 1]);
+        let action = |name: &str| ("ui.action", json!({ "action": name }));
+        app.active_panel = Some(crate::workspace::Panel::Menus);
+        let replies = exchange(
+            &mut app,
+            &ctx,
+            vec![action("AlignTop"), action("SpecifyLink"), action("Undo")],
+        );
+        let why = "`AlignTop` is a row of the Object menu, grey while the Menus panel is the one in use (as in Encore); \
+                   click in the Menu Viewer or the Layers panel first (ui.click)";
+        assert_eq!(
+            refusals(&replies),
+            [
+                Some(format!("ui.action: {why}").as_str()),
+                Some(format!("ui.action: {}", why.replace("AlignTop", "SpecifyLink")).as_str()),
+                None
+            ]
+        );
+        app.active_panel = Some(crate::workspace::Panel::Layers);
+        app.set_button_selection(menu, vec![0, 1]);
+        let replies = exchange(&mut app, &ctx, vec![action("AlignTop")]);
+        assert_eq!(refusals(&replies), [None]);
     }
 
     /// M6.965: while a build runs the window lets nothing be changed, and neither does the channel; while Transcode

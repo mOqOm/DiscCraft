@@ -128,8 +128,12 @@ struct Depth {
 
 impl Depth {
     fn from_env() -> Self {
-        if std::env::var("DISCCRAFT_SWEEP").is_ok_and(|value| value == "deep") {
-            Self {
+        let mode = std::env::var("DISCCRAFT_SWEEP");
+        if mode
+            .as_deref()
+            .is_ok_and(|mode| mode == "deep" || mode == "wide")
+        {
+            let deep = Self {
                 clicks: usize::MAX,
                 panel_clicks: usize::MAX,
                 answer_files: true,
@@ -143,6 +147,15 @@ impl Depth {
                 all_part_inputs: true,
                 drag_steps: 4,
                 window_runs: 20,
+            };
+            // M6.1715: `wide`: the window's own gestures of deep mode (with its double and right clicks, typing and
+            // items of canvases), what each opens followed as far as the ordinary sweep does. Deep mode follows all of
+            // it, and does some tens of the window's thousands in 800 s of work: with `DISCCRAFT_SWEEP_FROM`, this
+            // goes over many more of them.
+            if mode.as_deref() == Ok("wide") {
+                Self { opened: 2, ..deep }
+            } else {
+                deep
             }
         } else {
             Self {
@@ -1879,6 +1892,8 @@ struct Sweep {
     clock: Clock,
     /// M6.1453: the checks of `DISCCRAFT_SWEEP_ROUNDTRIP` ([`Sweep::check_round_trip`]).
     round_trip: RoundTrip,
+    /// M6.1708: the window's own gestures done after the others ([`sweep_from`]), none without `DISCCRAFT_SWEEP_FROM`.
+    later: HashSet<String>,
 }
 
 /// How long a sweep has worked, and how long it may.
@@ -2213,6 +2228,107 @@ fn sweep_seed() -> u64 {
         .unwrap_or(0)
 }
 
+/// M6.1708: the place in the window's own gestures (`count` of them, in the order a run does them) that the run starts
+/// at: `DISCCRAFT_SWEEP_FROM=<n>` the nth (from 0), `<n>%` that share of them; without it, in a `deep` sweep with a
+/// seed other than 0, one its seed chooses ([`seeded_place`]); else the start. Those before it are done after the
+/// others, so that a sweep its time cuts short (deep: some tens of the window's thousands in 800 s of work) sees another
+/// part of the window, and none is left out.
+fn sweep_from(count: usize, deep: bool) -> usize {
+    match std::env::var("DISCCRAFT_SWEEP_FROM") {
+        Ok(from) => place_from(&from, count),
+        Err(_) if deep => seeded_place(sweep_seed(), count),
+        Err(_) => 0,
+    }
+}
+
+/// The place in `count` gestures that a deep sweep of `seed` starts at: the start for seed 0, else one the seed spreads
+/// over them.
+fn seeded_place(seed: u64, count: usize) -> usize {
+    let count = u64::try_from(count).unwrap_or(u64::MAX);
+    if seed == 0 || count == 0 {
+        return 0;
+    }
+    usize::try_from((seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32) % count).unwrap_or(0)
+}
+
+/// The keys of the window's own gestures (`controls`) before the place `place` chooses in them, in the order a run does
+/// them: by their tiers, then as the window shows them, each key once (controls of one key are one gesture: the
+/// timeline's window showed 4,495 keys in more controls than that, and the place was counted among the controls).
+fn before_the_place(controls: &[Control], place: impl FnOnce(usize) -> usize) -> HashSet<String> {
+    let mut order: Vec<&Control> = controls.iter().collect();
+    order.sort_by_key(|control| control.tier());
+    let mut had = HashSet::new();
+    let keys: Vec<&String> = order
+        .into_iter()
+        .map(|control| &control.key)
+        .filter(|key| had.insert(*key))
+        .collect();
+    let from = place(keys.len());
+    keys.into_iter().take(from).cloned().collect()
+}
+
+/// The place `from` (a `DISCCRAFT_SWEEP_FROM`) names in `count` gestures.
+fn place_from(from: &str, count: usize) -> usize {
+    let at = match from.trim().strip_suffix('%') {
+        Some(share) => share
+            .trim()
+            .parse::<usize>()
+            .map(|share| count * share.min(100) / 100),
+        None => from.trim().parse(),
+    };
+    at.unwrap_or_else(|_| {
+        panic!("DISCCRAFT_SWEEP_FROM is not a number of gestures or a share: {from}")
+    })
+    .min(count)
+}
+
+/// M6.1708: `DISCCRAFT_SWEEP_FROM` names a gesture by its number or by a share of them, at most the last; without it, a
+/// deep sweep's seed chooses one.
+#[test]
+fn the_place_a_sweep_starts_at_is_a_number_or_a_share() {
+    assert_eq!(place_from("0", 3000), 0);
+    assert_eq!(place_from("1200", 3000), 1200);
+    assert_eq!(place_from(" 50% ", 2996), 1498);
+    assert_eq!(place_from("100%", 2996), 2996);
+    assert_eq!(place_from("5000", 2996), 2996);
+    assert_eq!(place_from("250%", 10), 10);
+    assert!(catch_unwind(|| place_from("half", 10)).is_err());
+    // Without it, a deep sweep's seed chooses: the start for 0, other places for others.
+    assert_eq!(seeded_place(0, 2996), 0);
+    assert_eq!(seeded_place(5, 0), 0);
+    let places: HashSet<usize> = (1..=8).map(|seed| seeded_place(seed, 2996)).collect();
+    assert_eq!(places.len(), 8, "{places:?}");
+    assert!(places.iter().all(|place| *place < 2996), "{places:?}");
+    // The place is among the keys, each once, in the order of the tiers: of 3 keys in 5 controls, the first 2.
+    let control = |key: &str, gesture: Gesture| Control {
+        key: key.to_owned(),
+        label: key.to_owned(),
+        at: egui::Pos2::ZERO,
+        text: false,
+        clickable: true,
+        gesture,
+    };
+    let controls = [
+        control(
+            "drag",
+            Gesture::Drag {
+                to: egui::Pos2::ZERO,
+            },
+        ),
+        control("a", Gesture::Click),
+        control("a", Gesture::Click),
+        control("b", Gesture::Click),
+        control("b", Gesture::Click),
+    ];
+    let mut counted = 0;
+    let later = before_the_place(&controls, |count| {
+        counted = count;
+        2
+    });
+    assert_eq!(counted, 3);
+    assert_eq!(later, HashSet::from(["a".to_owned(), "b".to_owned()]));
+}
+
 /// What deep mode types into a field (then Enter): `-1` (M6.607), with a seed other than 0 one of [`TYPED`] chosen by
 /// the seed and the field, so that runs with other seeds put other values in.
 fn typed_into(field: &str) -> &'static str {
@@ -2434,6 +2550,12 @@ impl Sweep {
             // What the action (or the last click) opened comes first, the closing buttons last; the drags and the
             // items on canvases when the rest has been done.
             let clicked = &self.clicked;
+            // (M6.1708: the window's own gestures before the place `DISCCRAFT_SWEEP_FROM` names, after the others.)
+            let later = if action.is_none() {
+                &self.later
+            } else {
+                &nothing
+            };
             let next = |seen: &Seen| {
                 let mut fresh: Vec<&Control> = seen
                     .controls
@@ -2444,6 +2566,7 @@ impl Sweep {
                 fresh.sort_by_key(|control| {
                     (
                         base.contains(&control.key),
+                        later.contains(&control.key),
                         before.contains(&control.key),
                         control.tier(),
                     )
@@ -2453,7 +2576,11 @@ impl Sweep {
             let mut chosen = next(&seen);
             // The drags and the items on canvases go before the keys and what closes: looked for when no click is
             // left.
-            if !seen.full && chosen.as_ref().is_none_or(|control| control.tier() >= 2) {
+            if !seen.full
+                && chosen
+                    .as_ref()
+                    .is_none_or(|control| control.tier() >= 2 || later.contains(&control.key))
+            {
                 world.more(&mut seen, skip);
                 chosen = next(&seen);
             }
@@ -2869,6 +2996,9 @@ impl Sweep {
         }
         seen.map(|mut seen| {
             world.more(&mut seen, &HashSet::new());
+            // M6.1708: those before the place `DISCCRAFT_SWEEP_FROM` (or a deep sweep's seed) names go after the others.
+            let deep = self.depth.clicks == usize::MAX;
+            self.later = before_the_place(&seen.controls, |count| sweep_from(count, deep));
             seen.controls
                 .into_iter()
                 .map(|control| control.key)
@@ -2936,8 +3066,15 @@ fn sweep(pick: Pick, share: Share) {
         report: Report::default(),
         clock: Clock::start(limit),
         round_trip: RoundTrip::default(),
+        later: HashSet::new(),
     };
     let base = sweep.base(pick);
+    // (M6.1708: the window's own gestures are the window share's.)
+    if !matches!(share, Share::Window) {
+        sweep.later.clear();
+    }
+    // (M6.1708: how many of the window's own gestures were done, for the report.)
+    let mut own_done = None;
     match share {
         Share::Window if only.is_none() => {
             // The window's own gestures, in a new window while some are left that the last one did (a gesture such
@@ -2956,6 +3093,7 @@ fn sweep(pick: Pick, share: Share) {
                 }
                 before = now;
             }
+            own_done = Some(base.len() - left(&sweep));
             if sweep.clock.is_up() {
                 sweep.report.problem(
                     "the sweep ran out of time",
@@ -3018,6 +3156,17 @@ fn sweep(pick: Pick, share: Share) {
             .into_iter()
             .collect::<std::collections::BTreeSet<_>>(),
     );
+    // (M6.1708: where a run its time cut short got to, and where `DISCCRAFT_SWEEP_FROM` or the seed started it.)
+    if let Some(done) = own_done
+        && (sweep.clock.is_up() || !sweep.later.is_empty())
+    {
+        let _ = writeln!(
+            text,
+            "the window's own gestures done: {done} of {}, from gesture {} (DISCCRAFT_SWEEP_FROM, or a deep sweep's seed)",
+            base.len(),
+            sweep.later.len()
+        );
+    }
     if std::env::var_os("DISCCRAFT_SWEEP_ROUNDTRIP").is_some() {
         let checks = &sweep.round_trip;
         let _ = writeln!(
@@ -3681,6 +3830,7 @@ fn round_trip_sweep(dir: &Path) -> Sweep {
         report: Report::default(),
         clock: Clock::start(Duration::from_secs(3600)),
         round_trip: RoundTrip::default(),
+        later: HashSet::new(),
     }
 }
 
@@ -3863,6 +4013,7 @@ fn ui_sweep_replay() {
         report: Report::default(),
         clock: Clock::start(Duration::from_secs(3600)),
         round_trip: RoundTrip::default(),
+        later: HashSet::new(),
     };
     if let Some(to) = settings_file()
         && let Ok(settings) = std::fs::read(Path::new(&file).with_extension("toml"))

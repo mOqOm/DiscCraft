@@ -37,7 +37,7 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
         label: "Add Chapter",
         menu: &["Timeline"],
         shortcut: Some("C"),
-        params: r#"{"timeline": id, "timecode"?: "HH:MM:SS;FF", "time"?: ticks, "name"?: string}"#,
+        params: r#"{"timeline": id, "timecode"?: "HH:MM:SS;FF", "time"?: ticks, "name"?: string, "apart"?: bool (true: 0.4 seconds or more from the other chapters, as Encore adds one: on a GOP, the next one when that is nearer; elsewhere, 0.4 seconds after the chapter before or before the one after, when nearer than that; none where that too is nearer)}"#,
         enabled: always_enabled,
         run: run_add_chapter,
         journal: true,
@@ -97,7 +97,7 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
         label: "Step to GOP",
         menu: &[],
         shortcut: None,
-        params: r#"{"timeline": id, "timecode"?: "HH:MM:SS;FF", "time"?: ticks, "forward"?: bool (false: the previous GOP)} → {"time": ticks or null (the clip there is converted for the disc, or it is the empty stretch in front of a clip: the monitor steps one frame)}"#,
+        params: r#"{"timeline": id, "timecode"?: "HH:MM:SS;FF", "time"?: ticks, "forward"?: bool (false: the previous GOP)} → {"time": ticks or null (no GOP to go to: forward from the last GOP, back from the start, in a clip whose GOPs are not known (H.264, a file converted from another rate), in the empty stretch in front of a clip, past the end of the video; the Monitor's playhead stays)}"#,
         enabled: always_enabled,
         run: run_step_gop,
         journal: false,
@@ -926,13 +926,25 @@ fn run_add_chapter(session: &mut Session, params: &Value) -> CommandResult {
     let timeline = TimelineId(req_u64(params, "timeline")?);
     let time = timeline_time(session, params, timeline)?;
     let time = time_on_timeline(session, timeline, time)?;
-    let time = gop_chapter_time(
-        session,
-        (timeline, &mut ChapterFiles::default()),
-        time,
-        None,
-        GopPick::AtOrBefore,
-    )?;
+    // M6.1757: the window's Add Chapter Point keeps it from the others, as Encore CS6's (docs/encore-behavior.md 9.163;
+    // M6.1777: 9.164, in a timeline of each rate).
+    let apart = crate::params::opt_bool(params, "apart")?.unwrap_or(false);
+    let pick = if apart {
+        GopPick::Apart
+    } else {
+        GopPick::AtOrBefore
+    };
+    let asked = time;
+    let mut files = ChapterFiles::default();
+    let mut time = gop_chapter_time(session, (timeline, &mut files), asked, None, pick)?;
+    // M6.1763: put after another chapter (or before one), into another clip maybe: on a GOP of that one, when it has them.
+    if apart && time != asked {
+        time = gop_chapter_time(session, (timeline, &mut files), time, None, pick)?;
+    }
+    // (Not past the end, where one put after another would go.)
+    if apart && time != asked && time_on_timeline(session, timeline, time).ok() != Some(time) {
+        return Err(CHAPTER_TOO_NEAR.to_string());
+    }
     let name = opt_str(params, "name")?;
 
     let index = session
@@ -3310,6 +3322,19 @@ fn gop_chapter_time(
     let _same = disccraft_dvd::ProjectLook::new(project);
     let rate = project.settings.frame_rate();
     let frame = rate.frame_at(rate.snap_nearest(time));
+    // M6.1757: the other chapters, that one added `apart` keeps from (M6.1777: in the frames of the timeline's timecode).
+    let apart = (pick == GopPick::Apart).then(|| {
+        let others = (found.chapters.iter().enumerate())
+            .filter(|(index, _)| Some(*index) != moving)
+            .map(|(_, chapter)| chapter.time);
+        Apart::new(timecode_rate(project, timeline), others)
+    });
+    // Where it goes where it is not put on a GOP.
+    let as_put = |time: Tick| {
+        apart
+            .as_ref()
+            .map_or(Ok(time), |apart| apart.put(time, rate))
+    };
     // The places a chapter can go to: where each clip starts, and its GOPs.
     let mut starts = Vec::new();
     let mut offset = 0_i64;
@@ -3319,7 +3344,7 @@ fn gop_chapter_time(
             .get(&video)
             .map(|asset| asset.media_file().into_owned())
         else {
-            return Ok(time);
+            return as_put(time);
         };
         let known = (files.0).entry(video).or_insert_with(|| {
             let gops = gops_of(cache, project, video, &path)
@@ -3330,14 +3355,14 @@ fn gop_chapter_time(
         let empty = offset;
         offset = offset.saturating_add(i64::from(found.video_gap(clip)));
         if (empty..offset).contains(&frame) {
-            return Ok(time);
+            return as_put(time);
         }
         let frames = match &gops {
             Some(gops) => gops.frames,
             None => {
                 match (known.1).get_or_insert_with(|| frames_of(cache, project, video, &path)) {
                     Ok(frames) => *frames,
-                    Err(_) => return Ok(time),
+                    Err(_) => return as_put(time),
                 }
             }
         };
@@ -3357,7 +3382,7 @@ fn gop_chapter_time(
             ),
             None if (offset..next).contains(&frame) => {
                 let Some(groups) = hd_mpeg2_groups(project, video, &path) else {
-                    return Ok(time);
+                    return as_put(time);
                 };
                 let within = groups
                     .into_iter()
@@ -3372,7 +3397,7 @@ fn gop_chapter_time(
     // M6.1335: a timeline with no video (a sound-only one, whose black is made with a GOP at each chapter) takes a chapter
     // on any frame; M6.1344: so does the black after the video, up to the end of the sound.
     if starts.is_empty() || frame >= offset {
-        return Ok(rate.tick_of(frame));
+        return as_put(rate.tick_of(frame));
     }
     let taken = |frame: i64| {
         let at = rate.tick_of(frame);
@@ -3384,6 +3409,14 @@ fn gop_chapter_time(
     };
     let to = match pick {
         GopPick::AtOrBefore => crate::gop::chapter_frame(&starts, frame, taken),
+        // M6.1757: and 0.4 seconds or more from the others. M6.1777, as Encore CS6's (docs/encore-behavior.md 9.164): the
+        // GOP it goes to first (the next when the one at or before has a chapter) goes on to the next when it is near one.
+        // (Only the one at or before went on, and that next was the last.)
+        GopPick::Apart => {
+            let near =
+                |frame: i64| (apart.as_ref()).is_some_and(|apart| apart.near(rate.tick_of(frame)));
+            crate::gop::apart_chapter_frame(&starts, frame, taken, near)
+        }
         GopPick::Moved => crate::gop::moved_chapter_frame(&starts, frame, taken),
         GopPick::Nearest => {
             // Between the chapters beside it: they keep their order.
@@ -3398,14 +3431,105 @@ fn gop_chapter_time(
             crate::gop::nearest_chapter_frame(&starts, frame, bounds, taken)
         }
     };
+    let refused = if apart.is_some() {
+        CHAPTER_TOO_NEAR
+    } else {
+        CHAPTER_GOP_TAKEN
+    };
     to.map(|frame| rate.tick_of(frame))
-        .ok_or_else(|| CHAPTER_GOP_TAKEN.to_string())
+        .ok_or_else(|| refused.to_string())
+}
+
+/// M6.1757: how many frames of `rate` Encore CS6 keeps a chapter it adds from the others: M6.1777, the fewest as long as
+/// 0.4 seconds or longer, in the frames of the timeline's timecode (docs/encore-behavior.md 9.163 and 9.164): 12 of 29.97,
+/// 10 of 25 and of 23.976, 24 of 59.94 (20 of 50). (It was 12 of NTSC and 10 of PAL, the TV standard's, on every
+/// timeline.)
+fn chapter_apart_frames(rate: FrameRate) -> i64 {
+    // 0.4 × num / den, up: (2 num + 5 den − 1) / (5 den).
+    let (num, den) = (i128::from(rate.num), i128::from(rate.den));
+    let five = den.saturating_mul(5);
+    if num <= 0 || five <= 0 {
+        return 1;
+    }
+    let up = num.saturating_mul(2).saturating_add(five - 1) / five;
+    i64::try_from(up).unwrap_or(i64::MAX).max(1)
+}
+
+/// M6.1757: whether a chapter at `frame` is less than `apart` frames from one of those at `others`.
+fn near_any(others: &[i64], frame: i64, apart: i64) -> bool {
+    (others.iter()).any(|other| other.abs_diff(frame) < apart.unsigned_abs())
+}
+
+/// M6.1757: what a chapter added `"apart"` keeps from the other chapters ([`gop_chapter_time`]). M6.1777: 0.4 seconds in
+/// the frames of the timeline's timecode ([`timecode_rate`], [`chapter_apart_frames`]), as Encore CS6 keeps them on a
+/// timeline of each rate (docs/encore-behavior.md 9.164: 10 frames of a Blu-ray's 23.976, 24 of its 59.94): they were the
+/// TV standard's frames, 12 of 29.97 (0.4004 seconds) on a 23.976 timeline too, and one put 12 of them after another went
+/// between two frames of 23.976, shown on either.
+struct Apart {
+    /// The rate of the timeline's timecode.
+    shown: FrameRate,
+    /// How many of its frames it keeps from each other chapter.
+    frames: i64,
+    /// The frames (of `shown`) of the other chapters.
+    others: Vec<i64>,
+}
+
+impl Apart {
+    /// What one added to a timeline of timecodes of rate `shown` keeps from the chapters at `others`.
+    fn new(shown: FrameRate, others: impl IntoIterator<Item = Tick>) -> Self {
+        let frame = |time: Tick| shown.frame_at(shown.snap_nearest(time));
+        Self {
+            shown,
+            frames: chapter_apart_frames(shown),
+            others: others.into_iter().map(frame).collect(),
+        }
+    }
+
+    /// The frame of the timeline's timecode nearest `time`.
+    fn frame(&self, time: Tick) -> i64 {
+        self.shown.frame_at(self.shown.snap_nearest(time))
+    }
+
+    /// Whether a chapter at `time` is less than 0.4 seconds from another one.
+    fn near(&self, time: Tick) -> bool {
+        near_any(&self.others, self.frame(time), self.frames)
+    }
+
+    /// M6.1757: where a chapter asked for at `time` goes where [`gop_chapter_time`] does not put it on a GOP: there, or,
+    /// less than 0.4 seconds after another one, that far after it, else less than that before one, that far before it,
+    /// as Encore CS6 adds one in a clip it transcodes (docs/encore-behavior.md 9.163); none ([`CHAPTER_TOO_NEAR`]) where
+    /// that is less than 0.4 seconds from another one too. (M6.1777: on the frame of `rate`, the TV standard's, where a
+    /// chapter goes, nearest it.)
+    fn put(&self, time: Tick, rate: FrameRate) -> Result<Tick, String> {
+        let (frame, apart) = (self.frame(time), self.frames);
+        let before = (self.others.iter().copied())
+            .filter(|other| *other <= frame && frame.saturating_sub(*other) < apart)
+            .max();
+        let after = (self.others.iter().copied())
+            .filter(|other| *other > frame && other.saturating_sub(frame) < apart)
+            .min();
+        let to = match (before, after) {
+            (Some(before), _) => before.saturating_add(apart),
+            (None, Some(after)) => after.saturating_sub(apart),
+            (None, None) => return Ok(time),
+        };
+        if to < 0 || near_any(&self.others, to, apart) {
+            return Err(CHAPTER_TOO_NEAR.to_string());
+        }
+        Ok(rate.tick_of(rate.frame_at(rate.snap_nearest(self.shown.tick_of(to)))))
+    }
 }
 
 /// The error of a chapter added or moved where the GOP it would go to has a chapter already ([`gop_chapter_time`]):
 /// nothing was changed. M6.1652: the window says nothing of it when a chapter is moved, as Encore CS6, which leaves the
 /// chapter where it was (docs/encore-behavior.md 9.150).
 pub const CHAPTER_GOP_TAKEN: &str = "there is already a chapter at this GOP";
+
+/// M6.1757: the error of a chapter added `"apart"` where it would go less than 0.4 seconds from another one
+/// ([`gop_chapter_time`]): nothing was changed. The window says nothing of it, as Encore CS6 adds none there
+/// (docs/encore-behavior.md 9.163).
+pub const CHAPTER_TOO_NEAR: &str =
+    "there is already a chapter less than 0.4 seconds from where this one would go";
 
 /// Which GOP [`gop_chapter_time`] takes for a chapter.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3415,6 +3539,10 @@ enum GopPick {
     AtOrBefore,
     /// M6.1323: the nearest one: a chapter a clip came under, as Encore CS6's build moves it.
     Nearest,
+    /// M6.1757: [`Self::AtOrBefore`], 0.4 seconds or more from the other chapters ([`Apart`]): a chapter added by the
+    /// window's Add Chapter Point, as Encore CS6 adds one (docs/encore-behavior.md 9.163; M6.1777:
+    /// [`crate::gop::apart_chapter_frame`], 9.164).
+    Apart,
     /// M6.1652: the nearest one, or none when a chapter is already there: a chapter moved, as Encore CS6 puts one
     /// dragged by its marker or given a time in its Properties (docs/encore-behavior.md 9.150; it went where one is
     /// added before).
@@ -3422,13 +3550,13 @@ enum GopPick {
 }
 
 /// M6.1652: where the GOPs of the MPEG-1 or MPEG-2 video of `asset` at `path` start when the disc converts it, for
-/// [`gop_chapter_time`] only: Encore CS6 puts a chapter on the GOPs of such a file (an elementary stream or a program
-/// stream, which it calls MPEG video) in a DVD and in a Blu-ray project alike, also one set to be transcoded and one it
-/// is to transcode for the disc (an SD file in an HD Blu-ray project, an HD file in a DVD project), but not those of a
-/// transport stream, H.264 or DV (docs/encore-behavior.md 9.150). Only for a file at the disc's rate, counted in the
-/// timeline's frames as they are (frames of another length are not measured), and not one whose pictures are put on by
-/// their times (M6.1082). Its length is the clip's ([`frames_of`]); the GOPs [`gops_of`] has for video that goes on the
-/// disc as it is come first.
+/// [`gop_chapter_time`] and (M6.1749) the Alt steps, [`gop_step`], only: Encore CS6 puts a chapter on the GOPs of such a
+/// file (an elementary stream or a program stream, which it calls MPEG video) in a DVD and in a Blu-ray project alike,
+/// also one set to be transcoded and one it is to transcode for the disc (an SD file in an HD Blu-ray project, an HD file
+/// in a DVD project), but not those of a transport stream, H.264 or DV (docs/encore-behavior.md 9.150), and steps to
+/// them (9.162). Only for a file at the disc's rate, counted in the timeline's frames as they are (frames of another
+/// length are not measured), and not one whose pictures are put on by their times (M6.1082). Its length is the clip's
+/// ([`frames_of`]); the GOPs [`gops_of`] has for video that goes on the disc as it is come first.
 fn converted_mpeg_gops(
     cache: &mut crate::gop::GopCache,
     project: &disccraft_project::Project,
@@ -3489,10 +3617,15 @@ fn run_step_gop(session: &mut Session, params: &Value) -> CommandResult {
     )]))
 }
 
-/// From the frame at `time`, the first frame of the next GOP (`forward`) or of the GOP before it, in a clip whose MPEG-2
-/// goes on the disc as it is: its GOPs inside the clip's trim, where the clip starts and where it ends (each starts a GOP
-/// on the disc). `None` where the frame stepped over is in a clip that is converted for the disc (its GOPs are the
-/// build's), or of H.264 or another video that is not MPEG-2, in the empty stretch in front of a clip, or past the end.
+/// From the frame at `time`, the first frame of the next GOP (`forward`) or of the one before it, as Encore CS6's Step
+/// Forward and Step Backward go with Alt held (M6.1749, docs/encore-behavior.md 9.162): where the frame at the playhead is
+/// in a clip whose GOPs are known, MPEG-2 that goes on the disc as it is, or (as Encore's, which steps by the file's GOPs
+/// before it is transcoded) an MPEG-1 or MPEG-2 file that is converted ([`converted_mpeg_gops`]). Forward, to the next
+/// GOP inside a clip's trim, in the clips after it too: not to where a clip starts or ends (Encore's goes from the last
+/// GOP of a clip to the second of the next, and from the last of the timeline nowhere). Back, to the GOP before it or
+/// where a clip starts. `None` where there is none to go to, and where the frame at the playhead is in a clip whose GOPs
+/// are not known (H.264, video converted from another rate), in the empty stretch in front of a clip, or past the end of
+/// the video: the playhead stays, as Encore's (M6.1308 stepped a frame there, and went to where a clip ends).
 fn gop_step(
     session: &mut Session,
     timeline: TimelineId,
@@ -3506,22 +3639,11 @@ fn gop_step(
         .ok_or_else(|| format!("timeline {} does not exist", timeline.0))?;
     let rate = session.project.settings.frame_rate();
     let frame = rate.frame_at(rate.snap_nearest(time));
-    // The frame stepped over: the one at the playhead going forward, the one before it going back.
-    let over = if forward {
-        frame
-    } else {
-        frame.saturating_sub(1)
-    };
-    if over < 0 {
-        return Ok(Some(Tick::ZERO));
-    }
+    // Each clip: where it starts and ends on the timeline, and where its GOPs start in its file's frames, when known.
+    let mut clips = Vec::new();
     let mut offset = 0_i64;
     for (clip, video) in found.videos().into_iter().enumerate() {
-        let empty = offset;
         offset = offset.saturating_add(i64::from(found.video_gap(clip)));
-        if (empty..offset).contains(&over) {
-            return Ok(None);
-        }
         let Some(path) = session
             .project
             .assets
@@ -3530,7 +3652,8 @@ fn gop_step(
         else {
             return Ok(None);
         };
-        let gops = gops_of(&mut session.gops, &session.project, video, &path);
+        let gops = gops_of(&mut session.gops, &session.project, video, &path)
+            .or_else(|| converted_mpeg_gops(&mut session.gops, &session.project, video, &path));
         let frames = match &gops {
             Some(gops) => gops.frames,
             None => match file_frames(session, video, &path) {
@@ -3542,30 +3665,71 @@ fn gop_step(
         let first = i64::from(trim.start);
         let end = trim.end.map_or(frames, |end| i64::from(end).min(frames));
         let next = offset.saturating_add(end.saturating_sub(first).max(0));
-        if !(offset..next).contains(&over) {
-            offset = next;
-            continue;
-        }
-        let starts = match gops {
-            Some(gops) => gops.starts.clone(),
-            None => match hd_mpeg2_groups(&session.project, video, &path) {
-                Some(groups) => groups,
-                None => return Ok(None),
-            },
+        clips.push(StepClip {
+            video,
+            path,
+            start: offset,
+            end: next,
+            first,
+            last: end,
+            gops: gops.map(|gops| gops.starts.clone()),
+        });
+        offset = next;
+    }
+    let Some(under) = clips
+        .iter()
+        .position(|clip| (clip.start..clip.end).contains(&frame))
+    else {
+        return Ok(None);
+    };
+    let order: Vec<usize> = if forward {
+        (under..clips.len()).collect()
+    } else {
+        (0..=under).rev().collect()
+    };
+    for index in order {
+        let Some(clip) = clips.get(index) else {
+            return Ok(None);
         };
-        let points = starts
+        // (An HD Blu-ray's transport stream's, found only for the clips stepped through.)
+        let Some(starts) = clip
+            .gops
+            .clone()
+            .or_else(|| hd_mpeg2_groups(&session.project, clip.video, &clip.path))
+        else {
+            return Ok(None);
+        };
+        let inside = starts
             .into_iter()
-            .filter(|start| *start > first && *start < end)
-            .map(|start| start.saturating_sub(first).saturating_add(offset))
-            .chain([offset, next]);
+            .filter(|start| *start > clip.first && *start < clip.last)
+            .map(|start| start.saturating_sub(clip.first).saturating_add(clip.start));
         let to = if forward {
-            points.filter(|point| *point > frame).min()
+            inside.filter(|point| *point > frame).min()
         } else {
-            points.filter(|point| *point < frame).max()
+            inside
+                .chain([clip.start])
+                .filter(|point| *point < frame)
+                .max()
         };
-        return Ok(to.map(|frame| rate.tick_of(frame)));
+        if let Some(to) = to {
+            return Ok(Some(rate.tick_of(to)));
+        }
     }
     Ok(None)
+}
+
+/// A clip of a timeline as [`gop_step`] steps through it, in frames.
+struct StepClip {
+    video: AssetId,
+    path: std::path::PathBuf,
+    /// Where it starts on the timeline, and where it ends.
+    start: i64,
+    end: i64,
+    /// The frames of its file it plays: from `first` up to `last`.
+    first: i64,
+    last: i64,
+    /// Where the GOPs of its file start (its frames), when they are known before an HD Blu-ray's are looked for.
+    gops: Option<Vec<i64>>,
 }
 
 fn run_remove_chapter(session: &mut Session, params: &Value) -> CommandResult {

@@ -6,7 +6,8 @@
 //! mark outside its play item and First Playback or Top Menu pointing at a movie object that is not there (HDMV).
 //! M6.714: a title set's own menus in a menu VOBS (as another tool lays them out) pass, and a menu cell past that VOBS
 //! is named. Hostile IFO, MPLS, CLPI, index and movie object files never make it panic. M6.1532: a folder that holds a
-//! DVD and a Blu-ray built one after the other says so, and the check is of the one asked for.
+//! DVD and a Blu-ray built one after the other says so, and the check is of the one asked for. M6.1775: the check of the
+//! streams reads a DVD's VOBs, and tells a sequence header that is not as the video attributes of its VOBS say.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -18,7 +19,9 @@ use disccraft_project::{DiscKind, Link, Project, Tick};
 use disccraft_test_support::TempDir;
 use disccraft_udf::image::{ImageFile, dvd_file_order, write_dvd_iso};
 use disccraft_udf::tree::{TreeFile, write_udf250_iso_with_dirs};
-use disccraft_vm::{DiscFormat, Severity, VerifyReport, verify_disc, verify_disc_as};
+use disccraft_vm::{
+    DiscFormat, Severity, VerifyReport, verify_disc, verify_disc_as, verify_streams,
+};
 
 const TICKS_PER_SECOND: i64 = 254_016_000_000;
 
@@ -687,6 +690,118 @@ fn a_built_blu_ray_passes_and_each_defect_is_named_alike_in_its_folder_and_image
     }
 }
 
+/// M6.1775: the check of the streams (`check-disc --streams`) reads the video of a built DVD's VOBs too, each sequence
+/// header against the video attributes of its VOBS (the disc's menus' and the title set's titles'): a built DVD passes,
+/// and tells what each VOBS is, in its folder and its image. A copy whose title has a sequence header of 16:9 in the 4:3
+/// title set, and one of another of a DVD's sizes, has them told alike in its folder and its image: an error and a
+/// warning, and where the headers change. (Before, nothing of the VOBs was read: they passed.)
+#[test]
+fn a_built_dvds_video_is_checked_against_its_attributes() {
+    let dir = TempDir::new("verify-dvd-video").unwrap();
+    let (folder, iso) = built(&project(&dir, DiscKind::Dvd), &dir);
+    let said = |report: &VerifyReport| -> Vec<(Severity, String, String)> {
+        let problems = report.problems.iter();
+        let told = problems.map(|problem| {
+            (
+                problem.severity,
+                problem.file.clone(),
+                problem.message.clone(),
+            )
+        });
+        told.collect()
+    };
+    let mut facts = Vec::new();
+    for disc in [&folder, &iso] {
+        let report = verify_streams(disc);
+        passes(&report, &disc.display().to_string());
+        assert_eq!(count(&report, "VOBS"), 2, "{:?}", report.checked);
+        let all: Vec<String> = report
+            .streams
+            .iter()
+            .flat_map(|stream| stream.lines.clone())
+            .collect();
+        assert!(
+            all.contains(&"a title set's titles (VTS): VTS_01_0.IFO's VTS_V_ATR says MPEG-2, 720x480 (NTSC), 4:3".to_string()),
+            "{all:#?}"
+        );
+        assert!(
+            all.contains(&"the disc's menus (VMGM): VIDEO_TS.IFO's VMGM_V_ATR says MPEG-2, 720x480 (NTSC), 4:3".to_string()),
+            "{all:#?}"
+        );
+        facts.push(report.streams);
+    }
+    assert_eq!(facts[0], facts[1]);
+
+    let vob = |copy: &Path| copy.join("VIDEO_TS").join("VTS_01_1.VOB");
+    let headers = |data: &[u8]| -> Vec<usize> {
+        (data.windows(4).enumerate())
+            .filter(|(at, code)| *code == [0, 0, 1, 0xB3] && at % 2048 + 12 < 2048)
+            .map(|(at, _)| at)
+            .collect()
+    };
+    for (name, change, wanted) in [
+        (
+            "wide",
+            0x30_u8,
+            (
+                Severity::Error,
+                "aspect ratio code 3 (16:9), frame rate code 4 (29.97); VTS_01_0.IFO's VTS_V_ATR says MPEG-2, 720x480 (NTSC), 4:3",
+            ),
+        ),
+        (
+            "narrow",
+            0x00,
+            (
+                Severity::Warning,
+                "MPEG-2, 704x480, aspect ratio code 2 (4:3), frame rate code 4 (29.97); VTS_01_0.IFO's VTS_V_ATR says MPEG-2, 720x480 (NTSC), 4:3",
+            ),
+        ),
+    ] {
+        let copy = dir.join(name);
+        copy_tree(&folder, &copy);
+        let mut data = std::fs::read(vob(&copy)).unwrap();
+        let found = headers(&data);
+        assert!(found.len() >= 2, "{name}: {found:?}");
+        let at = found[1];
+        if change == 0x30 {
+            data[at + 7] = data[at + 7] & 0x0F | 0x30;
+        } else {
+            // 704 across: 0x2C0.
+            data[at + 4] = 0x2C;
+            data[at + 5] &= 0x0F;
+        }
+        std::fs::write(vob(&copy), &data).unwrap();
+        let image = dir.join(format!("{name}.iso"));
+        dvd_image(&copy, &image);
+        assert!(
+            verify_disc(&copy).passed(),
+            "{name}: the structure is as it was"
+        );
+        let (in_folder, in_image) = (verify_streams(&copy), verify_streams(&image));
+        assert_eq!(said(&in_folder), said(&in_image), "{name}");
+        let told = said(&in_folder);
+        let file = "VIDEO_TS/VTS_01_1.VOB".to_string();
+        assert!(
+            told.iter().any(
+                |(severity, own, message)| (*severity, own) == (wanted.0, &file)
+                    && message.contains(wanted.1)
+            ),
+            "{name}: {told:#?}"
+        );
+        assert!(
+            told.iter().any(|(severity, own, message)| (*severity, own)
+                == (Severity::Warning, &file)
+                && message.starts_with("the sequence header says")),
+            "{name}: {told:#?}"
+        );
+        assert_eq!(
+            in_folder.passed(),
+            wanted.0 == Severity::Warning,
+            "{name}: {told:#?}"
+        );
+    }
+}
+
 /// The kinds of `report`'s problems.
 fn kinds(report: &VerifyReport) -> Vec<&'static str> {
     report.problems.iter().map(|problem| problem.kind).collect()
@@ -803,7 +918,9 @@ fn one_disc_in_the_images(dir: &Path, project: &Project, format: DiscFormat, nam
     let image = verify_disc(&iso);
     assert_eq!(image.format, Some(format));
     passes(&image, "the image of the folder");
-    let built_iso = dir.join("built.iso");
+    // Its own file, as the image of the folder: the one built of the other project is of the other disc, which a
+    // build does not replace (M6.1800).
+    let built_iso = dir.join(format!("built-{name}"));
     let report = build(project, &options_in(dir, OutputKind::Iso, &built_iso)).unwrap();
     assert!(report.other_discs.is_empty());
     let image = verify_disc(&built_iso);

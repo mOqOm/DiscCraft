@@ -246,7 +246,9 @@ timeline's own items (**Add Chapter Point Here** and the rest) are in the right-
 **Fix Gaps** is for a Blu-ray title whose frame is not 720x480 (an HD title, or PAL), which needs 5 frames between two
 subtitles of a track, as in Encore. There the heading of a track with subtitles closer than that shows a warning
 (**Clips don't have safe gaps for BD export.** when you point at it) and the clips' edges at each such gap are marked
-in red. **Fix Gaps** (in the right-click of a subtitle clip, of the track where it has no clip, and of its heading) is
+in red (while the title's video file is still being read, just after the project is opened, by the disc's format, and
+by the title's own once the file is read). **Fix Gaps** (in the right-click of a subtitle clip, of the track where it
+has no clip, and of its heading) is
 greyed out until a gap of its track is less than 5 frames. It widens every such gap of the track, whichever clips are
 chosen, as Encore CS6 does: of the frames a gap lacks, the subtitle before ends half sooner (rounded down) and the one
 after starts the rest later; a subtitle that would be shorter than 12 frames stays as it is, and so does its side of

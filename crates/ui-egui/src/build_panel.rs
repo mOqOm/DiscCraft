@@ -167,10 +167,10 @@ impl BuildJob {
 /// updated, and one that reached 1 taken off. (M6.1671: a step encoded again to keep to its bit rate is the same step,
 /// told as being encoded again.)
 fn note_step(steps: &mut Vec<(String, f32, Instant)>, step: &str, fraction: f32, now: Instant) {
-    let (name, _) = step_again(step);
+    let (name, _) = step_of(step);
     let found = steps
         .iter()
-        .position(|(known, _, _)| step_again(known).0 == name);
+        .position(|(known, _, _)| step_of(known).0 == name);
     match (found, fraction >= 1.0) {
         (Some(index), true) => {
             let _ = steps.remove(index);
@@ -202,6 +202,8 @@ pub(crate) struct Usage {
     pub(crate) subtitle_bytes: u64,
     /// M6.498: what multiplexing adds to the streams (part of `estimated_bytes`).
     pub(crate) mux_bytes: u64,
+    /// M6.1694: what the file system and the navigation files take (part of `estimated_bytes`).
+    pub(crate) file_system_bytes: u64,
     /// M6.498: a DVD9's layers at a manual layer break: (layer 0, the most layer 0 holds, layer 1), in bytes.
     pub(crate) layers: Option<(u64, u64, u64)>,
     /// M6.1357: about what each clip of each timeline takes, by the timeline's id (the Encoded of a clip's sheet).
@@ -369,6 +371,7 @@ pub(crate) fn parse_usage(value: &Value) -> Option<Usage> {
         menu_bytes: get_u64(object, &["menuBytes"]).unwrap_or(0),
         subtitle_bytes: get_u64(object, &["subtitleBytes"]).unwrap_or(0),
         mux_bytes: get_u64(object, &["muxBytes"]).unwrap_or(0),
+        file_system_bytes: get_u64(object, &["fileSystemBytes"]).unwrap_or(0),
         layers,
         clips,
         fitted_bytes: get_u64(object, &["fittedBytes"]).unwrap_or(0),
@@ -444,29 +447,44 @@ pub(crate) fn percent_text(fraction: f32) -> String {
 }
 
 /// The words for a step a build reports: writing the image, or transcoding a medium (its name), or (M6.1671)
-/// transcoding it again because it came out over its bit rate.
+/// transcoding it again because it came out over its bit rate, or (M6.1739) reading it.
 pub(crate) fn step_text(step: &str) -> String {
     if step == STEP_IMAGE {
         tl!("Writing the disc image").to_owned()
     } else if step == disccraft_build::STEP_FILES {
         tl!("Taking out the disc image's files").to_owned()
     } else {
-        match step_again(step) {
-            (name, true) => tlf!(
+        match step_of(step) {
+            (name, StepIs::Again) => tlf!(
                 "Transcoding {name} again to keep to its bit rate",
                 name = name
             ),
-            (name, false) => tlf!("Transcoding {name}", name = name),
+            (name, StepIs::Read) => tlf!("Reading {name}…", name = name),
+            (name, StepIs::Transcoded) => tlf!("Transcoding {name}", name = name),
         }
     }
 }
 
-/// M6.1671: `step`'s name, and whether it says it is transcoded again to keep to its bit rate
-/// ([`disccraft_build::STEP_AGAIN`] after the name).
-fn step_again(step: &str) -> (&str, bool) {
-    match step.strip_suffix(disccraft_build::STEP_AGAIN) {
-        Some(name) => (name, true),
-        None => (step, false),
+/// What a step a build reports is of the medium it names ([`step_of`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StepIs {
+    /// Transcoded.
+    Transcoded,
+    /// M6.1671: transcoded again to keep to its bit rate ([`disccraft_build::STEP_AGAIN`] after the name).
+    Again,
+    /// M6.1739: read (H.264 that goes on a Blu-ray as it is, for its HRD messages: [`disccraft_build::STEP_READ`] after the
+    /// name). The progress stood still while it was, a minute or more for a long recording on a hard disk.
+    Read,
+}
+
+/// `step`'s name, and what it says is done with it ([`StepIs`]): one step whatever it is.
+fn step_of(step: &str) -> (&str, StepIs) {
+    if let Some(name) = step.strip_suffix(disccraft_build::STEP_AGAIN) {
+        (name, StepIs::Again)
+    } else if let Some(name) = step.strip_suffix(disccraft_build::STEP_READ) {
+        (name, StepIs::Read)
+    } else {
+        (step, StepIs::Transcoded)
     }
 }
 
@@ -593,7 +611,8 @@ impl DiscCraftApp {
     }
 
     /// Where a build goes when the Location box is empty: next to the saved project (else in the home folder),
-    /// named after the project — a `<name>_DVD` / `<name>_BD` folder, `<name>.iso`, or a `<name>_DDP` folder.
+    /// named after the project — a `<name>_DVD` / `<name>_BD` folder, a `<name>_DVD.iso` / `<name>_BD.iso` image, or a
+    /// `<name>_DDP` folder.
     /// The options a render into the build's cache would use now: the Location as the build panel has it (its
     /// default when empty). `None` when that is not a valid path.
     pub(crate) fn cache_options(&self) -> Option<BuildOptions> {
@@ -759,9 +778,11 @@ impl DiscCraftApp {
             disccraft_project::DiscKind::Dvd => "DVD",
             disccraft_project::DiscKind::BluRay => "BD",
         };
+        // M6.1800: an image is named for its kind of disc too, as a folder is: a project's DVD and Blu-ray images were
+        // both `<name>.iso`, and the one built later took the place of the other without a word.
         let after = match output {
             OutputKind::Folder => format!("_{kind}"),
-            OutputKind::Iso => ".iso".to_owned(),
+            OutputKind::Iso => format!("_{kind}.iso"),
             OutputKind::Ddp => "_DDP".to_owned(),
         };
         // M6.1510: a whole name Windows takes for no device (`CON_.iso` for a disc named `CON`, `CON_DVD` as it was), with
@@ -1012,7 +1033,7 @@ impl DiscCraftApp {
     pub(crate) fn build_target_now(&mut self) -> Option<PathBuf> {
         if self.disc.chosen {
             if self.disc.recorder.is_none() {
-                self.status = tl!("No recorder").to_owned();
+                self.status = self.no_recorder_words();
                 return None;
             }
             self.build_output = OutputKind::Iso;
@@ -1153,12 +1174,18 @@ impl DiscCraftApp {
             self.status = tl!("The destination path is not valid.").to_string();
             return;
         };
-        self.status =
-            match disccraft_build::revert_to_original(&self.session.project, &options, asset) {
-                Ok(_) => tl!("Reverted to the original").to_string(),
-                Err(error) => error,
-            };
-        self.transcode_dirty = true;
+        // M6.1718: once what is worked out of the project's videos on threads of their own is known (the window goes on):
+        // the transcodes are found by the rates of the titles, which depend on it (a Matroska file's video, read through
+        // for its bytes and frames). Without it, the window's thread would take the rates as they are without it and look
+        // for the asset's transcodes under other names, leaving them in the cache.
+        self.after_looking(move |app| {
+            app.status =
+                match disccraft_build::revert_to_original(&app.session.project, &options, asset) {
+                    Ok(_) => tl!("Reverted to the original").to_string(),
+                    Err(error) => error,
+                };
+            app.transcode_dirty = true;
+        });
     }
 
     /// Whether `asset` is a video (what Locate Transcoded File applies to).
@@ -1280,15 +1307,17 @@ impl DiscCraftApp {
         }
         let time = elapsed_text(self.transcode_job.elapsed_seconds());
         self.status = match self.transcode_job.current_progress() {
-            Some((step, fraction)) => match step_again(&step) {
+            Some((step, fraction)) => match step_of(&step) {
                 // M6.1671: made again because it came out over its bit rate.
-                (name, true) => tlf!(
+                (name, StepIs::Again) => tlf!(
                     "Transcoding {step} again to keep to its bit rate: {percent}% ({time})",
                     step = name,
                     percent = (fraction * 100.0).round() as u32,
                     time = time
                 ),
-                (name, false) => tlf!(
+                // M6.1739: read for its HRD messages.
+                (name, StepIs::Read) => tlf!("Reading {name}…", name = name),
+                (name, StepIs::Transcoded) => tlf!(
                     "Transcoding {step}: {percent}% ({time})",
                     step = name,
                     percent = (fraction * 100.0).round() as u32,
@@ -1433,6 +1462,32 @@ mod step_tests {
         );
         note_step(&mut steps, "HD: movie", 1.0, now);
         assert_eq!(names(&steps), [("HD: other".to_owned(), 0.2)]);
+    }
+
+    /// M6.1739: a medium read for its HRD messages after it was taken out of its file (H.264 that goes on a Blu-ray as it is)
+    /// is a step that says so ("Reading …"), one bar with the step of its file, and goes when it reaches 1. The bar of its
+    /// file went at the end of its taking out, and nothing moved while it was read (a minute or more of a long recording on a
+    /// hard disk).
+    #[test]
+    fn a_step_read_is_one_step_that_says_so() {
+        let now = Instant::now();
+        let read = format!("HD: movie{}", disccraft_build::STEP_READ);
+        let mut steps = Vec::new();
+        note_step(&mut steps, "HD: movie", 0.5, now);
+        note_step(&mut steps, &read, 0.25, now);
+        let names = |steps: &Vec<(String, f32, Instant)>| -> Vec<(String, f32)> {
+            steps
+                .iter()
+                .map(|(name, fraction, _)| (name.clone(), *fraction))
+                .collect()
+        };
+        assert_eq!(names(&steps), [(read.clone(), 0.25)]);
+        assert_eq!(
+            step_text(&read),
+            tlf!("Reading {name}…", name = "HD: movie")
+        );
+        note_step(&mut steps, &read, 1.0, now);
+        assert_eq!(names(&steps), []);
     }
 
     /// M6.497: the steps that run side by side are kept in the order they began, updated as they go, and let go
@@ -1586,7 +1641,11 @@ mod location_tests {
                 .unwrap_or_default()
         };
         "nul".clone_into(&mut app.session.project.settings.name);
-        assert_eq!(name_of(&app, disccraft_build::OutputKind::Iso), "nul_.iso");
+        // (M6.1800: an image has its kind of disc after the name, as a folder.)
+        assert_eq!(
+            name_of(&app, disccraft_build::OutputKind::Iso),
+            "nul_DVD.iso"
+        );
         // A name that is no device's as a whole is as it was.
         assert_eq!(name_of(&app, disccraft_build::OutputKind::Ddp), "nul_DDP");
         "Movie.".clone_into(&mut app.session.project.settings.name);
@@ -1600,7 +1659,7 @@ mod location_tests {
             .clone_into(&mut app.session.project.settings.name);
         let long = name_of(&app, disccraft_build::OutputKind::Iso);
         assert!(
-            long.ends_with("長.iso")
+            long.ends_with("長_DVD.iso")
                 && disccraft_project::name_units(&long) <= disccraft_project::MOST_NAME_UNITS,
             "{long}"
         );
@@ -1626,8 +1685,38 @@ mod location_tests {
             app.default_build_path()
                 .display()
                 .to_string()
-                .ends_with(&wanted.replace("movie_DVD", "movie.iso"))
+                .ends_with(&wanted.replace("movie_DVD", "movie_DVD.iso"))
         );
+    }
+
+    /// M6.1800: a project's images are named for the kind of disc by default, as its folders are (`<name>_DVD.iso`,
+    /// `<name>_BD.iso`): both were `<name>.iso`, and the Blu-ray image built after the DVD's took its place without a
+    /// word (or the other way). One DiscCraft filled in goes along when the kind of disc changes.
+    #[test]
+    fn a_projects_images_are_named_for_their_kind_of_disc() {
+        use disccraft_build::OutputKind;
+        let (mut window, home) = unsaved("Both kinds");
+        window.app.build_output = OutputKind::Iso;
+        assert_eq!(
+            window.app.build_target_now(),
+            Some(home.join("Both kinds_DVD.iso"))
+        );
+        let _ = window.run("disc.setKind", serde_json::json!({ "kind": "bluRay" }));
+        let _ = window.settle();
+        assert_eq!(
+            window.app.build_target_now(),
+            Some(home.join("Both kinds_BD.iso"))
+        );
+        // A saved project's: beside it, after its file's name.
+        window.app.session.path = Some(PathBuf::from("S:/films/movie.dcproj"));
+        let name_of = |app: &crate::DiscCraftApp| {
+            app.default_build_path_for(OutputKind::Iso)
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+        };
+        assert_eq!(name_of(&window.app).as_deref(), Some("movie_BD.iso"));
+        window.app.session.project.settings.kind = disccraft_project::DiscKind::Dvd;
+        assert_eq!(name_of(&window.app).as_deref(), Some("movie_DVD.iso"));
     }
 
     /// M6.1403: the Location the user chose and the output are the project's when it is opened again (they went back
@@ -1838,7 +1927,7 @@ mod location_tests {
         transcode(&mut window.app, "one.m2v");
         window.app.build_output = OutputKind::Iso;
         let _ = window.settle();
-        let image = home.join("Stays the default.iso");
+        let image = home.join("Stays the default_DVD.iso");
         assert_eq!(window.app.build_target_now(), Some(image));
         assert!(found(&window.app, "one.m2v"));
 
@@ -1858,7 +1947,7 @@ mod location_tests {
         assert_eq!(window.app.build_target_now(), Some(renamed));
         assert!(found(&window.app, "one.m2v"));
         assert!(!home.join("Stays the default_DVD").exists());
-        assert!(!home.join("Stays the default.files").exists());
+        assert!(!home.join("Stays the default_DVD.files").exists());
     }
 }
 

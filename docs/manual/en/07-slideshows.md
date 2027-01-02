@@ -78,9 +78,13 @@ pops up over the slides ([16.1](16-bluray.md#161-pop-up-menus)). Operations turn
 The Monitor shows and plays the slideshow of the Slideshow Viewer while that viewer is in front (with the Timeline Viewer in
 front, its timeline), as in Encore. The pictures are drawn as the disc's: the slides, their Pan & Zoom, the transitions and
 the subtitles **Create Subtitle** makes. **Play** (Space) plays them with the slideshow's audio, and the slide on screen is
-chosen in the viewer as it plays. The step buttons and the arrow keys go one frame, **Previous Chapter** and **Next
-Chapter** go from slide to slide (after the last one, to the first), and the time can be typed. A click on a slide moves
-the playhead to where the transition into it ends (and a playback goes on from there). Deleting a slide while the show
+chosen in the viewer as it plays. The step buttons go one frame (past the end too, as in Encore; with Alt they do
+nothing), **Previous Chapter** and **Next Chapter** go from slide to slide (after the last one, to the first), and the
+time can be typed (past the end too). As in Encore, → and Page Down go to the next slide and ← and Page Up to the one
+before, End to the last slide and Home to the start, each where the transition into the slide ends and with the slide
+chosen in the viewer; from the last slide → goes nowhere, and from the first ← nowhere; past the end they go from the
+slide chosen. A click on a slide moves the playhead to where the transition into it ends (and a playback goes on from
+there). Deleting a slide while the show
 plays stops it, and the next slide is chosen and shown. A slideshow with audio and no slides plays the audio over black, and so does its title on the disc, its audio files one
 after another, as Encore's DVD does (Encore's Blu-ray build stops on it). A
 slide that waits for the remote (**Manual advance**) does not wait

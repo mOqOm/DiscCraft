@@ -13,7 +13,7 @@ use disccraft_test_support::{TempDir, ffmpeg, ffprobe};
 use disccraft_transcode::hd::{HdCodec, HdOptions, transcode_h264_range};
 use disccraft_transcode::{
     FrameReader, RateMode, Rendering, Standard, TranscodeOptions, is_paced_by_fields,
-    mp4_film_is_in_fields, times_are_rounded, transcode,
+    mp4_film_is_in_fields, starts_just_after_a_disc_picture, times_are_rounded, transcode,
 };
 use filmcraft_time::Tick;
 
@@ -345,6 +345,52 @@ fn a_file_cut_just_before_a_picture_starts_with_it() {
     }
     assert!(!disccraft_transcode::started_before_its_cut(&exact));
     assert!(!disccraft_transcode::started_before_its_cut(&whole));
+}
+
+/// M6.1789: a file whose pictures start a little after its sound (5 ms, as an MKV or MP4 copied out of a recording) shows each
+/// of them on the disc's picture nearest to its time. All of them but the first were one of the disc's late.
+#[test]
+fn pictures_just_after_the_sound_are_not_a_picture_late() {
+    let Some(ffmpeg) = ffmpeg() else {
+        eprintln!("ffmpeg not found; skipping");
+        return;
+    };
+    let dir = TempDir::new("nearest-pictures").unwrap();
+    for (name, rate, late, disc, first) in [
+        ("five.mkv", "30000/1001", "0.005", NTSC, 0),
+        ("five.mp4", "30000/1001", "0.005", NTSC, 0),
+        ("twelve.mkv", "30000/1001", "0.012", NTSC, 0),
+        ("forty.mkv", "30000/1001", "0.040", NTSC, 1),
+        // (In the second half of a picture: on the next one, as before.)
+        ("more.mkv", "30000/1001", "0.025", NTSC, 1),
+        ("even.mkv", "30000/1001", "0", NTSC, 0),
+        ("pal.mkv", "25", "0.005", PAL, 0),
+        ("film.mkv", "24000/1001", "0.005", FILM, 0),
+        ("fast.mkv", "60000/1001", "0.005", (60_000, 1001), 0),
+    ] {
+        let file = dir.join(name);
+        make(&ffmpeg, &file, rate, late);
+        let reader = FrameReader::open(&file).unwrap().on_a_disc_of(disc);
+        let found: Vec<usize> = (0..90)
+            .map(|index| {
+                let seconds = f64::from(index) * f64::from(disc.1) / f64::from(disc.0);
+                let (width, height, rgb) = reader.frame(seconds).unwrap();
+                let middle = (height / 2 * width + width / 2) * 3;
+                shown(rgb[usize::try_from(middle).unwrap()])
+            })
+            .collect();
+        let wanted: Vec<usize> = (0_usize..90)
+            .map(|index| index.saturating_sub(first) % 8)
+            .collect();
+        assert_eq!(found, wanted, "{name}");
+        assert_eq!(
+            starts_just_after_a_disc_picture(&file, disc),
+            !matches!(name, "more.mkv" | "even.mkv"),
+            "{name}"
+        );
+    }
+    // And on the disc.
+    assert!(steps(&dir.join("five.mkv")).iter().all(|step| *step == 1));
 }
 
 /// The steps between the first 40 pictures (modulo eight) of the 720p title of film's rate made of `input` from `from` on.

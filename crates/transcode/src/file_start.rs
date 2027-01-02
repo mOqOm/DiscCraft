@@ -10,6 +10,8 @@ use craft_media::isobmff::{self, Mp4File, Track};
 use craft_media::matroska::{self, Demuxer, MkvFile, OpenOptions};
 use filmcraft_time::Tick;
 
+use crate::frame_grid::Shown;
+
 /// Nanoseconds in a second.
 const SECOND: i128 = 1_000_000_000;
 /// How many pictures of a Matroska file are read to find its first one shown (the pictures of an H.264 or HEVC stream
@@ -328,6 +330,97 @@ impl CutStart {
     }
 }
 
+/// M6.1789: how much earlier than their times the pictures of an MP4, QuickTime or Matroska file are shown on a disc of (nearly)
+/// their own rate, when its first one starts a little after one of the disc's: 5 ms after its sound in an MKV that
+/// was copied out of a recording. Each of the disc's pictures shows what the file shows at its time, and that was the picture
+/// before, all along: they were all late by the rest of a picture (28 ms), the first one shown twice. The one nearest to
+/// each of the disc's times is shown, as where the pictures go on the disc as they are; the sound keeps its time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Nearest {
+    /// Less than half a picture, in ticks.
+    early: i64,
+}
+
+impl Nearest {
+    /// [`Nearest`] of the file at `path` on a disc of `rate` (numerator, denominator) frames a second, its pictures `shown`
+    /// otherwise than by its times there; `None` where they start on the disc's or in the second half of one, and for a file
+    /// of another rate (one of a picture for each field of the disc's goes by the fields). One of nearly the disc's
+    /// rate (30 on 29.97) drifts past it, whatever it starts at.
+    pub(crate) fn of(path: &Path, rate: (u32, u32), shown: Option<&Shown>) -> Option<Self> {
+        /// How far a rate told by a few pictures' rounded times is from theirs, and one by exact times.
+        const ROUNDED: f64 = 0.005;
+        const EXACT: f64 = 0.000_5;
+        let first = first_shown(path).filter(|first| *first > 0)?;
+        let first = shown.and_then(Shown::first).unwrap_or(first);
+        let (frames, off) = match crate::frame_grid::rate_of(path) {
+            Some(rate) => (rate.as_f64(), EXACT),
+            None if is_mp4(path)? => (crate::film_source::rate_by_times(path)?, EXACT),
+            None => (crate::film_source::rate_by_times(path)?, ROUNDED),
+        };
+        Self::at(first, (frames, off), rate)
+    }
+
+    /// [`Nearest`] of pictures of `frames` a second (known to within a part `off` of it), the first shown `first`
+    /// nanoseconds after the file's start.
+    fn at(first: i64, (frames, off): (f64, f64), rate: (u32, u32)) -> Option<Self> {
+        /// Where the disc's picture and the file's start together, but for the ticks the file counts in.
+        const TOGETHER: i128 = 20_000;
+        let disc = f64::from(rate.0) / f64::from(rate.1.max(1));
+        let each = [1, 2].into_iter().find(|each| {
+            let disc = disc * f64::from(*each);
+            (frames - disc).abs() <= disc * off
+        })?;
+        let long = (SECOND * i128::from(rate.1))
+            .checked_div(i128::from(rate.0) * i128::from(each))
+            .filter(|long| *long > 0)?;
+        let late = i128::from(first).checked_rem_euclid(long)?;
+        let ticks = late * i128::from(crate::TICKS_PER_SECOND) / SECOND;
+        (late > TOGETHER && late * 2 < long)
+            .then_some(ticks)
+            .and_then(|ticks| i64::try_from(ticks).ok())
+            .map(|early| Self { early })
+    }
+
+    /// The time whose picture is shown at `time`: [`crate::stream_fields::SLACK`] later than the picture's, the file's times
+    /// being rounded.
+    pub(crate) fn asked(self, time: Tick) -> Tick {
+        Tick(
+            time.0
+                .saturating_add(self.early)
+                .saturating_add(crate::stream_fields::SLACK),
+        )
+    }
+
+    /// When the picture whose time in the file is `time` (100 ns units) is shown: a quarter of a millisecond early, the first
+    /// one's time being rounded as the others' are (the graphics card's path lets a picture be a millisecond late).
+    pub(crate) fn shown_at(self, time: i64) -> i64 {
+        let early =
+            i128::from(self.early) * 10_000_000 / i128::from(crate::TICKS_PER_SECOND) + 2_500;
+        time.saturating_sub(i64::try_from(early).unwrap_or(0))
+    }
+}
+
+/// M6.1789: whether the pictures of the file at `input` were all shown one of the disc's late on a disc of `rate` (numerator,
+/// denominator) frames a second: they start a little after its own ([`Nearest`]; the conversions' caches make them again).
+#[must_use]
+pub fn starts_just_after_a_disc_picture(input: &Path, rate: (u32, u32)) -> bool {
+    CutStart::of(input).is_none()
+        && Nearest::of(input, rate, Shown::of(input, rate).as_ref()).is_some()
+}
+
+/// When the file at `path` shows its first picture, nanoseconds from its start ([`first_picture_seconds`]). The answer is
+/// remembered.
+fn first_shown(path: &Path) -> Option<i64> {
+    const FACT: &str = "first picture";
+    if let Some(known) = crate::media_cache::fact(FACT, path) {
+        return known.parse().ok();
+    }
+    let answer = first_pictures(path).map(|first| first.shown);
+    let value = answer.map_or_else(|| "-".to_string(), |first| first.to_string());
+    crate::media_cache::remember(FACT, path, &value);
+    answer
+}
+
 /// M6.838: whether the first picture of a disc made from the video at `input` was the one before the file's cut (the
 /// conversions' caches make it again).
 #[must_use]
@@ -387,7 +480,7 @@ pub fn first_picture_seconds(path: &Path) -> Option<f64> {
 /// made again. The answer is remembered.
 #[must_use]
 pub fn starts_apart(path: &Path) -> bool {
-    const FACT: &str = "starts apart";
+    const FACT: &str = "starts apart 2";
     if let Some(known) = crate::media_cache::fact(FACT, path) {
         return known == "1";
     }
@@ -399,8 +492,44 @@ pub fn starts_apart(path: &Path) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{CutStart, held_back_end, matroska_ns, mp4_ns, shown_from};
+    use super::{CutStart, Nearest, held_back_end, matroska_ns, mp4_ns, shown_from};
     use filmcraft_time::Tick;
+
+    /// M6.1789: pictures that start in the first half of one of the disc's are shown from its start on, others where they were.
+    #[test]
+    fn pictures_just_after_the_discs_are_shown_with_them() {
+        const NTSC: (u32, u32) = (30_000, 1001);
+        let early = |first: i64, frames: f64, rate| {
+            let found = Nearest::at(first, (frames, 0.000_5), rate)?;
+            let ns = i128::from(found.early) * 1_000_000_000 / i128::from(crate::TICKS_PER_SECOND);
+            Some((ns + 500) / 1000)
+        };
+        let ntsc = 30_000.0 / 1001.0;
+        assert_eq!(early(5_000_000, ntsc, NTSC), Some(5_000));
+        assert_eq!(early(16_000_000, ntsc, NTSC), Some(16_000));
+        assert_eq!(early(40_000_000, ntsc, NTSC), Some(6_633));
+        assert_eq!(early(5_000_000, 25.0, (25, 1)), Some(5_000));
+        // A picture for each field of the disc's: by the fields.
+        assert_eq!(early(20_000_000, 2.0 * ntsc, NTSC), Some(3_317));
+        assert_eq!(early(12_000_000, 2.0 * ntsc, NTSC), None);
+        // On one of the disc's, in its second half, and of another rate.
+        for first in [0, 11_000, 17_000_000, 30_000_000, 33_366_667] {
+            assert_eq!(early(first, ntsc, NTSC), None, "{first}");
+        }
+        assert_eq!(early(5_000_000, 24_000.0 / 1001.0, NTSC), None);
+        assert_eq!(early(5_000_000, 30.0, NTSC), None);
+        for (first, frames, rate) in [
+            (i64::MAX, f64::NAN, NTSC),
+            (5, f64::INFINITY, (0, 0)),
+            (5_000_000, 0.0, (0, 1)),
+            (i64::MAX, 1.0, (1, 1)),
+        ] {
+            let _ = early(first, frames, rate);
+        }
+        let nearest = Nearest { early: i64::MAX };
+        assert_eq!(nearest.asked(Tick(5)), Tick(i64::MAX));
+        assert!(nearest.shown_at(i64::MIN) == i64::MIN);
+    }
 
     /// M6.838: a file cut 2.5 ms before a picture starts with that picture, one cut in the first half of a picture with
     /// the one it was cut in.

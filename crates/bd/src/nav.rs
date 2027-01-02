@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use disccraft_bdmv::index::IndexTitle;
 use disccraft_bdmv::mobj::{MovieObject, NavCommand};
-use disccraft_project::Link;
+use disccraft_project::{Link, Project};
 
 use crate::{BdError, invalid};
 
@@ -290,7 +290,7 @@ fn page_on_screen(lines: &mut Vec<Line>) {
 pub(crate) struct Navigation {
     /// First playback title number, or 0 when none.
     pub(crate) first_playback: u16,
-    /// Top menu title number, or 0 when none.
+    /// The movie object of the Top Menu key, or [`NO_OBJECT`] when the key goes nowhere (M6.1744).
     pub(crate) top_menu: u16,
     /// Index titles.
     pub(crate) titles: Vec<IndexTitle>,
@@ -319,7 +319,7 @@ pub(crate) fn build_navigation(
 
 /// Build index and movie-object navigation. `title_remote` (the disc's Title button) chooses where the remote's Top
 /// Menu key goes (a menu or, M6.1265, a title), after the commands `title_streams` that select its audio and subtitle
-/// (M6.1262); when it names nothing, the first menu. The first play's override comes with the commands that select its
+/// (M6.1262); when it names nothing, the first menu, and on a disc without menus nowhere (M6.1744). The first play's override comes with the commands that select its
 /// audio and subtitle (M6.1262).
 pub(crate) fn build_navigation_with_top(
     (first_play, first_streams, first_override): (
@@ -368,14 +368,23 @@ pub(crate) fn build_navigation_with_top(
         first_streams,
         first_override,
     };
-    let mut objects = build_objects(&links, titles, menus, &mut builder)?;
+    let (top_menu, mut objects) = build_objects(&links, titles, menus, &mut builder)?;
     let button_commands = build_button_commands(menus, &mut builder)?;
     objects.extend(builder.extra);
+    if top_menu == NO_OBJECT {
+        // M6.1744: with the index's 0xFFFF alone, as Encore writes it, a player takes the key all the same, suspends the
+        // title, and stops as its playlist ends (VLC 3.0.24, docs/encore-behavior.md 9.149). Where the movie object that
+        // plays masks the menu call, it drops the key and plays on. Not in the playlists' UO masks: they hold the
+        // project's own user operations, and an import of the disc would take the key for one of them.
+        for object in &mut objects {
+            object.menu_call_mask = true;
+        }
+    }
 
     let index_titles = index_titles(titles.len())?;
     Ok(Navigation {
         first_playback: FIRST_PLAYBACK_OBJECT,
-        top_menu: TOP_MENU_OBJECT,
+        top_menu,
         titles: index_titles,
         objects,
         button_commands,
@@ -384,8 +393,11 @@ pub(crate) fn build_navigation_with_top(
 
 /// Movie object run at disc insertion.
 const FIRST_PLAYBACK_OBJECT: u16 = 0;
-/// Movie object of the top menu.
+/// Movie object of the top menu (M6.1744: one that nothing runs when the Top Menu key goes nowhere, so that the
+/// titles' objects keep their numbers).
 const TOP_MENU_OBJECT: u16 = 1;
+/// The index's Top Menu without a movie object.
+const NO_OBJECT: u16 = 0xFFFF;
 
 struct ObjectCounts {
     menu_base: u16,
@@ -953,12 +965,13 @@ struct DiscLinks<'a> {
     first_override: Option<(&'a Link, &'a [NavCommand])>,
 }
 
+/// The index's Top Menu and the movie objects.
 fn build_objects(
     links: &DiscLinks<'_>,
     titles: &[TitleNav],
     menus: &[MenuNav],
     builder: &mut NavBuilder<'_>,
-) -> Result<Vec<MovieObject>, BdError> {
+) -> Result<(u16, Vec<MovieObject>), BdError> {
     let mut objects = Vec::new();
 
     // M6.543: the disc's parental level is asked before anything plays (a player below it stops).
@@ -976,10 +989,13 @@ fn build_objects(
     }
     first.extend(first_play_commands(links.first_play, builder)?);
     objects.push(finish_object(first));
-    objects.push(finish_object(top_menu_commands(
-        (links.title_remote, links.title_streams),
-        builder,
-    )?));
+    let top = top_menu_commands((links.title_remote, links.title_streams), builder)?;
+    let top_menu = if top.is_some() {
+        TOP_MENU_OBJECT
+    } else {
+        NO_OBJECT
+    };
+    objects.push(finish_object(top.unwrap_or_default()));
 
     for (index, title) in titles.iter().enumerate() {
         objects.push(title_object((index, title), builder)?);
@@ -993,7 +1009,7 @@ fn build_objects(
         objects.push(dispatcher_object(builder)?);
     }
 
-    Ok(objects)
+    Ok((top_menu, objects))
 }
 
 fn first_play_commands(
@@ -1022,21 +1038,55 @@ fn first_play_commands(
 
 /// The Top Menu key: where the Title button goes (a menu, or M6.1265 a timeline from its start, a slideshow, a playlist
 /// or a chapter playlist, as Encore's can), after the commands that select its audio and subtitle (M6.1262); nothing
-/// (the player stops) for Stop; the first menu (or the first title) when it names none, or what is not on the disc.
+/// (the player stops) for Stop; the first menu when it names none, or what is not on the disc. `None` (M6.1744) when there
+/// is no menu then either: the key goes nowhere (it played the first title again from its start).
 fn top_menu_commands(
     (title_remote, title_streams): (&Link, &[NavCommand]),
     builder: &mut NavBuilder<'_>,
-) -> Result<Vec<NavCommand>, BdError> {
+) -> Result<Option<Vec<NavCommand>>, BdError> {
     let commands = match title_remote {
-        Link::Stop => return Ok(Vec::new()),
+        Link::Stop => return Ok(Some(Vec::new())),
         // Encore's Title button takes neither the last menu nor Resume (an older file's): as when it names none.
         Link::NotSet | Link::LastMenu | Link::Resume => Vec::new(),
         link => link_commands(link, builder)?,
     };
-    if commands.is_empty() {
-        return menu_or_title_commands(builder);
+    if !commands.is_empty() {
+        return Ok(Some(streams_then(title_streams, commands)));
     }
-    Ok(streams_then(title_streams, commands))
+    if builder.menu_ids.is_empty() {
+        return Ok(None);
+    }
+    menu_or_title_commands(builder).map(Some)
+}
+
+/// M6.1744: whether the Top Menu key of `project`'s Blu-ray goes nowhere (the disc then masks it): the disc has no menu,
+/// and the Title button names nothing, or what makes no title of the disc (gone, or a playlist with nothing in it; M6.1746:
+/// one of a chapter playlist without an entry alone is a title, which goes on with its end action at once).
+pub fn top_menu_goes_nowhere(project: &Project) -> bool {
+    use disccraft_project::PlaylistItem;
+    let list = |id: &u64| {
+        let list = project.chapter_playlists.get(id);
+        list.filter(|list| project.timelines.contains_key(&list.timeline))
+    };
+    let item = |item: &PlaylistItem| match item {
+        PlaylistItem::Timeline(id) | PlaylistItem::TimelineChapter { id, .. } => {
+            project.timelines.contains_key(id)
+        }
+        PlaylistItem::Slideshow(id) => project.slideshows.contains_key(id),
+        PlaylistItem::ChapterPlaylist(id) | PlaylistItem::ChapterPlaylistEntry { id, .. } => {
+            list(id).is_some()
+        }
+    };
+    let goes = match &project.settings.title_remote {
+        Link::Stop => true,
+        Link::NotSet | Link::LastMenu | Link::Resume | Link::Menu { .. } => false,
+        Link::Timeline { id, .. } => project.timelines.contains_key(id),
+        Link::Slideshow { id } => project.slideshows.contains_key(id),
+        Link::ChapterPlaylist { id, .. } => list(id).is_some_and(|list| !list.chapters.is_empty()),
+        Link::Playlist { id } => (project.playlists.get(id))
+            .is_some_and(|found| !found.items.is_empty() && found.items.iter().all(item)),
+    };
+    project.menus.is_empty() && !goes
 }
 
 fn menu_or_title_commands(builder: &NavBuilder<'_>) -> Result<Vec<NavCommand>, BdError> {
@@ -2671,6 +2721,95 @@ mod tests {
         assert_eq!(top(&Link::Stop)?, vec![NavCommand::nop()]);
         // Objects: first play, top menu, the three titles, then the menu.
         assert_eq!(top(&Link::NotSet)?, vec![NavCommand::jump_object(5)]);
+        Ok(())
+    }
+
+    /// M6.1744: without a menu, a Title button that names nothing, or nothing that is on the disc, leaves the Top Menu key
+    /// nowhere to go: the index has no top menu, and every movie object masks the menu call. Before, the key played the
+    /// first title again from its start. A Title button that goes somewhere, or a menu, keeps the key as it was.
+    #[test]
+    fn a_top_menu_key_without_a_place_to_go_is_masked() -> Result<(), BdError> {
+        let mut map = TitleMap::default();
+        let _ = map.timelines.insert(5, 1);
+        let end = Link::Timeline {
+            id: TimelineId(5),
+            chapter: 1,
+        };
+        let titles = vec![TitleNav {
+            playlist: 1,
+            // (A chapter's object, and one for a player below the title's age.)
+            end_action: end.clone(),
+            end_override: None,
+            end_streams: EndStreams::default(),
+            parental: Some((12, Link::Stop)),
+            versions: Vec::new(),
+            items: Vec::new(),
+            segments: Vec::new(),
+            version_segments: Vec::new(),
+        }];
+        let menus = vec![MenuNav {
+            id: 9,
+            playlist: 100,
+            buttons: vec![Link::Stop],
+            end_action: Link::NotSet,
+            motion: None,
+            button_prefix: Vec::new(),
+            end_override: None,
+            end_streams: EndStreams::default(),
+            button_overrides: Vec::new(),
+            select: 0,
+            pages: None,
+        }];
+        let a2 = NavCommand::set_stream(Some(2), None);
+        let of = |title_remote: &Link, menus: &[MenuNav]| {
+            build_navigation_with_top(
+                (&end, &[], None),
+                (title_remote, &[a2]),
+                &titles,
+                menus,
+                &map,
+            )
+        };
+        let menu = |id| Link::Menu {
+            id: MenuId(id),
+            button: None,
+        };
+        let timeline = |id| Link::Timeline {
+            id: TimelineId(id),
+            chapter: 0,
+        };
+        let nowhere = [
+            Link::NotSet,
+            Link::LastMenu,
+            Link::Resume,
+            menu(9),
+            timeline(77),
+            Link::Playlist { id: 77 },
+            Link::Slideshow { id: 77 },
+            Link::chapter_playlist(77),
+        ];
+        for title_remote in &nowhere {
+            let navigation = of(title_remote, &[])?;
+            assert_eq!(navigation.top_menu, 0xFFFF, "{title_remote:?}");
+            assert_eq!(navigation.first_playback, 0);
+            assert!(navigation.objects.len() > 3);
+            let masked = |object: &disccraft_bdmv::mobj::MovieObject| object.menu_call_mask;
+            assert!(navigation.objects.iter().all(masked), "{title_remote:?}");
+            // With a menu, the key shows it.
+            let navigation = of(title_remote, &menus)?;
+            assert_eq!(navigation.top_menu, 1, "{title_remote:?}");
+            assert!(!navigation.objects.iter().any(masked), "{title_remote:?}");
+        }
+        for title_remote in [Link::Stop, timeline(5)] {
+            let navigation = of(&title_remote, &[])?;
+            assert_eq!(navigation.top_menu, 1, "{title_remote:?}");
+            assert!(
+                !navigation
+                    .objects
+                    .iter()
+                    .any(|object| object.menu_call_mask)
+            );
+        }
         Ok(())
     }
 

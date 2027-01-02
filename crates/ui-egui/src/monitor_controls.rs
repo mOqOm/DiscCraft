@@ -54,6 +54,32 @@ const SEPARATOR_HEIGHT: f32 = 18.0;
 const SUBTITLES_WIDTH: f32 = 5.0 * 26.0;
 /// 巻き戻し・再生・早送り と、前のチャプター・番号・次のチャプター・チャプターを追加 の幅。
 const MIDDLE_WIDTH: f32 = 3.0 * BAR_PITCH + SEPARATOR + 4.0 * BAR_PITCH;
+/// M6.1743: how far → and Step Forward take the playhead of a timeline, in seconds: past its end as far as they are
+/// pressed, as in Encore CS6 (docs/encore-behavior.md 9.161), up to a day (a time far past any disc's, which the
+/// timecodes and the ticks still hold). M6.1749: where 24;00;00;00 of the timecode cannot be read ([`furthest`]).
+const FURTHEST_SECONDS: f64 = 86_400.0;
+
+/// M6.1749: how far the playhead of a timeline or a slideshow whose end is at `end` goes past it, in seconds, its times
+/// counted at `(num, den)` frames a second: to 24;00;00;00 of its timecode, as Encore CS6's → and Step Forward, a time
+/// typed (one frame further, [`typed_furthest`]) and the ruler (docs/encore-behavior.md 9.162; M6.1743 took a day, two
+/// frames further in the drop-frame timecode of NTSC), or `end` where that is further.
+pub(crate) fn furthest(end: f64, (num, den): (u32, u32)) -> f64 {
+    let rate = disccraft_project::FrameRate::new(i64::from(num), i64::from(den.max(1)));
+    let day = disccraft_project::parse_time_at("24000000", rate).map_or(FURTHEST_SECONDS, |time| {
+        crate::timeline_view::ticks_to_seconds(time.0)
+    });
+    if end.is_finite() { end.max(day) } else { day }
+}
+
+/// M6.1749: how far a time typed for the playhead goes (`furthest` of [`furthest`], its frames `fps` a second): a frame
+/// past it, as Encore CS6 puts a time typed past 24;00;00;00 at 24;00;00;01 (docs/encore-behavior.md 9.162).
+pub(crate) fn typed_furthest(furthest: f64, fps: f64) -> f64 {
+    if fps.is_finite() && fps > 0.0 {
+        furthest + 1.0 / fps
+    } else {
+        furthest
+    }
+}
 
 /// 操作バーのボタンの操作。
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -132,10 +158,7 @@ impl DiscCraftApp {
         let fps = f64::from(tc_num) / f64::from(tc_den.max(1));
         let step = 1.0 / fps.max(1.0);
         let now = self.monitor_playhead(&ctx, on);
-        let end = Some(self.monitor_seconds(on))
-            .filter(|seconds| *seconds > 0.0)
-            .unwrap_or(now)
-            .max(step);
+        let end = self.monitor_end(on, now, step);
         let points = self.monitor_chapters(on);
         let chapter = crate::monitor::chapter_number(&points, now);
 
@@ -165,6 +188,9 @@ impl DiscCraftApp {
         let time_font = FontId::proportional(TIME_TEXT);
         // M9.77: measured with tabular figures, so the controls left of the time stay put while it runs.
         let time_width = crate::hot_text::tabular_width(&painter, &now_text, &time_font);
+        // M6.1749: a time dragged or typed goes past the end too, as in Encore CS6 (docs/encore-behavior.md 9.162; it was
+        // kept to the end).
+        let far = furthest(end, (tc_num, tc_den));
         let mut moved_to: Option<f64> = None;
         match crate::hot_text::hot_timecode(
             ui,
@@ -175,12 +201,15 @@ impl DiscCraftApp {
         ) {
             crate::hot_text::HotChange::Frames(frames) => {
                 // `as` is exact for a drag's frames.
-                moved_to = Some(now + frames as f64 * step);
+                moved_to = Some((now + frames as f64 * step).clamp(0.0, far));
             }
             crate::hot_text::HotChange::Typed(text) => {
                 let rate = disccraft_project::FrameRate::new(i64::from(tc_num), i64::from(tc_den));
                 match disccraft_project::parse_time_at(&text, rate) {
-                    Ok(time) => moved_to = Some(crate::timeline_view::ticks_to_seconds(time.0)),
+                    Ok(time) => {
+                        let seconds = crate::timeline_view::ticks_to_seconds(time.0);
+                        moved_to = Some(seconds.clamp(0.0, typed_furthest(far, fps)));
+                    }
                     Err(_) => self.status = crate::timeline_view::not_a_time(&text),
                 }
             }
@@ -349,28 +378,30 @@ impl DiscCraftApp {
         );
         if let Some(seconds) = scrub_bar(ui, bar, (now, end, fps), &now_text, &points) {
             self.set_monitor_playhead(&ctx, on, seconds);
+            // M6.1740: however near (`note_playhead_put`).
+            self.note_playhead_put(on);
         }
 
         // M6.1308: with Alt, as in Encore, to the previous or the next GOP of MPEG-2 that goes on the disc as it is.
+        // M6.1743: a frame steps on past a timeline's end (`furthest`); a step to a GOP stops it playing, as in Encore CS6
+        // (docs/encore-behavior.md 9.161: a frame's step plays on from there). M6.1749, as Encore CS6's
+        // (docs/encore-behavior.md 9.162): with Alt where there is no GOP to go to (past the video, video whose GOPs are
+        // not known, a slideshow), it stops playing and the playhead stays (it stepped a frame); a slideshow's frames step
+        // past its end too (they stopped there).
         let alt = ctx.input(|input| input.modifiers.alt);
         let target = match pressed {
-            Some(Transport::StepBack) => Some(
-                timeline
-                    .filter(|_| alt)
-                    .and_then(|id| self.gop_step(&ctx, id, now, false))
-                    .unwrap_or_else(|| step_frames(now, -1, fps, end)),
-            ),
+            Some(Transport::StepBack | Transport::StepForward) if alt => {
+                let forward = pressed == Some(Transport::StepForward);
+                let gop = timeline.and_then(|id| self.gop_step(&ctx, id, now, forward));
+                self.stop_playback();
+                gop
+            }
+            Some(Transport::StepBack) => Some(step_frames(now, -1, fps, far)),
             Some(Transport::PlayStop) => {
                 self.toggle_playback(&ctx);
                 None
             }
-            Some(Transport::StepForward) => Some(
-                timeline
-                    .filter(|_| alt)
-                    .and_then(|id| self.gop_step(&ctx, id, now, true))
-                    .unwrap_or_else(|| step_frames(now, 1, fps, end))
-                    .min(end),
-            ),
+            Some(Transport::StepForward) => Some(step_frames(now, 1, fps, far)),
             Some(Transport::PreviousChapter) => {
                 Some(crate::monitor::prev_point(&points, now, step))
             }
@@ -378,19 +409,20 @@ impl DiscCraftApp {
             Some(Transport::AddChapter) => {
                 // M6.1348: none in the black after a chapter left past the end (Encore CS6 greys it there). M6.1598: nor
                 // on a chapter point.
+                // M6.1757: 0.4 seconds from the others (`add_chapter_at`).
                 if let Some(id) = timeline.filter(|id| self.chapter_adds_at(*id, now)) {
-                    let _ = self.run_command(
-                        "timeline.addChapter",
-                        json!({ "timeline": id.0, "time": crate::timeline_view::seconds_to_ticks(now) }),
-                    );
+                    let _ = self.add_chapter_at(id, crate::timeline_view::seconds_to_ticks(now));
                 }
                 None
             }
             None => None,
         };
-        if let Some(seconds) = target.or(moved_to.map(|seconds| seconds.clamp(0.0, end))) {
+        if let Some(seconds) = target.or(moved_to) {
             // M6.1437: 再生中なら、そこから続く（Encore と同じ。`poll_playback`）。
             self.set_monitor_playhead(&ctx, on, seconds);
+            // M6.1740: however near that is to where it plays (a step of a frame or a GOP, a chapter, a time typed or
+            // dragged): `note_playhead_put`.
+            self.note_playhead_put(on);
         }
     }
 
@@ -399,9 +431,24 @@ impl DiscCraftApp {
     /// ボタンの代わりに）。Page Up / Page Down は前 / 次のチャプターポイントか編集点（クリップの境目と終わり）へ
     /// （M6.1002）。文字の入力中と、モニターでビルドしたディスクをプレビューしている間（矢印は
     /// リモコン）は何もしない。メニュービューアで選んだボタンを矢印で動かしたときは、そちらが先にキーを使う。
+    /// M6.1741: in the whole timeline (→ and ← stopped at the end of its first video clip, and → did not step where it had
+    /// no video). M6.1743, as in Encore CS6 (docs/encore-behavior.md 9.161): End goes to a timeline's last frame, → goes on
+    /// past its end ([`furthest`]), and Page Up and Page Down stop at its subtitle clips and audio clips too
+    /// ([`Self::edit_points`]). M6.1757, as in Encore CS6 (docs/encore-behavior.md 9.163): only with the Monitor, the
+    /// timeline viewer or the slideshow viewer in use (or no panel yet), and none of them with Alt held.
     pub(crate) fn step_frames_by_keys(&mut self, ctx: &egui::Context) {
         // M6.519: an open list or menu takes the arrow keys (M6.1002: a dialog too).
         if !self.keys_are_the_panels(ctx) || (self.project_preview.is_none() && self.preview.open) {
+            return;
+        }
+        // M6.1757: another panel in use keeps them (they moved the playhead and chose the slide from the Project, the
+        // Properties, the Library and the Layers panels).
+        // M6.1763: not one closed or behind another tab, nor the Tools in a window or a group of theirs (a tool is used in another panel; Encore's
+        // Tools panel is never outlined as the one in use): none is in use then, and the keys did nothing.
+        let used = self
+            .active_panel
+            .filter(|panel| *panel != crate::workspace::Panel::Tools && self.panel_front(*panel));
+        if !monitor_keys_in(used) {
             return;
         }
         let Some(on) = self.on_monitor() else {
@@ -409,24 +456,41 @@ impl DiscCraftApp {
         };
         // M6.1187: a row or a tile with the keyboard keeps the arrows, Home and End for its list.
         let row = crate::panel_keys::row_has_keys(ctx);
+        // M6.1742: as many frames and edit points as presses (a frame for all of them: `consume_key` takes every press).
+        let none = egui::Modifiers::NONE;
         let (frames, jump) = ctx.input_mut(|input| {
+            // M6.1757: pressed with Alt held, they do nothing (they were the keys alone: `count_and_consume_key` matches
+            // them with Alt too). By the presses' own keys: Alt may be let go in the same pass.
+            for key in MONITOR_KEYS {
+                let _ = input.count_and_consume_key(egui::Modifiers::ALT, key);
+            }
             let mut frames = 0_i32;
-            while !row && input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft) {
-                frames = frames.saturating_sub(1);
+            if !row {
+                let count = |times: usize| i32::try_from(times).unwrap_or(0);
+                let back = count(crate::panel_keys::presses(
+                    input,
+                    none,
+                    egui::Key::ArrowLeft,
+                ));
+                let on = count(crate::panel_keys::presses(
+                    input,
+                    none,
+                    egui::Key::ArrowRight,
+                ));
+                frames = on.saturating_sub(back);
             }
-            while !row && input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight) {
-                frames = frames.saturating_add(1);
-            }
-            let jump = if !row && input.consume_key(egui::Modifiers::NONE, egui::Key::Home) {
+            let jump = if !row && input.consume_key(none, egui::Key::Home) {
                 Some(Jump::Start)
-            } else if !row && input.consume_key(egui::Modifiers::NONE, egui::Key::End) {
+            } else if !row && input.consume_key(none, egui::Key::End) {
                 Some(Jump::End)
-            } else if input.consume_key(egui::Modifiers::NONE, egui::Key::PageUp) {
-                Some(Jump::Previous)
-            } else if input.consume_key(egui::Modifiers::NONE, egui::Key::PageDown) {
-                Some(Jump::Next)
             } else {
-                None
+                match crate::panel_keys::presses(input, none, egui::Key::PageUp) {
+                    0 => match crate::panel_keys::presses(input, none, egui::Key::PageDown) {
+                        0 => None,
+                        times => Some(Jump::Next(times)),
+                    },
+                    times => Some(Jump::Previous(times)),
+                }
             };
             (frames, jump)
         });
@@ -437,38 +501,108 @@ impl DiscCraftApp {
         let (num, den) = self.monitor_rate(on);
         let fps = f64::from(num) / f64::from(den.max(1));
         let now = self.monitor_playhead(ctx, on);
-        let video = match on {
-            OnMonitor::Timeline(id) => self
-                .session
-                .project
-                .timeline(id)
-                .map(|timeline| timeline.video),
-            OnMonitor::Show(_) => None,
-        };
-        let end = match video {
-            Some(video) => self.asset_seconds(video).unwrap_or(now),
-            None => self.monitor_seconds(on),
-        };
+        // M6.1749: a slideshow's go from slide to slide, as in Encore CS6 (docs/encore-behavior.md 9.162).
+        if let OnMonitor::Show(id) = on {
+            let slides = match jump {
+                Some(Jump::Start) => SlideKey::Start,
+                Some(Jump::End) => SlideKey::Last,
+                Some(Jump::Previous(times)) => {
+                    SlideKey::By(-i64::try_from(times).unwrap_or(i64::MAX))
+                }
+                Some(Jump::Next(times)) => SlideKey::By(i64::try_from(times).unwrap_or(i64::MAX)),
+                None => SlideKey::By(i64::from(frames)),
+            };
+            self.slide_by_keys(ctx, id, now, slides);
+            return;
+        }
+        let end = self.monitor_end(on, now, 1.0 / fps.max(1.0));
         let to = match jump {
             Some(Jump::Start) => 0.0,
-            Some(Jump::End) => Some(self.monitor_seconds(on))
-                .filter(|seconds| *seconds > 0.0)
-                .unwrap_or(end),
-            Some(Jump::Previous) => {
-                crate::monitor::prev_point(&self.edit_points(on), now, 1.0 / fps)
+            // M6.1743: a timeline's last frame, as in Encore CS6 (docs/encore-behavior.md 9.161; the start of an empty
+            // one). It went to the end, a frame after it.
+            Some(Jump::End) => last_frame(self.monitor_seconds(on), fps),
+            Some(Jump::Previous(times)) => {
+                let points = self.edit_points(on, fps);
+                (0..times).fold(now, |at, _| {
+                    crate::monitor::prev_point(&points, at, 1.0 / fps)
+                })
             }
-            Some(Jump::Next) => {
-                crate::monitor::next_point(&self.edit_points(on), now).unwrap_or(now)
+            Some(Jump::Next(times)) => {
+                let points = self.edit_points(on, fps);
+                (0..times).fold(now, |at, _| {
+                    crate::monitor::next_point(&points, at).unwrap_or(at)
+                })
             }
-            None => step_frames(now, frames, fps, end),
+            None => step_frames(now, frames, fps, furthest(end, (num, den))),
         };
         self.set_monitor_playhead(ctx, on, to);
+        // M6.1740: however near that is to where it plays (`note_playhead_put`).
+        self.note_playhead_put(on);
+    }
+
+    /// M6.1749: ← and →, Page Up and Page Down, Home and End (`key`) on slideshow `id`, its playhead at `now`, as Encore
+    /// CS6's Monitor has them (docs/encore-behavior.md 9.162): → and Page Down to the next slide, ← and Page Up to the one
+    /// before (as many as pressed), End to the last one, each where the transition into it ends, and chosen in the
+    /// slideshow viewer ([`Self::go_to_slide`]); nowhere forward from the last slide and back from the first; Home to the
+    /// start. From the slide at the playhead; past the show's end, from the slide chosen (the last one when none is).
+    /// They stepped a frame, End went to the show's end, Page Up and Page Down to the slides' first frames and its end.
+    fn slide_by_keys(&mut self, ctx: &egui::Context, id: u64, now: f64, key: SlideKey) {
+        let on = OnMonitor::Show(id);
+        let Some((show, places)) = self.viewed_show(id) else {
+            return;
+        };
+        let Some(last) = places.len().checked_sub(1) else {
+            return;
+        };
+        let from = if now + 0.5 / show.fps() < show.seconds() {
+            crate::monitor_show::slide_showing(&places, now)
+        } else {
+            None
+        };
+        let from = from
+            .or_else(|| {
+                self.slide_focus
+                    .filter(|(show, index)| *show == id && *index <= last)
+                    .map(|(_, index)| index)
+            })
+            .unwrap_or(last);
+        let to = match key {
+            SlideKey::Start => {
+                self.set_monitor_playhead(ctx, on, 0.0);
+                self.note_playhead_put(on);
+                return;
+            }
+            SlideKey::Last => last,
+            SlideKey::By(slides) => {
+                let to = i64::try_from(from)
+                    .unwrap_or(i64::MAX)
+                    .saturating_add(slides)
+                    .clamp(0, i64::try_from(last).unwrap_or(i64::MAX));
+                match usize::try_from(to) {
+                    Ok(to) if to != from => to,
+                    _ => return,
+                }
+            }
+        };
+        self.choose_slides(id, to, &[to]);
+        self.go_to_slide(ctx, id, to);
+    }
+
+    /// M6.1741: how far the playhead of what the Monitor shows (`on`, its playhead at `now`) goes, where the Monitor's bar
+    /// ends (M6.1743: a slideshow's → and End stop there; a timeline's go past it and to its last frame): the end of the
+    /// whole timeline (its clips, its sound and its subtitles, [`Self::monitor_seconds`]) or slideshow, at least a frame
+    /// (`step`); `now` while it has no length.
+    pub(crate) fn monitor_end(&mut self, on: OnMonitor, now: f64, step: f64) -> f64 {
+        Some(self.monitor_seconds(on))
+            .filter(|seconds| *seconds > 0.0)
+            .unwrap_or(now)
+            .max(step)
     }
 
     /// Where the previous (`forward` false) or the next GOP of the timeline `id` starts from `now` (seconds), as the
-    /// engine finds it; `None` where the clip there is converted for the disc (the monitor steps one frame). M6.1399: while
-    /// the GOPs are read (just after the file is imported) the playhead stays at `now` and goes to the GOP once they are
-    /// read ([`Self::put_off`]): the window waited for them.
+    /// engine finds it; `None` where there is none to go to (M6.1749: the playhead stays; it stepped a frame).
+    /// M6.1399: while the GOPs are read (just after the file is imported) the playhead stays at `now` and goes to the
+    /// GOP once they are read ([`Self::put_off`]): the window waited for them.
     pub(crate) fn gop_step(
         &mut self,
         ctx: &egui::Context,
@@ -516,8 +650,11 @@ impl DiscCraftApp {
     }
 
     /// Where Page Up and Page Down stop: the chapter points, and where the video clips start and end.
-    /// (M6.1424: a slideshow's slides and its end.)
-    fn edit_points(&mut self, on: OnMonitor) -> Vec<f64> {
+    /// (M6.1424: a slideshow's slides and its end.) M6.1743: and where the subtitle clips and the audio clips start and
+    /// end, as in Encore CS6 (docs/encore-behavior.md 9.161; on a timeline without video too), on the frame of `fps` a
+    /// second nearest each (a subtitle from 1 s at frame 30 of NTSC, where a second of sound ends), a frame that
+    /// several of them share once.
+    fn edit_points(&mut self, on: OnMonitor, fps: f64) -> Vec<f64> {
         let mut points = self.monitor_chapters(on);
         let OnMonitor::Timeline(id) = on else {
             points.push(self.monitor_seconds(on));
@@ -526,25 +663,100 @@ impl DiscCraftApp {
         for clip in self.timeline_clips(id) {
             points.extend([clip.start, clip.start + clip.duration]);
         }
+        points.extend(self.subtitle_edges(id));
+        points.extend(self.sound_clip_edges(id));
+        let fps = if fps.is_finite() { fps.max(1.0) } else { 1.0 };
+        let mut points: Vec<f64> = points
+            .into_iter()
+            .filter(|point| point.is_finite())
+            .map(|point| (point * fps).round().max(0.0) / fps)
+            .collect();
+        points.sort_by(f64::total_cmp);
+        points.dedup_by(|later, earlier| (*later - *earlier).abs() < 1e-6);
         points
+    }
+
+    /// M6.1743: where the subtitle clips of timeline `id` start and end, in seconds (a track of a disc's own pictures, where
+    /// its last one ends).
+    fn subtitle_edges(&mut self, id: TimelineId) -> Vec<f64> {
+        let tracks = self
+            .session
+            .project
+            .timeline(id)
+            .map_or(0, |timeline| timeline.subtitles.len());
+        let mut edges = Vec::new();
+        for track in 0..tracks {
+            if self.picture_track_path(id, track).is_some() {
+                edges.extend(self.picture_subtitles_seconds(id, track));
+                continue;
+            }
+            edges.extend(
+                self.track_cues(id, track)
+                    .iter()
+                    .flat_map(|cue| [cue.start, cue.end]),
+            );
+        }
+        edges
     }
 }
 
-/// Home / End / Page Up / Page Down で動かす先。
+/// M6.1749: where a slideshow's keys take its playhead ([`DiscCraftApp::slide_by_keys`]).
+#[derive(Clone, Copy)]
+enum SlideKey {
+    /// Home: the start.
+    Start,
+    /// End: the last slide.
+    Last,
+    /// → and Page Down (forward), ← and Page Up (back): as many slides.
+    By(i64),
+}
+
+/// Home / End / Page Up / Page Down で動かす先（M6.1742: Page Up と Page Down は押した回数も）。
 #[derive(Clone, Copy)]
 enum Jump {
     Start,
     End,
-    Previous,
-    Next,
+    Previous(usize),
+    Next(usize),
 }
 
-/// The time (seconds) a `timeline.stepGop` answer goes to; `None` where the clip there is converted for the disc.
+/// The time (seconds) a `timeline.stepGop` answer goes to; `None` where there is no GOP to go to (M6.1749).
 fn gop_time(found: &serde_json::Value) -> Option<f64> {
     found
         .get("time")
         .and_then(serde_json::Value::as_i64)
         .map(crate::timeline_view::ticks_to_seconds)
+}
+
+/// M6.1743: the time of the last frame of `seconds` at `fps` frames a second (the last that starts before `seconds`;
+/// 0 where it has no frame).
+pub(crate) fn last_frame(seconds: f64, fps: f64) -> f64 {
+    if !(seconds.is_finite() && seconds > 0.0 && fps.is_finite() && fps > 0.0) {
+        return 0.0;
+    }
+    let frames = ((seconds * fps - 1e-6).ceil() - 1.0).max(0.0);
+    frames / fps
+}
+
+/// M6.1757: the keys of the Monitor's playhead (and of a slideshow's slides on it).
+const MONITOR_KEYS: [egui::Key; 6] = [
+    egui::Key::ArrowLeft,
+    egui::Key::ArrowRight,
+    egui::Key::Home,
+    egui::Key::End,
+    egui::Key::PageUp,
+    egui::Key::PageDown,
+];
+
+/// M6.1757: whether the Monitor's keys (← →, Home, End, Page Up, Page Down) are for it with `panel` in use: the Monitor,
+/// the timeline viewer and the slideshow viewer, or no panel yet (Encore CS6 keeps them in the Project, the Properties,
+/// the Library and the Layers panels: docs/encore-behavior.md 9.163).
+pub(crate) fn monitor_keys_in(panel: Option<crate::workspace::Panel>) -> bool {
+    use crate::workspace::Panel;
+    matches!(
+        panel,
+        None | Some(Panel::Monitor | Panel::TimelineViewer | Panel::SlideshowViewer)
+    )
 }
 
 /// `now` から `frames` フレーム（負なら戻る）動かした時刻。フレームの頭にそろえ、0 から `end` の間に収める。

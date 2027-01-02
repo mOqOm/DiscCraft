@@ -37,6 +37,8 @@ pub(crate) trait Drives: Send + Sync {
     fn media(&self, recorder: &str) -> Result<Option<Media>, BurnError>;
     /// Whether discs may be written now (not in the UI sweep).
     fn writes(&self) -> bool;
+    /// Whether this system writes discs at all (M6.1797: [`burn::WRITES_DISCS`], Windows only for now).
+    fn system_writes(&self) -> bool;
     /// Writes a disc, as [`burn::burn`] does.
     fn burn(
         &self,
@@ -64,6 +66,10 @@ impl Drives for System {
 
     fn writes(&self) -> bool {
         crate::sandbox::allows("write a disc")
+    }
+
+    fn system_writes(&self) -> bool {
+        burn::WRITES_DISCS
     }
 
     fn burn(
@@ -267,6 +273,16 @@ impl DiscWriter {
     }
 }
 
+/// M6.1797: what the Build panel says of a disc on a system DiscCraft writes no discs on yet (Linux and macOS): how a
+/// disc is made there instead (Encore's was Windows' and the Mac's own writing).
+pub(crate) fn no_writing_here(kind: disccraft_project::DiscKind) -> String {
+    tlf!(
+        "DiscCraft cannot write discs on this system yet. Choose {folder} or {image} in the Output list, and write what is built to a disc with other software.",
+        folder = crate::build_view::output_label(kind, disccraft_build::OutputKind::Folder),
+        image = crate::build_view::output_label(kind, disccraft_build::OutputKind::Iso)
+    )
+}
+
 /// The user's words for why a disc could not be written.
 pub(crate) fn burn_error_text(error: &BurnError) -> String {
     match error {
@@ -391,6 +407,16 @@ impl DiscCraftApp {
         self.refresh_media();
     }
 
+    /// What is said when a disc is to be written and there is no recorder: on a system DiscCraft writes no discs on
+    /// yet (M6.1797), how a disc is made there instead.
+    pub(crate) fn no_recorder_words(&self) -> String {
+        if self.disc.drives.system_writes() {
+            tl!("No recorder").to_owned()
+        } else {
+            no_writing_here(self.session.project.settings.kind)
+        }
+    }
+
     /// Looks at the disc in the chosen recorder (and drops a write speed it does not offer).
     pub(crate) fn refresh_media(&mut self) {
         self.disc.media = self
@@ -484,6 +510,14 @@ impl DiscCraftApp {
                     ui.label(line);
                     ui.end_row();
                 });
+            // M6.1797: Linux and macOS (no recorders there yet): how a disc is made instead.
+            if !self.disc.drives.system_writes() {
+                crate::theme::status_label(
+                    ui,
+                    crate::theme::Status::Warning,
+                    no_writing_here(self.session.project.settings.kind),
+                );
+            }
         });
         if let Some(id) = chosen {
             self.disc.recorder = Some(id);
@@ -544,7 +578,7 @@ impl DiscCraftApp {
         }
         let (Some(image), Some(recorder)) = (self.disc.image.clone(), self.disc.recorder.clone())
         else {
-            self.end_writing(tl!("No recorder").to_owned());
+            self.end_writing(self.no_recorder_words());
             return;
         };
         let image_path = image.clone();
@@ -656,7 +690,7 @@ impl DiscCraftApp {
     /// without its layer break), says why in the writer's dialog and writes nothing.
     pub(crate) fn start_writing_image(&mut self) {
         if self.disc.recorder.is_none() {
-            self.status = tl!("No recorder").to_owned();
+            self.status = self.no_recorder_words();
             return;
         }
         // The disc may have been changed since it was last looked at.
@@ -794,7 +828,6 @@ mod tests {
     use super::SourceImageProblem::{Missing, NoLayerBreak, NotAnImage, NotChosen};
     use super::{DVD_LAYER_SECTORS, check_source_image, source_image_problem};
     use crate::app::DiscCraftApp;
-    use crate::i18n::tl;
     use std::error::Error;
     use std::path::PathBuf;
 
@@ -920,7 +953,8 @@ mod tests {
         app.build_source.kind = crate::build_source::SourceKind::Image;
         app.disc.recorder = None;
         app.request_build();
-        assert_eq!(app.status, tl!("No recorder"));
+        // (On Linux and macOS, how a disc is made there: M6.1797.)
+        assert_eq!(app.status, app.no_recorder_words());
         assert!(!app.build_job.is_running());
         assert!(app.build_prompt.is_none());
     }

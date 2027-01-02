@@ -625,9 +625,21 @@ impl DiscCraftApp {
                         | crate::project_panel::TranscodeState::Transcoded
                 )
             };
+            // M6.1769: that its Dolby Digital changes its form where a title plays it, and is converted into one, on the status
+            // of the project's kind of disc whatever that says (its video may go on as it is).
+            let kind = self.session.project.settings.kind;
+            let sound_reason = self.sound_reasons.get(&id.0).and_then(sound_reason_text);
+            let with_sound = |reason: Option<String>, of: disccraft_project::DiscKind| match (
+                reason,
+                sound_reason.clone().filter(|_| of == kind),
+            ) {
+                (Some(reason), Some(sound)) => Some(format!("{reason}\n{sound}")),
+                (reason, sound) => reason.or(sound),
+            };
             let dvd_reason = converted(dvd)
                 .then(|| dvd_reason_text(self.dvd_reasons.get(&id.0)?))
                 .flatten();
+            let dvd_reason = with_sound(dvd_reason, disccraft_project::DiscKind::Dvd);
             ui.horizontal(|ui| {
                 prop_label(ui, tl!("DVD Transcode Status:"));
                 let status = ui.add(egui::Label::new(dvd_status).wrap());
@@ -694,6 +706,7 @@ impl DiscCraftApp {
                         .then(|| mismatch_text(disccraft_build::BdMismatch::Changes))
                 })
                 .flatten();
+            let reason = with_sound(reason, disccraft_project::DiscKind::BluRay);
             ui.horizontal(|ui| {
                 prop_label(ui, tl!("Blu-ray Transcode Status:"));
                 let status = ui.add(egui::Label::new(bluray_status).wrap());
@@ -5264,6 +5277,40 @@ fn dvd_reason_text(reason: &serde_json::Value) -> Option<String> {
         }
         _ => return None,
     })
+}
+
+/// M6.1769: why the Dolby Digital of an asset's file is converted rather than going on the disc as it is, in words
+/// (`asset.transcodeStatus`'s "soundReason"): it changes its form (its channels, bit rate or sampling frequency) where a title
+/// plays it.
+fn sound_reason_text(reason: &serde_json::Value) -> Option<String> {
+    if reason.get("code")?.as_str()? != "dolbyDigitalChanges" {
+        return None;
+    }
+    let form = |key: &str| {
+        let form = reason.get(key)?;
+        let number = |key: &str| form.get(key).and_then(serde_json::Value::as_u64);
+        Some(tlf!(
+            "{layout} channels at {kbps} kbit/s and {khz} kHz",
+            layout = form.get("channels")?.as_str()?,
+            kbps = number("kbps")?,
+            khz = kilohertz(number("sampleRate")?)
+        ))
+    };
+    Some(tlf!(
+        "Its Dolby Digital changes from {from} to {to} at {time} of the file: it is converted into one form for the disc",
+        from = form("from")?,
+        to = form("to")?,
+        time = reason.get("timecode")?.as_str()?
+    ))
+}
+
+/// M6.1769: a sampling frequency, kHz (48, 44.1, 32).
+pub(crate) fn kilohertz(rate: u64) -> String {
+    if rate.is_multiple_of(1000) {
+        (rate / 1000).to_string()
+    } else {
+        format!("{:.1}", rate as f64 / 1000.0)
+    }
 }
 
 /// M6.1317: the GOP longer than a second that has MPEG-2 converted for a Blu-ray, in words.

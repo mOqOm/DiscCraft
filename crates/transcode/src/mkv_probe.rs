@@ -181,7 +181,9 @@ pub(crate) fn video_end_ns(
 }
 
 /// When the Matroska file `mkv` starts, in nanoseconds of the segment: its earliest block of any track of pictures or
-/// sound (M6.779: subtitles do not count), in the first cluster that has a block of video track `track` (the media reader plays a file from its first block: a picture
+/// sound (M6.779: subtitles do not count), in the first cluster that has a block of video track `track` (M6.1789: and where none
+/// of it has sound, in the next [`MOST_AFTER`]: ffmpeg starts a new one at a second key picture before the first sound, which
+/// may be a little earlier than the picture) (the media reader plays a file from its first block: a picture
 /// that starts after the sound shows its first frame until then). A file whose times do not start at 0 (a camera's
 /// second file, a recording cut out of a longer one) has the segment's Duration counted from 0 but starts later
 /// (M6.666). `None` when no cluster can be read.
@@ -196,8 +198,11 @@ pub(crate) fn first_block_ns(
         .checked_mul(mkv.info.timestamp_scale.max(1))
 }
 
+/// How many clusters after the one of the first picture are looked through for the first sound.
+const MOST_AFTER: usize = 2;
+
 /// The blocks of video track `track` in the clusters from offset `from` to the end of the segment (or of a file cut
-/// short), or (`first`) to the first cluster that has one; `None` when an element cannot be read, a cluster has no
+/// short), or (`first`) to the first cluster that has one, and one that has sound ([`first_block_ns`]); `None` when an element cannot be read, a cluster has no
 /// known size or is larger than [`MOST_CLUSTER`], or more than [`MOST_TAIL`] bytes or [`MOST_ELEMENTS`] elements
 /// would be read.
 fn scan(
@@ -226,13 +231,36 @@ fn scan(
             return None;
         }
         let (id, body, size) = head_at(file, at)?;
+        at = body.checked_add(size)?;
         if id == element_ids::CLUSTER {
             read_cluster_at(file, (body, size), file_end, &mut blocks, number, frame)?;
             if first && blocks.last.is_some() {
                 break;
             }
         }
-        at = body.checked_add(size)?;
+    }
+    let has_sound = || mkv.track_of_kind(TrackKind::Audio).is_some();
+    if first && blocks.last.is_some() && !blocks.others && has_sound() {
+        // (What cannot be read there leaves the start as it is.)
+        let mut after = 0;
+        while after < MOST_AFTER && !blocks.others && at < mkv.segment_end.min(file_end) {
+            elements += 1;
+            let Some((id, body, size)) = head_at(file, at).filter(|_| elements <= MOST_ELEMENTS)
+            else {
+                break;
+            };
+            if id == element_ids::CLUSTER {
+                after += 1;
+                let place = (body, size);
+                if read_cluster_at(file, place, file_end, &mut blocks, number, frame).is_none() {
+                    break;
+                }
+            }
+            let Some(next) = body.checked_add(size) else {
+                break;
+            };
+            at = next;
+        }
     }
     Some(blocks)
 }
@@ -381,6 +409,8 @@ struct LastBlocks {
     before: Option<i64>,
     end: Option<i64>,
     seen: usize,
+    /// Whether one of another track than that (and not `silent`) was there.
+    others: bool,
 }
 
 impl LastBlocks {
@@ -438,6 +468,7 @@ impl LastBlocks {
         let start = time.saturating_add(i64::from(i16::from_be_bytes([high, low])));
         if !self.silent.contains(&track) {
             self.first = Some(self.first.map_or(start, |first| first.min(start)));
+            self.others |= track != number;
         }
         if track != number {
             return;
@@ -631,6 +662,47 @@ mod tests {
         let path = dir.path().join("usual.mkv");
         std::fs::write(&path, test_mkv::usual()).unwrap();
         assert_eq!(picture_length_ns(&path), Some(200_000_000));
+    }
+
+    /// M6.1789: ffmpeg puts the first sound of a file whose second picture stored is a key picture too into the second cluster,
+    /// 5 ms before the first picture: the file starts there. It was taken to start with its picture.
+    #[test]
+    fn a_file_starts_with_the_sound_of_its_second_cluster() {
+        let dir = TempDir::new("mkv-probe-second").unwrap();
+        let start = |name: &str, tail: Vec<u8>| {
+            let path = dir.path().join(name);
+            let spec = test_mkv::Spec {
+                frames: vec![test_mkv::png(&[90; 6]); 3],
+                shown: |index| test_mkv::every_40_ms(index) + 5,
+                sound_ms: 0,
+                cluster_ms: 0,
+                duration_ms: 125.0,
+                tail,
+            };
+            std::fs::write(&path, test_mkv::file(&spec)).unwrap();
+            let options = super::OpenOptions {
+                index: false,
+                verify_crc: false,
+                index_limit: None,
+            };
+            let mkv = super::open_with(std::fs::File::open(&path).unwrap(), &options).unwrap();
+            let mut file = crate::read_trouble::open_file(&path).unwrap();
+            super::first_block_ns(&mut file, &mkv, 0)
+        };
+        let cluster = |time: u64, track: u8| {
+            let block = test_mkv::simple_block(track, 0, &[0; 64]);
+            test_mkv::el(
+                0x1F43_B675,
+                &[test_mkv::el(0xE7, &test_mkv::uint(time)), block].concat(),
+            )
+        };
+        assert_eq!(start("sound.mkv", cluster(0, 2)), Some(0));
+        assert_eq!(start("later.mkv", cluster(45, 2)), Some(5_000_000));
+        assert_eq!(start("none.mkv", Vec::new()), Some(5_000_000));
+        // Cut short, or no cluster at all.
+        let cut = cluster(0, 2)[..12].to_vec();
+        assert_eq!(start("cut.mkv", cut), Some(5_000_000));
+        assert_eq!(start("noise.mkv", vec![0xFF; 40]), Some(5_000_000));
     }
 
     /// M6.731: a file cut short (a copy or a download that stopped inside its picture) reads as far as its blocks go,

@@ -53,6 +53,10 @@ impl Drives for MadeUp {
         true
     }
 
+    fn system_writes(&self) -> bool {
+        true
+    }
+
     fn burn(
         &self,
         request: &BurnRequest,
@@ -265,4 +269,116 @@ fn a_session_leaves_no_image_and_a_failed_build_says_so() {
     until(&mut window, |window| !window.app.job_running());
     assert!(window.shows(tl!("Build Failed")), "{:?}", window.shown);
     assert!(!window.app.disc.is_busy());
+}
+
+/// A computer with no recorder: one whose system writes discs (Windows), or one DiscCraft writes no discs on yet
+/// (M6.1797: Linux and macOS, where every asking of a recorder fails).
+struct NoRecorder {
+    system_writes: bool,
+}
+
+impl Drives for NoRecorder {
+    fn recorders(&self) -> Result<Vec<Recorder>, BurnError> {
+        Ok(Vec::new())
+    }
+
+    fn media(&self, _recorder: &str) -> Result<Option<Media>, BurnError> {
+        Err(BurnError::Unsupported)
+    }
+
+    fn writes(&self) -> bool {
+        true
+    }
+
+    fn system_writes(&self) -> bool {
+        self.system_writes
+    }
+
+    fn burn(
+        &self,
+        _request: &BurnRequest,
+        _progress: Arc<dyn Fn(BurnStep, f32) + Send + Sync>,
+        _cancel: Arc<AtomicBool>,
+    ) -> Result<(), BurnError> {
+        Err(BurnError::Unsupported)
+    }
+}
+
+/// The Build button's tip (told while it cannot be pressed), if it has one.
+fn build_button_tip(window: &Window) -> (bool, Option<String>) {
+    let (_, node) = window
+        .told()
+        .iter()
+        .find(|(_, node)| {
+            node.role() == egui::accesskit::Role::Button && node.label() == Some(tl!("Build"))
+        })
+        .unwrap_or_else(|| panic!("no Build button: {:?}", window.buttons()));
+    (!node.is_disabled(), node.description().map(str::to_owned))
+}
+
+/// M6.1797: on a system DiscCraft writes no discs on yet, the disc's Destination, the Build button's tip and the
+/// status bar say so, and how a disc is made there (a folder or an image of the Output list, written with other
+/// software); on Windows without a recorder, the panel is as before ("Not found", "No recorder", no tip).
+#[test]
+fn a_system_without_disc_writing_says_how_to_make_a_disc() {
+    for (kind, kind_name) in [
+        (disccraft_project::DiscKind::Dvd, "DVD"),
+        (disccraft_project::DiscKind::BluRay, "Blu-ray"),
+    ] {
+        for system_writes in [false, true] {
+            let mut window = Window::new();
+            window.ctx.enable_accesskit();
+            window.app.disc.drives = Arc::new(NoRecorder { system_writes }) as Arc<dyn Drives>;
+            window.app.session.project.settings.kind = kind;
+            window.app.disc.chosen = true;
+            window.app.show_panel(crate::workspace::Panel::Build);
+            let _ = window.settle();
+            let note = crate::disc_writer::no_writing_here(kind);
+            assert!(
+                note.contains(&tlf!("{kind} Folder", kind = kind_name))
+                    && note.contains(&tlf!("{kind} Image", kind = kind_name)),
+                "{note}"
+            );
+            assert!(window.shows(tl!("Not found")), "{:?}", window.shown);
+            assert!(window.shows(tl!("No recorder")), "{:?}", window.shown);
+            assert_eq!(
+                window.shows(&note),
+                !system_writes,
+                "{system_writes}: {:?}",
+                window.shown
+            );
+            let (usable, tip) = build_button_tip(&window);
+            assert!(!usable);
+            assert_eq!(
+                tip,
+                (!system_writes).then(|| note.clone()),
+                "{system_writes}"
+            );
+
+            // Built all the same (past the project check, or by its key): nothing starts, and the status bar says why.
+            assert_eq!(window.app.build_target_now(), None);
+            let said = if system_writes {
+                tl!("No recorder").to_owned()
+            } else {
+                note.clone()
+            };
+            assert_eq!(window.app.status, said);
+            assert!(!window.app.build_job.is_running());
+            // The Source's disc image, written as it is.
+            window.app.build_source.kind = crate::build_source::SourceKind::Image;
+            window.app.status.clear();
+            window.app.request_build();
+            assert_eq!(window.app.status, said);
+            assert!(!window.app.build_job.is_running());
+        }
+    }
+
+    // A recorder there: none of it.
+    let recorder = Arc::new(MadeUp::default());
+    let mut window = window(&recorder);
+    window.ctx.enable_accesskit();
+    let _ = window.settle();
+    let note = crate::disc_writer::no_writing_here(window.app.session.project.settings.kind);
+    assert!(!window.shows(&note), "{:?}", window.shown);
+    assert_eq!(build_button_tip(&window), (true, None));
 }

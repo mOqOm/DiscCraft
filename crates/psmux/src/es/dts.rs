@@ -421,12 +421,18 @@ pub fn disc_problem(frame: DtsFrame) -> Option<String> {
 /// The bit rate (kbit/s) a DTS stream uses, from its first frame alone: the frame's bytes over the time it plays.
 #[must_use]
 pub fn first_frame_bit_rate_kbps(data: &[u8]) -> Option<u32> {
+    first_frame_bit_rate(data).map(|rate| rate / 1000)
+}
+
+/// M6.1732: [`first_frame_bit_rate_kbps`] in bits a second (1,509,750 of frames of 2,013 bytes, where that says 1,509).
+#[must_use]
+pub fn first_frame_bit_rate(data: &[u8]) -> Option<u32> {
     let header = parse_header(data, 0).ok()?;
     let bits = u64::try_from(header.len).ok()?.checked_mul(8)?;
     let rate = bits
         .checked_mul(u64::from(header.sample_rate))?
         .checked_div(u64::from(header.samples))?;
-    u32::try_from(rate / 1000).ok()
+    u32::try_from(rate).ok()
 }
 
 /// How long a DTS stream of `total_bytes` plays, in seconds, from its first frame alone (every frame of a stream
@@ -573,6 +579,7 @@ mod tests {
             ]
         );
         assert_eq!(first_frame_bit_rate_kbps(&data), Some(1509));
+        assert_eq!(super::first_frame_bit_rate(&data), Some(1_509_750));
         // 3 frames of 512 samples at 48 kHz.
         assert_eq!(super::seconds_of(&data, 6039), Some(0.032));
     }

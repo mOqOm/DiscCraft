@@ -327,19 +327,20 @@ impl TranscodeState {
         }
     }
 
-    /// もう一方のディスクの種類での状態。容量が変わるとビットレートも変わるので、キャッシュは使えない。
-    fn for_other_kind(self) -> Self {
+    /// もう一方のディスクの種類での状態。`made` は、そちらの変換がそろっているか（M6.1798）。
+    fn for_other_kind(self, made: bool) -> Self {
         match self {
+            Self::Transcoded | Self::Untranscoded if made => Self::Transcoded,
             Self::Transcoded => Self::Untranscoded,
             other => other,
         }
     }
 
-    /// （DVD, Blu-ray）の列に出す状態。キャッシュがあるのは今のディスクの種類だけ。
-    pub(crate) fn by_kind(self, kind: DiscKind) -> (Self, Self) {
+    /// （DVD, Blu-ray）の列に出す状態。
+    pub(crate) fn by_kind(self, kind: DiscKind, made_for_other: bool) -> (Self, Self) {
         match kind {
-            DiscKind::Dvd => (self, self.for_other_kind()),
-            DiscKind::BluRay => (self.for_other_kind(), self),
+            DiscKind::Dvd => (self, self.for_other_kind(made_for_other)),
+            DiscKind::BluRay => (self.for_other_kind(made_for_other), self),
         }
     }
 }
@@ -1362,23 +1363,32 @@ impl DiscCraftApp {
         self.table_sorts.get(table).copied().unwrap_or_default()
     }
 
+    /// Where the build goes now, which the transcode status is for. M6.1798: with an empty Location (a project just opened,
+    /// until its first build) the default, where its build goes too; it was asked for no build at all then, and every video
+    /// was "Untranscoded" whatever the project's cache had.
+    pub(crate) fn transcode_place(&self) -> (std::path::PathBuf, OutputKind) {
+        (self.build_location(), self.build_output)
+    }
+
     /// What `asset.transcodeStatus` is asked with now; notes the build target it is for and that it is asked.
     pub(crate) fn transcode_params(&mut self) -> Value {
         self.transcode_dirty = false;
-        let path = self.build_path.trim().to_owned();
+        let place = self.transcode_place();
         let output = match self.build_output {
             OutputKind::Folder => "folder",
             OutputKind::Iso => "iso",
             OutputKind::Ddp => "ddp",
         };
-        self.transcode_for = Some((path.clone(), self.build_output));
         // The cache is where the build puts it: in the folder the build writes (inside the Location).
         let path = crate::build_panel::build_target(
             self.build_output,
-            std::path::Path::new(&path),
+            &place.0,
             &self.session.project.settings.name,
         )
-        .map_or(path, |target| target.to_string_lossy().into_owned());
+        .unwrap_or_else(|| place.0.clone())
+        .to_string_lossy()
+        .into_owned();
+        self.transcode_for = Some(place);
         json!({ "output": output, "path": path })
     }
 
@@ -1386,15 +1396,28 @@ impl DiscCraftApp {
     pub(crate) fn apply_transcode(&mut self, value: &Value) {
         self.taken_out = (value.get("takenOutBytes").and_then(Value::as_u64)).unwrap_or(0);
         let assets = value.get("assets").and_then(Value::as_array);
-        self.dvd_reasons = assets
-            .into_iter()
-            .flatten()
-            .filter_map(|entry| {
-                let asset = entry.get("asset").and_then(Value::as_u64)?;
-                let reason = entry.get("dvdReason").filter(|reason| !reason.is_null())?;
-                Some((asset, reason.clone()))
-            })
-            .collect();
+        // M6.1711: what the build makes again in its place.
+        let flagged = |key: &str| {
+            (assets.into_iter().flatten())
+                .filter(|entry| entry.get(key).and_then(Value::as_bool) == Some(true))
+                .filter_map(|entry| entry.get("asset").and_then(Value::as_u64))
+                .collect()
+        };
+        self.made_again = flagged("madeAgain");
+        // M6.1798.
+        self.transcoded_other = flagged("otherKind");
+        let reasons = |key: &str| {
+            (assets.into_iter().flatten())
+                .filter_map(|entry| {
+                    let asset = entry.get("asset").and_then(Value::as_u64)?;
+                    let reason = entry.get(key).filter(|reason| !reason.is_null())?;
+                    Some((asset, reason.clone()))
+                })
+                .collect()
+        };
+        self.dvd_reasons = reasons("dvdReason");
+        // M6.1769.
+        self.sound_reasons = reasons("soundReason");
         self.transcode_fits = value
             .get("assets")
             .and_then(Value::as_array)
@@ -1437,7 +1460,8 @@ impl DiscCraftApp {
 
     /// The (DVD, Blu-ray) statuses of an asset: the disc's own kind's as the build tells it; for a video the other
     /// kind's by whether it would fit that disc as it is (and has no preset of its own for it, M6.315 / M6.324), as
-    /// the engine tells (its cache there is not looked at); for other media the same as the disc's.
+    /// the engine tells, or (M6.1798) what was made for that kind is there; for other media the same as the disc's but
+    /// for that.
     pub(crate) fn transcode_columns(
         &self,
         id: AssetId,
@@ -1445,14 +1469,17 @@ impl DiscCraftApp {
         let state = self.transcode_state(id)?;
         let kind = self.session.project.settings.kind;
         let asset = self.session.project.assets.get(&id);
+        let made = self.transcoded_other.contains(&id.0);
         if !asset.is_some_and(|asset| asset.kind == AssetKind::Video) {
-            return Some(state.by_kind(kind));
+            return Some(state.by_kind(kind, made));
         }
         let (fits_dvd, fits_bluray) = self.video_fits(id);
         let dvd_preset = asset.is_some_and(|asset| asset.transcode_kbps.is_some());
         let bluray_preset = asset.is_some_and(|asset| asset.bluray_transcode.is_some());
         let other = |fits: bool, preset: bool| {
-            if fits && !preset {
+            if made {
+                TranscodeState::Transcoded
+            } else if fits && !preset {
                 TranscodeState::Unneeded
             } else {
                 TranscodeState::Untranscoded

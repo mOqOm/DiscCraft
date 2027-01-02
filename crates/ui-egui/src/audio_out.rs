@@ -1,10 +1,22 @@
 //! 再生の音（ROADMAP M6.175）。OS の既定の出力デバイス（cpal: Windows は WASAPI、macOS は Core Audio、Linux は
 //! ALSA）に、engine の [`AudioFeed`] から音を渡す。デバイスがない・開けないときは、音なしで映像だけを再生する。
+//!
+//! M6.1786: the tests never open the system's output, nor do they play the system's sound at the end of a job
+//! ([`crate::build_done`]): a test that chose no output of its own (`written::open_on`) plays on one that keeps the time
+//! of a device and is heard by nobody ([`Device::Silent`]), as the app does with `DISCCRAFT_NO_SOUND=1` and while the
+//! manual's pictures are taken ([`heard_by_nobody`]). Before, the tests that played with no window of their own (whose
+//! sandbox has none, [`crate::sandbox`]) played on the system's default output, in `cargo xtask ci` too.
 
+#[cfg(not(test))]
 use crate::i18n::{tl, tlf};
+#[cfg(not(test))]
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use cpal::{BufferSize, FromSample, SampleFormat, SizedSample, StreamConfig, SupportedBufferSize};
-use disccraft_engine::{AudioFeed, AudioOutlet, OutputTime};
+use cpal::{BufferSize, SampleFormat, StreamConfig, SupportedBufferSize};
+#[cfg(not(test))]
+use cpal::{FromSample, SizedSample};
+#[cfg(not(test))]
+use disccraft_engine::OutputTime;
+use disccraft_engine::{AudioFeed, AudioOutlet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -12,11 +24,22 @@ use std::sync::atomic::{AtomicBool, Ordering};
 pub(crate) struct AudioDevice {
     device: Device,
     config: StreamConfig,
+    #[cfg_attr(
+        test,
+        expect(
+            dead_code,
+            reason = "M6.1786: the system's outputs alone take it, and the tests open none"
+        )
+    )]
     format: SampleFormat,
 }
 
 enum Device {
+    /// The system's (M6.1786: never in the tests).
+    #[cfg(not(test))]
     System(cpal::Device),
+    /// M6.1786: one that keeps the time of a device and is heard by nobody ([`silent`]).
+    Silent,
     /// An output that writes down what it plays.
     #[cfg(test)]
     Written(written::Written),
@@ -35,7 +58,9 @@ pub(crate) struct AudioOut {
 
 #[expect(dead_code, reason = "held for as long as it plays")]
 enum Stream {
+    #[cfg(not(test))]
     System(cpal::Stream),
+    Silent(silent::Playing),
     #[cfg(test)]
     Written(written::Playing),
 }
@@ -127,6 +152,7 @@ fn buffer_size(samples: Option<u32>, supported: &SupportedBufferSize) -> BufferS
 }
 
 /// A device's name as the system shows it.
+#[cfg(not(test))]
 fn name_of(device: &cpal::Device) -> Option<String> {
     device
         .description()
@@ -135,11 +161,35 @@ fn name_of(device: &cpal::Device) -> Option<String> {
 }
 
 /// The names of the output devices the system has now, in its order.
+#[cfg(not(test))]
 pub(crate) fn device_names() -> Vec<String> {
     cpal::default_host()
         .output_devices()
         .map(|devices| devices.filter_map(|device| name_of(&device)).collect())
         .unwrap_or_default()
+}
+
+/// M6.1786: in the tests, the names of two devices of no system's (the tests do not ask the system for its own, and do
+/// not see how many it has or what they are called).
+#[cfg(test)]
+pub(crate) fn device_names() -> Vec<String> {
+    written::DEVICE_NAMES.map(str::to_owned).to_vec()
+}
+
+/// M6.1786: whether the sound is heard by nobody: while the manual's pictures are taken (`DISCCRAFT_CAPTURE`) and with
+/// `DISCCRAFT_NO_SOUND=1` (a check a program drives through the control channel, for one), playback plays on
+/// [`Device::Silent`] and a job that ends plays no sound of the system's.
+#[cfg(not(test))]
+pub(crate) fn heard_by_nobody() -> bool {
+    nobody_hears(
+        std::env::var_os("DISCCRAFT_CAPTURE").is_some(),
+        std::env::var_os("DISCCRAFT_NO_SOUND").as_deref(),
+    )
+}
+
+/// [`heard_by_nobody`] with the manual's pictures being taken (`capture`) and the value of `DISCCRAFT_NO_SOUND`.
+fn nobody_hears(capture: bool, no_sound: Option<&std::ffi::OsStr>) -> bool {
+    capture || no_sound.is_some_and(|value| value == "1")
 }
 
 impl AudioDevice {
@@ -152,6 +202,22 @@ impl AudioDevice {
         }
         if !crate::sandbox::allows("play sound") {
             return Err("no sound in the UI sweep".to_owned());
+        }
+        Self::open_system()
+    }
+
+    /// M6.1786: in the tests, never the system's output: [`Self::silent`].
+    #[cfg(test)]
+    fn open_system() -> Result<Self, String> {
+        Ok(Self::silent())
+    }
+
+    /// The device chosen in Preferences, else the system's default. M6.1786: none where the sound is heard by nobody
+    /// ([`heard_by_nobody`]): [`Self::silent`].
+    #[cfg(not(test))]
+    fn open_system() -> Result<Self, String> {
+        if heard_by_nobody() {
+            return Ok(Self::silent());
         }
         let host = cpal::default_host();
         let chosen = CHOSEN
@@ -180,6 +246,23 @@ impl AudioDevice {
             format: supported.sample_format(),
             config,
         })
+    }
+
+    /// M6.1786: [`Device::Silent`], as the system's shared output opens: 48 kHz in stereo, with the buffer chosen
+    /// (M6.1315) or its own of 10 ms.
+    fn silent() -> Self {
+        let samples = *BUFFER
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Self {
+            device: Device::Silent,
+            config: StreamConfig {
+                channels: 2,
+                sample_rate: silent::RATE,
+                buffer_size: buffer_size(samples, &SupportedBufferSize::Unknown),
+            },
+            format: SampleFormat::F32,
+        }
     }
 
     /// サンプリング周波数（Hz）。音はこの周波数でデコードする。
@@ -253,7 +336,9 @@ impl AudioDevice {
     /// The device, when it can be told from others, and how it is opened.
     fn opened(&self) -> (Option<cpal::DeviceId>, StreamConfig) {
         let id = match &self.device {
+            #[cfg(not(test))]
             Device::System(device) => device.id().ok(),
+            Device::Silent => own_id(format!("silent {}", self.config.sample_rate)),
             #[cfg(test)]
             Device::Written(_) => written::id(self.config.sample_rate),
         };
@@ -263,22 +348,22 @@ impl AudioDevice {
     /// The stream of `outlet`, started. M6.1484: with the buffer chosen, the picture waits for the sound.
     fn started(&self, outlet: &AudioOutlet, lost: &Arc<AtomicBool>) -> Result<Stream, String> {
         outlet.picture_waits(self.config.buffer_size != BufferSize::Default);
-        // (There are two in the tests.)
-        #[allow(clippy::infallible_destructuring_match)]
-        let device = match &self.device {
-            Device::System(device) => device,
-            #[cfg(test)]
-            Device::Written(written) => {
-                return written
-                    .play((outlet, lost), &self.config)
-                    .map(Stream::Written);
+        match &self.device {
+            #[cfg(not(test))]
+            Device::System(device) => {
+                let stream = self.stream(device, (outlet.clone(), Arc::clone(lost)))?;
+                stream.play().map_err(|error| error.to_string())?;
+                Ok(Stream::System(stream))
             }
-        };
-        let stream = self.stream(device, (outlet.clone(), Arc::clone(lost)))?;
-        stream.play().map_err(|error| error.to_string())?;
-        Ok(Stream::System(stream))
+            Device::Silent => silent::play(outlet, &self.config).map(Stream::Silent),
+            #[cfg(test)]
+            Device::Written(written) => written
+                .play((outlet, lost), &self.config)
+                .map(Stream::Written),
+        }
     }
 
+    #[cfg(not(test))]
     fn stream(
         &self,
         device: &cpal::Device,
@@ -299,6 +384,7 @@ impl AudioDevice {
         }
     }
 
+    #[cfg(not(test))]
     fn build<T>(
         &self,
         device: &cpal::Device,
@@ -346,6 +432,7 @@ impl AudioDevice {
 }
 
 /// Whether an output that says this plays no more (M6.1515).
+#[cfg(not(test))]
 fn is_lost(error: cpal::ErrorKind) -> bool {
     // (A device that another took the place of plays on there: `DeviceChanged`.)
     matches!(
@@ -368,6 +455,99 @@ fn chosen_or_own<T>(
         return Ok(started);
     }
     start(false)
+}
+
+/// An id of one of DiscCraft's own outputs (named `name`), as the system's devices have theirs (M6.1515: whether to open
+/// another).
+fn own_id(name: String) -> Option<cpal::DeviceId> {
+    cpal::ALL_HOSTS
+        .first()
+        .map(|host| cpal::DeviceId::new(*host, name))
+}
+
+/// M6.1786: an output that takes what a device takes, a buffer at a time at its pace, says when that is heard, and lets
+/// nobody hear it.
+mod silent {
+    use cpal::{BufferSize, StreamConfig};
+    use disccraft_engine::{AudioOutlet, OutputTime};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    /// Its rate, as the system's shared output has it most often.
+    pub(super) const RATE: u32 = 48_000;
+    /// Its own buffer, in frames: 10 ms at 48 kHz, as the system's shared output on Windows.
+    const OWN_BUFFER: u32 = 480;
+
+    /// It plays until it is dropped.
+    pub(super) struct Playing {
+        stop: Arc<AtomicBool>,
+        thread: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl Drop for Playing {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Relaxed);
+            if let Some(thread) = self.thread.take() {
+                let _ = thread.join();
+            }
+        }
+    }
+
+    /// Plays what `outlet` gives as `config` says, on a thread of its own, until it is dropped.
+    pub(super) fn play(outlet: &AudioOutlet, config: &StreamConfig) -> Result<Playing, String> {
+        let outlet = outlet.clone();
+        run(config, move |out, channels, heard| {
+            outlet.fill_heard(out, channels, Some(heard));
+        })
+    }
+
+    /// Hands `fill` a buffer of `config` at a time, at its pace, with when it is heard, until it is dropped.
+    pub(super) fn run(
+        config: &StreamConfig,
+        mut fill: impl FnMut(&mut [f32], usize, OutputTime) + Send + 'static,
+    ) -> Result<Playing, String> {
+        // (A buffer of at most what Audio Hardware Settings offers, of one frame at least.)
+        let frames = match config.buffer_size {
+            BufferSize::Fixed(frames) => {
+                frames.clamp(1, *crate::workspace::AUDIO_BUFFER_SAMPLES.end())
+            }
+            BufferSize::Default => OWN_BUFFER,
+        };
+        let (rate, channels) = (
+            config.sample_rate.max(1),
+            usize::from(config.channels.max(1)),
+        );
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = Arc::clone(&stop);
+        let thread = std::thread::Builder::new()
+            .name("silent sound output".to_owned())
+            .spawn(move || {
+                // (As the system's: not held up by the decoders.)
+                disccraft_platform::raise_this_thread(true);
+                let long =
+                    Duration::from_nanos(u64::from(frames) * 1_000_000_000 / u64::from(rate));
+                let mut out = vec![0.0; frames as usize * channels];
+                let (started, mut at) = (Instant::now(), Duration::ZERO);
+                while !stopped.load(Ordering::Relaxed) {
+                    // (It plays what it takes when the buffer before is played, and the one it is given is full, as
+                    // the tests' written output: M6.1515.)
+                    let heard = OutputTime {
+                        latency: (started + at + long + long)
+                            .saturating_duration_since(Instant::now()),
+                        at,
+                    };
+                    fill(&mut out, channels, heard);
+                    at += long;
+                    std::thread::sleep((started + at).saturating_duration_since(Instant::now()));
+                }
+            })
+            .map_err(|error| error.to_string())?;
+        Ok(Playing {
+            stop,
+            thread: Some(thread),
+        })
+    }
 }
 
 /// An output for the tests (M6.1515): it takes what a device of 48 kHz takes, a buffer every 10 ms, says when it plays it, and
@@ -534,7 +714,8 @@ pub(crate) mod written {
         static THIS: RefCell<Option<Written>> = const { RefCell::new(None) };
     }
 
-    /// The outputs that this thread opens from now on are `written` (`None`: none is there, as in every other test).
+    /// The outputs that this thread opens from now on are `written` (`None`: as in every other test, none is there in a
+    /// window's sandbox, and [`super::Device::Silent`] out of one: M6.1786).
     pub(crate) fn open_on(written: Option<&Written>) {
         THIS.with(|this| *this.borrow_mut() = written.cloned());
     }
@@ -561,10 +742,11 @@ pub(crate) mod written {
     }
 
     pub(super) fn id(rate: u32) -> Option<cpal::DeviceId> {
-        cpal::ALL_HOSTS
-            .first()
-            .map(|host| cpal::DeviceId::new(*host, format!("written {rate}")))
+        super::own_id(format!("written {rate}"))
     }
+
+    /// M6.1786: what [`super::device_names`] says in the tests.
+    pub(crate) const DEVICE_NAMES: [&str; 2] = ["Speakers (a test's)", "Headphones (a test's)"];
 
     pub(crate) struct Playing {
         stop: Arc<AtomicBool>,
@@ -671,8 +853,137 @@ pub(crate) mod written {
 
 #[cfg(test)]
 mod tests {
-    use super::{buffer_size, chosen_or_own};
-    use cpal::{BufferSize, SupportedBufferSize};
+    use super::{AudioDevice, Device, buffer_size, chosen_or_own, nobody_hears, own_id, silent};
+    use cpal::{BufferSize, StreamConfig, SupportedBufferSize};
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    /// M6.1786: a test that chose no output of its own plays on one that keeps the time of a device and is heard by
+    /// nobody, as the system's shared output opens (48 kHz in stereo): never on the system's. (Before, the tests with no
+    /// window of their own played on the system's default output, in `cargo xtask ci` too.)
+    #[test]
+    fn a_test_opens_no_output_of_the_systems() {
+        super::written::open_on(None);
+        let device = AudioDevice::open_system().unwrap();
+        let silent = own_id(format!("silent {}", silent::RATE));
+        assert_eq!(device.opened().0, silent, "the system's output");
+        assert!(matches!(device.device, Device::Silent));
+        assert_eq!((device.rate(), device.config.channels), (48_000, 2));
+        assert_eq!(super::device_names(), super::written::DEVICE_NAMES);
+    }
+
+    /// M6.1786: the silent output takes a buffer at a time (the device's own of 10 ms, or the one chosen) at the pace of a
+    /// device, never ahead of it, each heard after the one before, until it is dropped.
+    #[test]
+    fn the_silent_output_keeps_the_time_of_a_device() {
+        for (buffer, frames) in [
+            (BufferSize::Default, 480_u32),
+            (BufferSize::Fixed(2_400), 2_400),
+        ] {
+            let config = StreamConfig {
+                channels: 2,
+                sample_rate: 48_000,
+                buffer_size: buffer,
+            };
+            let shared = Arc::new(Mutex::new(Vec::new()));
+            let started = Instant::now();
+            let playing = silent::run(&config, {
+                let shared = Arc::clone(&shared);
+                move |out, channels, heard| {
+                    shared.lock().unwrap().push((out.len(), channels, heard))
+                }
+            })
+            .unwrap();
+            std::thread::sleep(Duration::from_millis(400));
+            drop(playing);
+            let (elapsed, taken) = (started.elapsed(), shared.lock().unwrap().clone());
+            std::thread::sleep(Duration::from_millis(100));
+            assert_eq!(
+                shared.lock().unwrap().len(),
+                taken.len(),
+                "{frames}: taken once dropped"
+            );
+            let long = Duration::from_micros(u64::from(frames) * 1_000_000 / 48_000);
+            let most = usize::try_from(elapsed.as_micros() / long.as_micros()).unwrap() + 1;
+            assert!(
+                (3..=most).contains(&taken.len()),
+                "{frames}: {} of {most}",
+                taken.len()
+            );
+            for (index, (samples, channels, heard)) in taken.iter().enumerate() {
+                assert_eq!((*samples, *channels), (frames as usize * 2, 2));
+                assert_eq!(
+                    heard.at,
+                    long * u32::try_from(index).unwrap(),
+                    "{frames}: {index}"
+                );
+                assert!(
+                    heard.latency <= long * 2,
+                    "{frames}: {index}: {:?}",
+                    heard.latency
+                );
+            }
+        }
+    }
+
+    /// M6.1786: no other code of the window names cpal (an output of the system's is opened in this file alone, and not
+    /// in the tests), and the system's sound at the end of a job is played in one place (not in the tests either).
+    #[test]
+    fn no_other_code_of_the_window_plays_on_the_system() {
+        fn files(folder: &std::path::Path, found: &mut Vec<std::path::PathBuf>) {
+            for entry in std::fs::read_dir(folder).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    files(&path, found);
+                } else if path.extension().is_some_and(|extension| extension == "rs") {
+                    found.push(path);
+                }
+            }
+        }
+        let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut found = Vec::new();
+        files(&source, &mut found);
+        assert!(found.len() > 100, "{}", source.display());
+        let naming = |word: &str| -> Vec<String> {
+            let mut naming: Vec<String> = found
+                .iter()
+                .filter(|path| std::fs::read_to_string(path).unwrap().contains(word))
+                .map(|path| path.strip_prefix(&source).unwrap().display().to_string())
+                .collect();
+            naming.sort();
+            naming
+        };
+        assert_eq!(
+            (naming("cpal"), naming(&["alert", "::job_ended"].concat())),
+            (
+                vec!["audio_out.rs".to_owned()],
+                vec!["build_done.rs".to_owned()]
+            )
+        );
+    }
+
+    /// M6.1786: the sound is heard by nobody while the manual's pictures are taken, and with `DISCCRAFT_NO_SOUND=1`.
+    #[test]
+    fn nobody_hears_the_manuals_pictures_or_a_check_that_says_so() {
+        let said = [None, Some("1"), Some("0"), Some(""), Some("yes")];
+        let heard: Vec<(bool, bool)> = said
+            .iter()
+            .map(|value| {
+                let value = value.map(std::ffi::OsStr::new);
+                (nobody_hears(false, value), nobody_hears(true, value))
+            })
+            .collect();
+        assert_eq!(
+            heard,
+            [
+                (false, true),
+                (true, true),
+                (false, true),
+                (false, true),
+                (false, true)
+            ]
+        );
+    }
 
     /// M6.1484: a device that does not take the buffer chosen (to open or to start: the same error) plays with its own;
     /// one that takes it is asked once; with none chosen, its own at once, and its error is told.

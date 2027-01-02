@@ -46,6 +46,28 @@ pub(crate) fn chapter_frame(
     }
 }
 
+/// M6.1777: the frame a chapter added apart from the others (the window's Add Chapter Point) goes to, as Encore CS6 puts
+/// one (docs/encore-behavior.md 9.164): first as [`chapter_frame`] (the last GOP start at or before `frame`, or the next
+/// when a chapter already sits there: `taken`); then, when that one is less than 0.4 seconds from a chapter (`near`),
+/// the GOP start after it, or none when that one has a chapter or is near one too. Where there is no GOP start after it,
+/// the first one stays. (M6.1757 took the next start only when the one at or before was taken or near.)
+pub(crate) fn apart_chapter_frame(
+    starts: &[i64],
+    frame: i64,
+    taken: impl Fn(i64) -> bool,
+    near: impl Fn(i64) -> bool,
+) -> Option<i64> {
+    let first = chapter_frame(starts, frame, &taken)?;
+    if !near(first) {
+        return Some(first);
+    }
+    let after = starts.partition_point(|start| *start <= first);
+    match starts.get(after).copied() {
+        None => Some(first),
+        Some(next) => Some(next).filter(|next| !taken(*next) && !near(*next)),
+    }
+}
+
 /// M6.1323: the frame a chapter goes to that a clip of MPEG-2 used as it is came under (one in an empty stretch, or past the
 /// end): the nearest GOP start, the earlier one when both are as near, as Encore CS6's build puts such a chapter (and writes
 /// it back into its project), or the other one beside it when that one is taken. Only one between `bounds` (the chapters
@@ -80,7 +102,37 @@ pub(crate) fn moved_chapter_frame(
 
 #[cfg(test)]
 mod tests {
-    use super::{chapter_frame, moved_chapter_frame, nearest_chapter_frame};
+    use super::{apart_chapter_frame, chapter_frame, moved_chapter_frame, nearest_chapter_frame};
+
+    /// M6.1777: as Encore CS6 added chapters in a PAL DVD and a Blu-ray Disc (docs/encore-behavior.md 9.164, GOPs every 9
+    /// frames, 0.4 seconds being 10 of them): the GOP at or before it, or the next when that one has a chapter; then the
+    /// next when that one is near a chapter, none when that is taken or near too, and the first where there is no next.
+    #[test]
+    fn a_chapter_added_apart_goes_past_a_gop_near_another() {
+        let starts: Vec<i64> = (0..17).map(|gop| gop * 9).collect();
+        let near_of = |chapters: &'static [i64]| {
+            move |frame: i64| (chapters.iter()).any(|chapter| chapter.abs_diff(frame) < 10)
+        };
+        let taken_of = |chapters: &'static [i64]| move |frame: i64| chapters.contains(&frame);
+        let on = |frame: i64, chapters: &'static [i64]| {
+            apart_chapter_frame(&starts, frame, taken_of(chapters), near_of(chapters))
+        };
+        // 9 is 9 after 0: 18.
+        assert_eq!(on(12, &[0]), Some(18));
+        // 18 has one, 27 is 9 after it: 36.
+        assert_eq!(on(25, &[0, 18]), Some(36));
+        // 27 is near 18, and 36 has one.
+        assert_eq!(on(30, &[0, 18, 36]), None);
+        // 108 has one, 117 is near it, 126 has one.
+        assert_eq!(on(116, &[0, 108, 126]), None);
+        // 126 has one, 135 is 9 after it, and no GOP is after 144: 144 stays.
+        assert_eq!(on(139, &[0, 126]), Some(144));
+        assert_eq!(on(140, &[0, 135]), Some(144));
+        // Far from the others: at or before it.
+        assert_eq!(on(50, &[0, 18]), Some(45));
+        // At or before it and the next both have one.
+        assert_eq!(on(140, &[0, 135, 144]), None);
+    }
 
     /// M6.1323: as Encore CS6's build moved chapters left between two GOPs of a clip used as it is (GOPs every 13 frames):
     /// frame 9 to 13, frame 54 to 52.

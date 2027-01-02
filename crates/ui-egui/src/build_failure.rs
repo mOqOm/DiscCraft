@@ -92,7 +92,7 @@ impl SystemError {
 }
 
 /// `error`, the engine's, in the window's language, when it is one of those a user can meet.
-fn words_of(error: &str) -> Option<String> {
+pub(crate) fn words_of(error: &str) -> Option<String> {
     let timeline = || {
         let (_, rest) = error.split_once("timeline \"")?;
         let (name, _) =
@@ -103,6 +103,10 @@ fn words_of(error: &str) -> Option<String> {
         ))
     };
     if let Some(words) = timeline() {
+        return Some(words);
+    }
+    // M6.1712: no room, or too little, for the video the build converts.
+    if let Some(words) = crate::check_window::too_long_words(error) {
         return Some(words);
     }
     let known = [
@@ -152,6 +156,19 @@ fn words_of(error: &str) -> Option<String> {
             disccraft_build::READ_ONLY_IMAGE,
             tl!(
                 "The image built before at the Location is read-only, so the build cannot replace it. Clear its read-only setting, or choose another file name."
+            ),
+        ),
+        // M6.1800: an image of the other kind's disc at the Location, which is not built over.
+        (
+            disccraft_build::DVD_IMAGE_THERE,
+            tl!(
+                "The image at the Location is a DVD's, which a Blu-ray Disc build does not replace: it may be the only copy of that disc. Choose another file name, or move or delete that image first."
+            ),
+        ),
+        (
+            disccraft_build::BLU_RAY_IMAGE_THERE,
+            tl!(
+                "The image at the Location is a Blu-ray Disc's, which a DVD build does not replace: it may be the only copy of that disc. Choose another file name, or move or delete that image first."
             ),
         ),
         // M6.1633: a DVD image larger than two layers, which is not made (M6.1569).
@@ -391,6 +408,33 @@ mod tests {
                 disccraft_build::READ_ONLY_IMAGE
             ),
         ] {
+            assert_eq!(words_of(&error).as_deref(), Some(words), "{error}");
+        }
+    }
+
+    /// M6.1800: an image of the other kind's disc at the Location, which a build does not replace, is told as that, with
+    /// what to do.
+    #[test]
+    fn an_image_of_the_other_disc_is_told() {
+        for (there, built, words) in [
+            (
+                disccraft_build::DVD_IMAGE_THERE,
+                "Blu-ray Disc",
+                tl!(
+                    "The image at the Location is a DVD's, which a Blu-ray Disc build does not replace: it may be the only copy of that disc. Choose another file name, or move or delete that image first."
+                ),
+            ),
+            (
+                disccraft_build::BLU_RAY_IMAGE_THERE,
+                "DVD",
+                tl!(
+                    "The image at the Location is a Blu-ray Disc's, which a DVD build does not replace: it may be the only copy of that disc. Choose another file name, or move or delete that image first."
+                ),
+            ),
+        ] {
+            let error = format!(
+                "ISO: D:\\movie.iso: {there}, which a {built} build does not replace (it may be the only copy of that disc): choose another file name, or move or delete that image first"
+            );
             assert_eq!(words_of(&error).as_deref(), Some(words), "{error}");
         }
     }

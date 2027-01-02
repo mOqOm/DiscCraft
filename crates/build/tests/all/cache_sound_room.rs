@@ -207,6 +207,7 @@ fn built(dir: &TempDir, name: &str, project: &Project) -> Built {
             &cache,
             &Sizes {
                 disc: counted.estimated_bytes,
+                file_system: counted.file_system_bytes,
                 menus: counted.menu_bytes,
                 timeline: &|id| {
                     let found = timelines.iter().find(|(of, _)| *of == id);
@@ -357,4 +358,103 @@ fn the_room_asked_for_holds_the_sound_of_clips_far_apart() {
     let sound = tone(&ffmpeg, "room_tone_10.m4a", 10);
     let dir = TempDir::new("cache-sound-room-apart").unwrap();
     check(&dir, "apart", &far_apart(&sound, 30_000_000));
+}
+
+/// M6.1728: of a 10-second title on a Blu-ray in 1080p that takes a rate of its own of the disc's (1080i, coded as MPEG-2 at
+/// what that codec takes beside the disc's H.264; SD, at a part of it), with chapters, the room asked for counts the
+/// groups of pictures the build may encode again around them (2.75 seconds of each, at most) by the title's own seconds of
+/// video. They were what the title takes of the disc's target (20.8 seconds of the 1080i, 6.7 of the SD), so of three
+/// chapters of the 1080i 12.1 MB were counted, not 25.1, and of two of the SD 6.1 MB, not 4.1 (the SD's build wrote 1.4 MB
+/// of them; the 1080i's none, its groups being 3 pictures long). And the room asked for still holds what the build writes.
+/// (M6.1737: of the title's estimate without what it counts of those groups, which the room asked for counts so, and with what
+/// the title takes more or less where those make the disc lower its rate.)
+#[test]
+fn the_room_asked_for_counts_the_chapters_of_a_title_by_its_own_seconds() {
+    let Some(ffmpeg) = ffmpeg() else {
+        eprintln!("ffmpeg not found; skipping");
+        return;
+    };
+    let interlaced = noisy(
+        &ffmpeg,
+        "room_noise_1080_10.mp4",
+        ("1920x1080", "30000/1001"),
+        10,
+    );
+    let sd = noisy(
+        &ffmpeg,
+        "room_noise_sd_10.mp4",
+        ("720x480", "30000/1001"),
+        10,
+    );
+    let dir = TempDir::new("cache-chapter-room").unwrap();
+    for (name, video, format, capacity, chapters) in [
+        (
+            "interlaced",
+            &interlaced,
+            BdVideo::Hd1080i59,
+            32_000_000,
+            &[23, 53, 73][..],
+        ),
+        ("sd", &sd, BdVideo::Sd480i, 9_000_000, &[33, 66][..]),
+    ] {
+        let mut asked = Vec::new();
+        for chapters in [&[][..], chapters] {
+            let mut project = Project::default();
+            project.settings.kind = DiscKind::BluRay;
+            project.settings.bd_video = BdVideo::Hd1080p23;
+            project.settings.capacity = Capacity::Custom { bytes: capacity };
+            let asset = project.add_asset(video).unwrap();
+            project.assets.get_mut(&asset).unwrap().bluray_video = Some(format);
+            let t = project.add_timeline(asset, None).unwrap();
+            for tenths in chapters {
+                let at = Tick(tenths * SECOND / 10);
+                project.add_chapter(t, at, None).unwrap();
+            }
+            let estimate = disccraft_dvd::estimate(&project).unwrap();
+            // (M6.1737: less what the estimate counts of these groups, as the room asked for has it.)
+            let groups = disccraft_dvd::hd_budget(&project)
+                .unwrap()
+                .unwrap()
+                .chapter_bytes(t);
+            let bytes = estimate
+                .timelines
+                .iter()
+                .find(|(of, _)| *of == t)
+                .unwrap()
+                .1
+                - groups;
+            let name = format!("{name}-{}", chapters.len());
+            let Built {
+                before,
+                disc,
+                transcodes,
+                ..
+            } = built(&dir, &name, &project);
+            let written = disc + transcodes;
+            for (who, writes) in &before {
+                let needed = writes[0].1.saturating_add(writes[1].1);
+                assert!(
+                    needed >= written - written / SHORT_BY,
+                    "{name}, {who}: {needed} for {disc} and {transcodes}"
+                );
+            }
+            asked.push((before[0].1[1].1, before[1].1[1].1, bytes));
+        }
+        // 2.75 seconds of each chapter, of the title's 10 seconds of video (300 pictures of 29.97 a second), at its rate (and
+        // M6.1737: the title at that rate).
+        let (plain, with, bytes) = (asked[0], asked[1], asked[1].2);
+        // `as`: the sizes are far inside the range.
+        let expected =
+            bytes as f64 * (chapters.len() as f64 * 2.75) / 10.01 + (bytes as f64 - plain.2 as f64);
+        for (who, plain, with) in [
+            ("command line", plain.0, with.0),
+            ("window", plain.1, with.1),
+        ] {
+            let more = with.saturating_sub(plain) as f64;
+            assert!(
+                (more - expected).abs() <= expected / 100.0,
+                "{name}, {who}: {more} more for the chapters, not {expected:.0} ({plain} without them, {with} with them)"
+            );
+        }
+    }
 }

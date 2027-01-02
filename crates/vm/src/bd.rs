@@ -617,16 +617,20 @@ impl<'a> BdVm<'a> {
         self.uo_mask() & (1_u64 << 63_u32.saturating_sub(field)) != 0
     }
 
-    /// M6.1659: the UO mask table of what plays ([`BdPlaylist::uo_mask`]); 0 while the disc is stopped.
+    /// M6.1659: the UO mask table of what plays ([`BdPlaylist::uo_mask`]); 0 while the disc is stopped. M6.1744: with the
+    /// Top Menu key where the movie object that plays it masks the menu call.
     pub fn uo_mask(&self) -> u64 {
-        match self.state.location {
-            BdLocation::Playing { playlist, .. } => self
-                .disc
-                .playlists
-                .get(&playlist)
-                .map_or(0, |playlist| playlist.uo_mask),
-            BdLocation::Stopped => 0,
-        }
+        let BdLocation::Playing { playlist, .. } = self.state.location else {
+            return 0;
+        };
+        let masks_the_menu_call = self
+            .state
+            .resume
+            .and_then(|(object, _)| self.disc.objects.get(usize::from(object)))
+            .is_some_and(|object| object.menu_call_mask);
+        let of_the_object = u64::from(masks_the_menu_call) << (63 - UO_MENU_CALL);
+        let of_the_playlist = self.disc.playlists.get(&playlist);
+        of_the_playlist.map_or(0, |playlist| playlist.uo_mask) | of_the_object
     }
 
     /// Whether the playing playlist prohibits a button's number on the remote (M6.1657).
@@ -1771,6 +1775,26 @@ mod tests {
         // An object that ends stops the disc.
         disc.objects = vec![object(vec![NavCommand::nop()])];
         assert!(BdVm::start(&disc).is_ok_and(|vm| vm.state().location == BdLocation::Stopped));
+    }
+
+    /// M6.1744: the Top Menu key does nothing while the movie object that plays masks the menu call. Before, that mask was
+    /// not looked at.
+    #[test]
+    fn a_movie_object_that_masks_the_menu_call_keeps_playing()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for masked in [false, true] {
+            let mut disc = disc();
+            for object in &mut disc.objects {
+                object.menu_call_mask = masked;
+            }
+            let mut vm = BdVm::start(&disc)?;
+            vm.press(Key::Enter)?;
+            let title = vm.state().location;
+            assert_eq!(vm.uo_mask() >> 63, u64::from(masked));
+            vm.top_menu()?;
+            assert_eq!(vm.state().location == title, masked);
+        }
+        Ok(())
     }
 
     /// M6.1648: index.bdmv's 0xFFFF (Encore's First Play Stop and Title Button Not Set, docs/encore-behavior.md

@@ -499,20 +499,24 @@ fn estimate_at(project: &Project, bytes: u64) -> Option<super::Estimate> {
 /// were of the project as it is, which counted no hidden title: of a Blu-ray with a video in place of a parental chapter
 /// they took what is taken off from fewer seconds than the build does, and the rate before was not the estimate's.
 fn look_at_rates(project: &Project) -> Option<(super::Estimate, Project)> {
-    let _ = super::budget(project);
-    let _ = super::hd_budget::hd_budget(project);
+    // (M6.1736: the SD budget only of a disc whose build takes it: a Blu-ray that encodes its titles itself takes its own.)
+    let rates_of = |project: &Project| {
+        if !project.settings.bd_encodes_titles() {
+            let _ = super::budget(project);
+        }
+        let _ = super::hd_budget::hd_budget(project);
+    };
+    rates_of(project);
     let counted = match crate::of_the_disc(project) {
         Ok((disc, _)) => {
-            let _ = super::budget(&disc);
-            let _ = super::hd_budget::hd_budget(&disc);
+            rates_of(&disc);
             let _ = super::estimate(&disc);
             crate::with_parental_titles(disc).ok()
         }
         Err(_) => None,
     };
     let counted = counted.unwrap_or_else(|| project.clone());
-    let _ = super::budget(&counted);
-    let _ = super::hd_budget::hd_budget(&counted);
+    rates_of(&counted);
     Some((super::estimate(&counted).ok()?, counted))
 }
 
@@ -731,7 +735,8 @@ mod tests {
         let (film, other) = (dir.join("film.m2v"), dir.join("other.m2v"));
         disccraft_test_support::made::video(&film)?;
         disccraft_test_support::made::video(&other)?;
-        let capacity = 6_000_000;
+        // (M6.1735: of 7 MB, where the SD videos are above their least rate after the plan too.)
+        let capacity = 7_000_000;
         let mut project = project(&film, DiscKind::BluRay, capacity)?;
         let alternative = project.add_asset(&other)?;
         let timeline = *project.timelines.keys().next().ok_or("no timeline")?;
@@ -759,6 +764,11 @@ mod tests {
         let fell = usual.estimated_bytes - lower.estimated_bytes;
         assert!(fell >= over + capacity / 200, "{fell}: {fit:?}");
         assert!(super::forget_fit(&project));
+        // (M6.1735: of 6 MB, the build makes the SD videos at their least rate, 2.5 Mbit/s, at any rate the plan could go
+        // to: it has none. It took them below that, and the disc made again was as large as before.)
+        let small = with_capacity(&project, 6_000_000);
+        let none = super::disc_fit(&small, over);
+        assert!(none.is_none(), "{none:?}");
         Ok(())
     }
 

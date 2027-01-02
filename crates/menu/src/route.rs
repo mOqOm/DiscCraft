@@ -357,8 +357,11 @@ const BEHIND_DEPTH_ANTICLOCKWISE: f64 = 131.0;
 /// Looking round behind, the buttons within this many degrees of the direction come first, the nearest of them, and
 /// the others only when there are none (M10.58, Encore CS6, 2026-11-22: a bar went down to the nearer tile at 110.5°
 /// rather than to the one at 102.5°, but to the one at 103.4° rather than to the nearer one at 111.9°, and to a tile at
-/// 113.1° when nothing else was in reach).
-const LOOK_ROUND_FIRST: f64 = 111.2;
+/// 113.1° when nothing else was in reach). 111.2 until M10.73 (docs/encore-behavior.md 9.165: left from a button to
+/// the one at 111.86° rather than to the one at 105° further to the side; the 111.9° above is 111.94°; 111.86 to
+/// 111.93 fit every measured set, and the pages measured to test it went up to a button at 111.5°, not to one at
+/// 112.3°).
+const LOOK_ROUND_FIRST: f64 = 111.9;
 /// Of the buttons ahead, one on the clockwise side of the direction no more than this many degrees further round
 /// than the best one (and scoring within [`SCORE_TIE`] of it) is taken instead (M10.51, Encore CS6, 2026-11-22: a
 /// bar went up to the right-hand one of two tiles 2.84° further round, and to the left-hand one when it was 3.11°
@@ -421,6 +424,21 @@ const AHEAD_WEIGHT: f64 = 0.7;
 /// docs/encore-behavior.md 9.39: 1.5 to 2.6 fit every measured set, the middle taken: up from a list item to the title
 /// bar ahead rather than to the tile level with it just behind the list, and right in a list of different widths).
 const BEHIND_WEIGHT: f64 = 2.0;
+/// Looking round behind ([`Router::around`]), of the buttons within [`LOOK_ROUND_FIRST`] that overlap the one
+/// routed across the direction (or reach past it) and do not partly cover it, the nearest by centre with how far
+/// behind it is (along the direction) counting this many times, and how far to the side once (M10.73, Encore CS6,
+/// 2027-01-02, docs/encore-behavior.md 9.165: up from a button to one 629 px to the side 10 px behind rather than to
+/// one 300 px to the side 80 px behind, but to that one rather than to one 650 px to the side; up to one 910 px to
+/// the side 50 px behind rather than to one 400 px to the side 150 px behind, which no sum of the two distances gives
+/// with the 650 px page; 6.97 to 7.26 fit every measured set). Until then the closest by the gap between the
+/// rectangles.
+const BEHIND_DEPTH_WEIGHT: f64 = 7.1;
+/// Looking round behind, when the nearest ([`BEHIND_DEPTH_WEIGHT`]) is on the anticlockwise side, the nearest on
+/// the clockwise side no more than this many times as far is taken instead, as ahead ([`best_ahead`]; M10.73,
+/// docs/encore-behavior.md 9.165: up from a button to one to the right 1.227 times as far as the one to the left,
+/// but to the one to the left when the one to the right was 1.277 times as far; 1.23 to 1.27 fit every measured
+/// set).
+const BEHIND_TIE: f64 = 1.25;
 /// Looking round on the anticlockwise side (up: left, right: up, down: right, left: down), not to a button level with
 /// the one routed or behind it more than this far to the side (px) (M10.67, Encore CS6, 2026-12-02,
 /// docs/encore-behavior.md 9.37 and 9.38: down from the left one of two navigation buttons at the bottom, level, went
@@ -491,6 +509,8 @@ struct Seen {
     clockwise: bool,
     /// The squared distance between the centres.
     squared: i128,
+    /// How far its centre is along the direction from the one routed (negative behind).
+    step: i128,
     /// Whether it is wholly aside across the direction (no overlap across it, and not reaching past the button).
     aside: bool,
     /// Whether it overlaps the button routed across the direction.
@@ -548,6 +568,33 @@ fn best_ahead(found: &[Scored]) -> Option<usize> {
         }
     })
     .map_or(Some(best.other), |seen| Some(seen.other))
+}
+
+/// Of `group` (buttons behind, [`Router::around`]), the nearest by centre with how far behind it is counting
+/// [`BEHIND_DEPTH_WEIGHT`] times, the first on a tie; when that one is not on the clockwise side, the nearest so on
+/// that side within [`BEHIND_TIE`] of it instead (M10.73, docs/encore-behavior.md 9.165).
+fn nearest_behind(group: &[Seen]) -> Option<Seen> {
+    let far = |seen: &Seen| {
+        // `as` is exact enough for pixel distances. The squared distance is the squares of the steps across and along
+        // the direction; the one along counts BEHIND_DEPTH_WEIGHT times.
+        let step = seen.step as f64;
+        (seen.squared as f64 + (BEHIND_DEPTH_WEIGHT * BEHIND_DEPTH_WEIGHT - 1.0) * step * step)
+            .sqrt()
+    };
+    let nearer = |a: &Seen, b: &Seen| far(a).total_cmp(&far(b)).then(a.other.cmp(&b.other));
+    let best = group.iter().copied().min_by(|a, b| nearer(a, b))?;
+    if best.clockwise {
+        return Some(best);
+    }
+    let within = far(&best) * BEHIND_TIE;
+    Some(
+        group
+            .iter()
+            .copied()
+            .filter(|seen| seen.clockwise && far(seen) <= within)
+            .min_by(|a, b| nearer(a, b))
+            .unwrap_or(best),
+    )
 }
 
 /// Keeps of `group` those `wanted`, when there are any.
@@ -999,10 +1046,12 @@ impl<'a> Router<'a> {
     /// level with it (centres within [`LINE_TOLERANCE`] along the direction), ahead (up / down: outside the cone),
     /// behind. On each side, the buttons that overlap it across the direction (or reach past it) before those wholly
     /// aside (M10.59); behind, those within [`LOOK_ROUND_FIRST`] of the direction first (M10.58), and those that do not
-    /// partly cover it first (M10.59); then the closest by the gap between the rectangles (gaps within
-    /// [`LINE_TOLERANCE`] of it count the same), the clockwise side (up: right, right: down, down: left, left: up), the
-    /// closest by centre. Of the sides' best ones the nearest by centre, a level one counting [`LEVEL_WEIGHT`] times as
-    /// far, and the one behind only within [`LOOK_ROUND_FIRST`] and overlapping across; else the one behind (M10.59).
+    /// partly cover it first (M10.59); then, level (and ahead with one touching), the closest by the gap between the
+    /// rectangles (gaps within [`LINE_TOLERANCE`] of it count the same), the clockwise side (up: right, right: down,
+    /// down: left, left: up), the closest by centre; behind, the nearest by centre with how far behind counting
+    /// [`BEHIND_DEPTH_WEIGHT`] times, with the clockwise tie [`BEHIND_TIE`] (M10.73). Of the sides' best ones the
+    /// nearest by centre, a level one counting [`LEVEL_WEIGHT`] times as far, and the one behind only within
+    /// [`LOOK_ROUND_FIRST`] and overlapping across; else the one behind (M10.59).
     fn around(&self, index: usize, direction: Direction) -> Option<usize> {
         if let Some(found) = self.ahead(index, direction) {
             return Some(found);
@@ -1043,6 +1092,7 @@ impl<'a> Router<'a> {
                 gap: source.gap(target),
                 clockwise,
                 squared,
+                step,
                 aside: !across && !target.reaches_past(source, direction),
                 across,
                 angle: angle_off(from, centre, direction),
@@ -1060,6 +1110,8 @@ impl<'a> Router<'a> {
             if side == Side::Behind {
                 prefer(&mut group, |seen| seen.angle <= LOOK_ROUND_FIRST);
                 prefer(&mut group, |seen| !seen.covers);
+                // M10.73: not by the gap, by the distance with how far behind weighed.
+                return nearest_behind(&group);
             }
             // M10.69: ahead, with none touching or nearly (within [`LINE_TOLERANCE`]), the best as straight ahead
             // scores it (distance over the cosine to the power 1.5).
@@ -3531,6 +3583,213 @@ mod tests {
             (440, 80, 277, 131),
         ]);
         assert_eq!(scatter.get(4), Some(&(4, 1, 4, 5)));
+    }
+
+    /// M10.73 (Encore CS6, 2027-01-02, the pages of rr12, rr13 and rr14 measured to test it, and pages 8, 26 and 32
+    /// of rr5, docs/encore-behavior.md 9.165): looking round behind, the nearest by centre with how far behind counting
+    /// [`BEHIND_DEPTH_WEIGHT`] times: up from a button to the one 600 or 629 px to the side 10 px behind rather than to
+    /// the one 300 px to the side 80 px behind, but to that one rather than to one 650 px to the side (and the same
+    /// turned down, and left); up to the one 910 px to the side 50 px behind rather than to the one 400 px to the side
+    /// 150 px behind; up to the one 850 px to the side 80 px behind rather than to the one 1,150 px to the side 10 px
+    /// behind, on either side.
+    #[test]
+    fn looking_round_behind_weighs_how_far_behind() {
+        let first = |rects: &[(u16, u16, u16, u16)]| measured(rects).first().copied();
+        let up = |rects: &[(u16, u16, u16, u16)]| first(rects).map(|routes| routes.0);
+        let (routed, far) = ((800, 100, 300, 100), (880, 920, 160, 60));
+        let beside = (1150, 180, 200, 100);
+        assert_eq!(up(&[routed, beside, (1450, 110, 200, 100), far]), Some(3));
+        assert_eq!(up(&[routed, beside, (1479, 110, 200, 100), far]), Some(3));
+        assert_eq!(up(&[routed, beside, (1500, 110, 200, 100), far]), Some(2));
+        let turned = [
+            (820, 880, 300, 100),
+            (570, 800, 200, 100),
+            (270, 870, 200, 100),
+            (880, 100, 160, 60),
+        ];
+        assert_eq!(first(&turned).map(|routes| routes.1), Some(3));
+        let left = [
+            (110, 390, 100, 300),
+            (180, 290, 100, 100),
+            (120, 33, 100, 100),
+            (1670, 460, 60, 160),
+        ];
+        assert_eq!(first(&left).map(|routes| routes.2), Some(3));
+        let tall = (1150, 150, 200, 300);
+        assert_eq!(
+            up(&[(700, 100, 300, 100), tall, (1610, 50, 200, 300), far]),
+            Some(3)
+        );
+        assert_eq!(
+            up(&[(700, 100, 300, 100), tall, (1660, 50, 200, 300), far]),
+            Some(3)
+        );
+        let wide = (150, 100, 300, 100);
+        assert_eq!(
+            up(&[wide, (1050, 180, 200, 100), (1350, 110, 200, 100), far]),
+            Some(2)
+        );
+        let wide = (1470, 100, 300, 100);
+        assert_eq!(
+            up(&[wide, (670, 180, 200, 100), (370, 110, 200, 100), far]),
+            Some(2)
+        );
+        assert_eq!(
+            up(&[routed, (1259, 262, 200, 100), (1480, 211, 200, 100), far]),
+            Some(3)
+        );
+        assert_eq!(
+            measured(&[
+                (372, 122, 360, 200),
+                (762, 106, 360, 200),
+                (1176, 132, 360, 200),
+                (343, 387, 360, 200),
+                (767, 403, 360, 200),
+                (1216, 391, 360, 200),
+                (1560, 950, 240, 64),
+                (120, 950, 240, 64),
+            ]),
+            vec![
+                (2, 4, 4, 2),
+                (3, 5, 1, 3),
+                (2, 6, 2, 6),
+                (1, 8, 8, 5),
+                (2, 8, 4, 6),
+                (3, 7, 5, 7),
+                (6, 8, 5, 7),
+                (4, 8, 8, 5),
+            ]
+        );
+        assert_eq!(
+            measured(&[
+                (1230, 691, 160, 80),
+                (1063, 806, 160, 80),
+                (847, 839, 160, 80),
+                (640, 780, 160, 80),
+                (496, 647, 160, 80),
+                (456, 474, 160, 80),
+                (529, 308, 160, 80),
+                (696, 193, 160, 80),
+                (912, 160, 160, 80),
+                (1119, 219, 160, 80),
+                (1263, 352, 160, 80),
+                (1303, 525, 160, 80),
+            ]),
+            vec![
+                (12, 2, 2, 12),
+                (1, 3, 3, 1),
+                (9, 2, 4, 2),
+                (5, 3, 5, 3),
+                (6, 4, 6, 4),
+                (7, 5, 5, 7),
+                (8, 6, 6, 8),
+                (9, 7, 7, 9),
+                (8, 3, 8, 10),
+                (9, 11, 9, 11),
+                (10, 12, 10, 12),
+                (11, 1, 1, 11),
+            ]
+        );
+        assert_eq!(
+            measured(&[
+                (329, 504, 385, 134),
+                (968, 539, 256, 192),
+                (340, 155, 410, 162),
+                (407, 682, 363, 195),
+                (1095, 840, 421, 128),
+                (1370, 222, 320, 146),
+                (781, 914, 255, 109),
+            ]),
+            vec![
+                (3, 4, 3, 2),
+                (6, 7, 4, 5),
+                (6, 1, 1, 2),
+                (1, 7, 1, 7),
+                (2, 7, 7, 6),
+                (3, 5, 2, 6),
+                (2, 5, 4, 5),
+            ]
+        );
+    }
+
+    /// M10.73 (Encore CS6, 2027-01-02, the pages of rr11, rr12, rr13 and rr14, docs/encore-behavior.md 9.165): looking
+    /// round behind, when the nearest ([`BEHIND_DEPTH_WEIGHT`]) is on the anticlockwise side, the nearest on the
+    /// clockwise side within [`BEHIND_TIE`] of it: up to the one to the right 1.127, 1.202 and 1.227 times as far as the
+    /// one to the left, not 1.277, 1.315 or 1.369 times; of two to the right within it, the nearer by the weighing, not
+    /// by centre; left to the one above 1.114 times as far as the one below.
+    #[test]
+    fn looking_round_behind_keeps_a_clockwise_tie() {
+        let up = |rects: &[(u16, u16, u16, u16)]| measured(rects).first().map(|routes| routes.0);
+        let (routed, far) = ((800, 100, 300, 100), (880, 920, 160, 60));
+        let left = (550, 160, 200, 100);
+        assert_eq!(up(&[routed, left, (1420, 120, 200, 100), far]), Some(3));
+        assert_eq!(up(&[routed, left, (1500, 120, 200, 100), far]), Some(2));
+        let right = (1150, 160, 200, 100);
+        assert_eq!(up(&[routed, (450, 120, 200, 100), right, far]), Some(3));
+        assert_eq!(up(&[routed, (480, 120, 200, 100), right, far]), Some(2));
+        assert_eq!(
+            up(&[routed, (550, 140, 200, 100), (1326, 120, 200, 100), far]),
+            Some(3)
+        );
+        let routed = (850, 100, 300, 100);
+        assert_eq!(
+            up(&[routed, (500, 160, 200, 100), (1680, 125, 200, 100), far]),
+            Some(2)
+        );
+        let routed = (810, 100, 300, 100);
+        assert_eq!(
+            up(&[routed, (610, 190, 200, 100), (1460, 160, 200, 100), far]),
+            Some(3)
+        );
+        let two = [
+            (800, 100, 300, 100),
+            (550, 150, 200, 100),
+            (1370, 110, 200, 100),
+            (1150, 165, 200, 100),
+            far,
+        ];
+        assert_eq!(up(&two), Some(3));
+        let left = [
+            (110, 390, 100, 300),
+            (180, 740, 100, 100),
+            (170, 40, 100, 100),
+            (1670, 460, 60, 160),
+        ];
+        assert_eq!(measured(&left).first().map(|routes| routes.2), Some(3));
+    }
+
+    /// M10.73 (Encore CS6, page 14 of rr6, 2026-12-02, a page of the old rm2 set, and the pages of rr11 measured to test
+    /// it, 2027-01-02, docs/encore-behavior.md 9.165): looking round behind, the buttons within [`LOOK_ROUND_FIRST`]
+    /// come first: left from a button to the one at 111.86° rather than to the one at 105° further to the side; down
+    /// from a bar to the button at 103.4° rather than to the nearer one at 111.94°; up to a button at 111.5° rather than
+    /// to one at 100°, but to that one rather than to one at 112.3°.
+    #[test]
+    fn looking_round_behind_comes_first_within_111_9_degrees() {
+        assert_eq!(
+            measured(&[
+                (800, 200, 300, 170),
+                (780, 450, 300, 170),
+                (670, 852, 240, 64),
+                (1600, 900, 200, 80),
+            ]),
+            vec![(1, 2, 2, 4), (1, 3, 3, 4), (2, 4, 2, 4), (1, 3, 3, 4)]
+        );
+        assert_eq!(
+            measured(&[
+                (0, 971, 1920, 90),
+                (214, 783, 258, 173),
+                (472, 783, 246, 173)
+            ]),
+            vec![(3, 2, 3, 1), (3, 3, 2, 3), (2, 1, 2, 1)]
+        );
+        let up = |rects: &[(u16, u16, u16, u16)]| measured(rects).first().map(|routes| routes.0);
+        let (routed, far, right) = (
+            (800, 100, 300, 100),
+            (880, 920, 160, 60),
+            (1480, 211, 200, 100),
+        );
+        assert_eq!(up(&[routed, (1157, 221, 200, 100), right, far]), Some(2));
+        assert_eq!(up(&[routed, (1155, 225, 200, 100), right, far]), Some(3));
     }
 
     /// M10.72 (Encore CS6, 2026-12-02, the page `scatter9` of rr5 and page 8 of rr6, docs/encore-behavior.md 9.47): up

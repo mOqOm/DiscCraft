@@ -457,6 +457,7 @@ pub(super) fn converted(
         standard: project.settings.standard,
         most,
         beside,
+        room: crate::source::built_input_bytes(project),
     }
     .write(&stream, &few, &mut file, progress)
     .and_then(|done| match done {
@@ -477,6 +478,8 @@ struct Conversion {
     /// The most bits a second.
     most: u32,
     beside: Beside,
+    /// M6.1701: the most bytes of the video it writes ([`crate::source::built_input_bytes`]).
+    room: u64,
 }
 
 impl Conversion {
@@ -577,7 +580,13 @@ impl Conversion {
         drop(out);
 
         let mut done = |fraction: f32| progress((all as f32 - 1.0 + fraction) / all as f32);
-        joins::mend(&joined, &mut pieces, self.beside, &mended, &mut done)?;
+        joins::mend(
+            &joined,
+            &mut pieces,
+            (self.beside, self.room),
+            &mended,
+            &mut done,
+        )?;
         // (Those that were made once more.)
         let io = |error: std::io::Error| crate::io_error(&mended, error);
         let mut file = File::options()
