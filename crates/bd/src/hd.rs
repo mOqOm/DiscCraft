@@ -3199,6 +3199,10 @@ fn hash_wrong_pictures(
     if disccraft_transcode::times_are_rounded(source, rate) {
         "rounded times".hash(hasher);
     }
+    // M6.1789: pictures that start just after the disc's were all shown one of its late.
+    if disccraft_transcode::starts_just_after_a_disc_picture(source, rate) {
+        "nearest pictures".hash(hasher);
+    }
     // M6.814: film with 3:2 pulldown was made with its pictures at the wrong times.
     if disccraft_transcode::film_is_pulled_down(source, rate) {
         "pulled down".hash(hasher);

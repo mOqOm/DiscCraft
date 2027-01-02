@@ -476,9 +476,21 @@ pub fn subtitle_gap_rate(project: &Project, timeline: &Timeline) -> Option<(u32,
         return None;
     }
     // (Each title's frame: M6.1321, an HD title of an SD disc's is HD.)
+    subtitle_gap_rate_of(project, crate::title_bd_video(project, timeline))
+}
+
+/// M6.1788: [`subtitle_gap_rate`] of a title of the format `video`: the window, which does not open a file for it, works
+/// it out of what is known of the title's first file (the disc's format while that is still to be read).
+#[must_use]
+pub fn subtitle_gap_rate_of(
+    project: &Project,
+    video: disccraft_project::BdVideo,
+) -> Option<(u32, u32)> {
+    if project.settings.kind != disccraft_project::DiscKind::BluRay {
+        return None;
+    }
     // (M6.1414: or SD of either TV standard on any disc.)
-    let (size, (num, den)) =
-        crate::title_bd_video(project, timeline).coded(project.settings.standard);
+    let (size, (num, den)) = video.coded(project.settings.standard);
     (size != (720, 480)).then_some((num, den.max(1)))
 }
 

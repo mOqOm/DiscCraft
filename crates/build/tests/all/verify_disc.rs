@@ -918,7 +918,9 @@ fn one_disc_in_the_images(dir: &Path, project: &Project, format: DiscFormat, nam
     let image = verify_disc(&iso);
     assert_eq!(image.format, Some(format));
     passes(&image, "the image of the folder");
-    let built_iso = dir.join("built.iso");
+    // Its own file, as the image of the folder: the one built of the other project is of the other disc, which a
+    // build does not replace (M6.1800).
+    let built_iso = dir.join(format!("built-{name}"));
     let report = build(project, &options_in(dir, OutputKind::Iso, &built_iso)).unwrap();
     assert!(report.other_discs.is_empty());
     let image = verify_disc(&built_iso);

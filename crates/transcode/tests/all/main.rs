@@ -73,6 +73,7 @@ mod small_computer;
 mod soft_pulldown;
 mod some_pictures;
 mod speakers;
+mod taken_out_start;
 mod ten_bit;
 mod ts_audio;
 mod video_oracle;

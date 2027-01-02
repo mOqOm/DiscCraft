@@ -1295,6 +1295,35 @@ fn motion_cache_path(
     ))
 }
 
+/// Adds to a menu's name that the pictures of its video `file` (the asset `number`) were taken at the wrong times (the keys of
+/// the others stay as they were).
+fn hash_wrong_times(
+    (number, file): (u64, &Path),
+    rate: (u32, u32),
+    hasher: &mut std::collections::hash_map::DefaultHasher,
+) {
+    use std::hash::Hash;
+
+    // M6.828: pictures whose times are rounded, and film with 3:2 pulldown, were taken at the wrong times.
+    if disccraft_transcode::times_are_rounded(file, rate) {
+        (number, "rounded times").hash(hasher);
+    }
+    // M6.1789: pictures that start just after the menu's were all shown one of its late.
+    if disccraft_transcode::starts_just_after_a_disc_picture(file, rate) {
+        (number, "nearest pictures").hash(hasher);
+    }
+    if disccraft_transcode::film_is_pulled_down(file, rate) {
+        (number, "pulled down").hash(hasher);
+    }
+    if disccraft_transcode::film_says_times_too_soon(file) {
+        (number, "times too soon").hash(hasher);
+    }
+    // M6.1195: and so was that of an MP4 whose pictures are timed for two and three fields of 59.94.
+    if disccraft_transcode::mp4_film_is_in_fields(file, rate) {
+        (number, "film in fields").hash(hasher);
+    }
+}
+
 /// The name of one play of `menu`: a hash of everything it is made of, and of the HD options it is encoded with.
 fn motion_cache_key(
     context: &MenuContext<'_>,
@@ -1361,20 +1390,7 @@ fn motion_cache_key(
         if scan.is_some_and(|scan| scan != disccraft_transcode::FieldType::Progressive) {
             (asset.id.0, "its fields").hash(&mut hasher);
         }
-        // M6.828: pictures whose times are rounded, and film with 3:2 pulldown, were taken at the wrong times.
-        if disccraft_transcode::times_are_rounded(&asset.media_file(), rate) {
-            (asset.id.0, "rounded times").hash(&mut hasher);
-        }
-        if disccraft_transcode::film_is_pulled_down(&asset.media_file(), rate) {
-            (asset.id.0, "pulled down").hash(&mut hasher);
-        }
-        if disccraft_transcode::film_says_times_too_soon(&asset.media_file()) {
-            (asset.id.0, "times too soon").hash(&mut hasher);
-        }
-        // M6.1195: and so was that of an MP4 whose pictures are timed for two and three fields of 59.94.
-        if disccraft_transcode::mp4_film_is_in_fields(&asset.media_file(), rate) {
-            (asset.id.0, "film in fields").hash(&mut hasher);
-        }
+        hash_wrong_times((asset.id.0, &asset.media_file()), rate, &mut hasher);
         // M6.827: the last pictures of an MP4 that holds them back were left out.
         if disccraft_transcode::seconds_without_the_last_pictures(&asset.media_file()).is_some() {
             (asset.id.0, "last pictures").hash(&mut hasher);

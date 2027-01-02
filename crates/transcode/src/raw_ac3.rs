@@ -219,6 +219,12 @@ fn header_at(file: &mut (impl Read + Seek), at: u64) -> Option<Header> {
 }
 
 /// [`told`] from the headers of all frames of the file `reader` reads, whose first is at `rate`.
+///
+/// M6.1780: a damaged place in Dolby Digital (AC-3) is as long as the silent frames a disc has in its place
+/// (`crate::ac3_mend`): as many frames of the size of those before and after it as it takes to hold it, rounded up, where
+/// they are alike (before, the damaged bytes were passed over, and the file was taken for shorter than its sound plays on a disc:
+/// a title of it ended early). The first frame after a damaged place is one only if its CRCs check or the next syncword
+/// follows it, as there; a file whose start or end is damaged is as long as before.
 fn walked(mut reader: BufReader<impl Read + Seek>, rate: u32) -> Option<Told> {
     let mut told = Told {
         samples: 0,
@@ -228,6 +234,11 @@ fn walked(mut reader: BufReader<impl Read + Seek>, rate: u32) -> Option<Told> {
     };
     let mut head = [0u8; HEAD];
     let mut held = 0usize;
+    // M6.1780: the damaged bytes passed over since the last frame, the size and speakers of that frame, and a frame read
+    // ahead.
+    let mut damaged = 0_u64;
+    let mut last: Option<(usize, Speakers)> = None;
+    let mut ahead = Vec::new();
     // Each step passes a byte at least, so the walk ends with the file.
     while head
         .get_mut(held..)
@@ -236,22 +247,38 @@ fn walked(mut reader: BufReader<impl Read + Seek>, rate: u32) -> Option<Told> {
         held = 0;
         let header = parse_header(&head)
             .ok()
-            .filter(|header| header.frame_bytes >= HEAD);
+            .filter(|header| header.frame_bytes >= HEAD)
+            .filter(|header| {
+                damaged == 0 || header.is_eac3() || follows(&mut reader, &head, header, &mut ahead)
+            });
         let Some(header) = header else {
             // Damage: on to the next frame.
             head.rotate_left(1);
             held = HEAD - 1;
+            damaged = damaged.saturating_add(1);
             continue;
         };
         // (M6.1776: and the frames at another rate, which were left out.)
         if header.is_primary() && header.sample_rate > 0 {
             let speakers = speakers(&header);
+            let size = header.frame_bytes;
+            if !header.is_eac3()
+                && damaged > 0
+                && last
+                    .as_ref()
+                    .is_some_and(|(before, those)| *before == size && *those == speakers)
+            {
+                let frames = damaged.div_ceil((size as u64).max(1));
+                told.samples = told
+                    .samples
+                    .saturating_add(frames.saturating_mul(header.samples() as u64));
+            }
             if told
                 .layouts
                 .last()
                 .is_none_or(|(_, before)| *before != speakers)
             {
-                told.layouts.push((told.samples, speakers));
+                told.layouts.push((told.samples, speakers.clone()));
             }
             if told
                 .rates
@@ -261,13 +288,42 @@ fn walked(mut reader: BufReader<impl Read + Seek>, rate: u32) -> Option<Told> {
                 told.rates.push((told.samples, header.sample_rate));
             }
             told.samples = told.samples.saturating_add(header.samples() as u64);
+            last = Some((size, speakers));
         }
+        damaged = 0;
         let rest = i64::try_from(header.frame_bytes - HEAD).ok()?;
         if reader.seek_relative(rest).is_err() {
             break;
         }
     }
     Some(told)
+}
+
+/// M6.1780: whether the AC-3 syncframe whose first bytes are `head` (`header` says what they are), after a damaged place, is
+/// one: its CRCs check, or the next syncword follows it (`crate::ac3_mend`). `reader` is where it was.
+fn follows(
+    reader: &mut BufReader<impl Read + Seek>,
+    head: &[u8; HEAD],
+    header: &Header,
+    ahead: &mut Vec<u8>,
+) -> bool {
+    let rest = header.frame_bytes.saturating_sub(HEAD);
+    ahead.clear();
+    ahead.extend_from_slice(head);
+    let got = reader
+        .by_ref()
+        .take((rest + crate::bd_ac3::SYNC.len()) as u64)
+        .read_to_end(ahead)
+        .unwrap_or(0);
+    let back = i64::try_from(got).unwrap_or(i64::MAX);
+    if reader.seek_relative(-back).is_err() {
+        return false;
+    }
+    let whole = matches!(
+        crate::bd_ac3::starts_with(ahead),
+        crate::bd_ac3::Syncframe::Whole(len) if len == header.frame_bytes
+    );
+    whole || ahead.get(header.frame_bytes..) == Some(&crate::bd_ac3::SYNC[..])
 }
 
 /// The speakers of a frame's channels as they are decoded, in WAV's order (A/52 Table 5.8: front channels / surrounds;
@@ -395,5 +451,43 @@ mod tests {
         );
         assert_eq!(changing.samples, part * 3);
         assert!((seconds(&path).unwrap() - part as f64 * 3.0 / 48_000.0).abs() < 1e-9);
+    }
+
+    /// M6.1780: a file whose frames are damaged in the middle (bytes made wrong, bytes lost) is as long as the frames a disc
+    /// has of it, the silent ones in the damaged places too (`crate::ac3_mend`); before, the damaged bytes were passed over,
+    /// and a title of it ended early.
+    #[test]
+    fn a_damaged_files_length_counts_the_silent_frames_in_its_place() {
+        let dir = disccraft_test_support::TempDir::new("rawac3-damaged").unwrap();
+        let stereo = coded(dir.path(), 2, 8);
+        let frames = (stereo.len() / 768) as u64;
+        let mut state = 3_u32;
+        let mut garbage = |count: usize| -> Vec<u8> {
+            (0..count)
+                .map(|_| {
+                    state = state.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                    match (state >> 16) as u8 {
+                        0x0B => 0,
+                        other => other,
+                    }
+                })
+                .collect()
+        };
+        let mut wrong = stereo.clone();
+        wrong.splice(50 * 768 + 384..60 * 768 + 384, garbage(10 * 768));
+        let mut lost = stereo.clone();
+        lost.drain(100 * 768 + 100..100 * 768 + 1100);
+        let mut both = wrong.clone();
+        both.drain(200 * 768 + 100..200 * 768 + 1100);
+        both.splice(150 * 768..150 * 768 + 20, garbage(20));
+        let path = dir.join("damaged.ac3");
+        for (bytes, expected) in [(&wrong, frames), (&lost, frames - 1), (&both, frames - 1)] {
+            std::fs::write(&path, bytes).unwrap();
+            let walked =
+                crate::ac3_mend::walk_all(std::fs::File::open(&path).unwrap(), &mut |_| {})
+                    .unwrap();
+            assert_eq!(walked.frames, expected);
+            assert_eq!(told(&path).unwrap().samples, expected * 1536);
+        }
     }
 }

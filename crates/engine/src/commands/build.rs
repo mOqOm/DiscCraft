@@ -44,7 +44,7 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
         label: "Asset Transcode Status",
         menu: &["Assets"],
         shortcut: None,
-        params: r#"{"output"?: "folder" | "iso" | "ddp", "path"?: string, "projectCache"?: bool (as build.start's)} → {"assets": [{"asset": id, "status", "madeAgain": bool ("untranscoded" only as the build takes away the HD video that cache has of it, over its bit rate, and encodes it again in its place: a build's room counts none of it), "fits", "fitsDvd", "fitsBluray", "dvdReason", "soundReason": {"code": "dolbyDigitalChanges", "message", "timecode", "from", "to": {"channels": "2.0" | "5.1" | "1+1"…, "kbps", "sampleRate"}} | null (why its Dolby Digital is converted rather than going on as it is: it changes its form where a title plays it, first at that time of the file)}], "takenOutBytes": n (what that build makes in its cache and is not there yet, but for the titles a Blu-ray encodes itself: what it takes out of the videos that go on a DVD as they are, the videos it converts for a DVD (each whole and once) and joins for its titles, the sound it converts, joins, cuts, moves and takes out of its files, and the moving menus; 0 without "path")}"#,
+        params: r#"{"output"?: "folder" | "iso" | "ddp", "path"?: string, "projectCache"?: bool (as build.start's)} → {"assets": [{"asset": id, "status", "madeAgain": bool ("untranscoded" only as the build takes away the HD video that cache has of it, over its bit rate, and encodes it again in its place: a build's room counts none of it), "otherKind": bool (transcoded for the other kind of disc: in the saved project's cache for it, or located), "fits", "fitsDvd", "fitsBluray", "dvdReason", "soundReason": {"code": "dolbyDigitalChanges", "message", "timecode", "from", "to": {"channels": "2.0" | "5.1" | "1+1"…, "kbps", "sampleRate"}} | null (why its Dolby Digital is converted rather than going on as it is: it changes its form where a title plays it, first at that time of the file)}], "takenOutBytes": n (what that build makes in its cache and is not there yet, but for the titles a Blu-ray encodes itself: what it takes out of the videos that go on a DVD as they are, the videos it converts for a DVD (each whole and once) and joins for its titles, the sound it converts, joins, cuts, moves and takes out of its files, and the moving menus; 0 without "path")}"#,
         enabled: always_enabled,
         run: run_transcode_status,
         journal: false,
@@ -118,6 +118,12 @@ fn run_transcode_status(session: &mut Session, params: &Value) -> CommandResult 
         disccraft_build::room::taken_out(&session.project, options)
     });
     let states = disccraft_build::transcode_states(&session.project, cache.as_deref());
+    // M6.1798: and for the other kind of disc, whose transcodes a saved project keeps beside its own. (After this kind's:
+    // the look keeps the project as it was rated last.)
+    let other = disccraft_build::transcoded_for_other_kind(
+        &session.project,
+        other_kinds_cache(session, params)?.as_deref(),
+    );
     let assets = (states.status.iter())
         .map(|(&asset, &status)| {
             object(&[
@@ -125,6 +131,7 @@ fn run_transcode_status(session: &mut Session, params: &Value) -> CommandResult 
                 ("status", Value::from(status_name(status))),
                 // M6.1711: made again in its place (the window's check of the room before a build counts none of it).
                 ("madeAgain", Value::from(states.made_again.contains(&asset))),
+                ("otherKind", Value::from(other.contains(&asset))),
                 // A video that fits the disc as it is (whether or not a preset of its own transcodes it).
                 (
                     "fits",
@@ -259,6 +266,14 @@ fn project_cache(session: &Session, params: &Value) -> Result<Option<PathBuf>, S
         .path
         .as_deref()
         .map(|file| disccraft_build::project_cache_dir(file, session.project.settings.kind)))
+}
+
+/// M6.1798: [`project_cache`] of the other kind of disc.
+fn other_kinds_cache(session: &Session, params: &Value) -> Result<Option<PathBuf>, String> {
+    let kind = session.project.settings.kind.other();
+    let own = project_cache(session, params)?;
+    Ok((own.and(session.path.as_deref()))
+        .map(|file| disccraft_build::project_cache_dir(file, kind)))
 }
 
 /// M6.1658: while it is kept, the estimates count a slideshow rendered into the session's cache (the project's, beside its

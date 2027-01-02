@@ -195,6 +195,22 @@ impl Window {
             .unwrap_or_else(|error| panic!("{id} {params}: {error}"))
     }
 
+    /// M6.1788: opens the media file at `path` on a thread of its own and waits until it is open (`LONGEST_WAIT` at the
+    /// most): a window that does not wait for reads puts off an edit that opens a program or a transport stream not open
+    /// yet (a timeline made of it, say) until it is, which [`Self::run`] does not wait for.
+    pub(crate) fn open(path: &std::path::Path) {
+        let started = std::time::Instant::now();
+        while !disccraft_build::media_open(path) {
+            disccraft_transcode::warm(path);
+            assert!(
+                started.elapsed() < disccraft_test_support::LONGEST_WAIT,
+                "{} not opened",
+                path.display()
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
     /// A timeline of a video whose file is not there (so of a length nobody knows), put into the project; its id.
     pub(crate) fn timeline_with_video(&mut self) -> u64 {
         let project = &mut self.app.session.project;
@@ -409,30 +425,60 @@ impl Window {
         &self.nodes
     }
 
-    /// The last pass's node named `name` (the last of them).
+    /// The last pass's node named `name`: the only one (M6.1795), but for those that are disabled when there is another.
     pub(crate) fn told_as(&self, name: &str) -> Option<&egui::accesskit::Node> {
-        let found = self.nodes.iter().rev();
-        found
-            .map(|(_, node)| node)
-            .find(|node| node.label() == Some(name))
+        self.only(name, |_| true).map(|(_, node)| node)
+    }
+
+    /// M6.1795: the last pass's node named `name` that is `wanted`, one that can be used before the disabled ones. Two of
+    /// them fail the test: the nodes come in no order of their own (a hash map's, which another computer's fonts, or a
+    /// busy one's moment, changes), and a test took the last, now one and now the other.
+    fn only(
+        &self,
+        name: &str,
+        wanted: impl Fn(&egui::accesskit::Node) -> bool,
+    ) -> Option<&(egui::accesskit::NodeId, egui::accesskit::Node)> {
+        let named = |disabled: bool| -> Vec<_> {
+            let nodes = self.nodes.iter().filter(|(_, node)| {
+                node.label() == Some(name) && node.is_disabled() == disabled && wanted(node)
+            });
+            nodes.collect()
+        };
+        let mut found = named(false);
+        if found.is_empty() {
+            found = named(true);
+        }
+        let told: Vec<_> = found
+            .iter()
+            .map(|(_, node)| (node.role(), node.bounds()))
+            .collect();
+        assert!(found.len() < 2, "{} named {name:?}: {told:?}", found.len());
+        found.pop()
     }
 
     /// Assistive technology asks for `action` of what is named `name`; then the window settles.
     pub(crate) fn ask(&mut self, name: &str, action: egui::accesskit::Action) {
-        let (id, _) = self
-            .nodes
-            .iter()
-            .rev()
-            .find(|(_, node)| node.label() == Some(name))
-            .unwrap_or_else(|| {
-                let names: Vec<_> = self
-                    .nodes
-                    .iter()
-                    .filter_map(|(_, node)| node.label())
-                    .collect();
-                panic!("nothing named {name:?}: {names:?}")
-            });
-        self.ask_of(*id, action);
+        let found = self.only(name, |_| true).map(|(id, _)| *id);
+        self.ask_of(found.unwrap_or_else(|| self.nothing_named(name)), action);
+    }
+
+    /// M6.1795: assistive technology presses the button `name` (the menu bar and the menus have rows of the same names);
+    /// then the window settles.
+    pub(crate) fn press_button(&mut self, name: &str) {
+        let is_button = |node: &egui::accesskit::Node| node.role() == egui::accesskit::Role::Button;
+        let found = self.only(name, is_button).map(|(id, _)| *id);
+        let id = found.unwrap_or_else(|| self.nothing_named(name));
+        self.ask_of(id, egui::accesskit::Action::Click);
+    }
+
+    /// M6.1795: what assistive technology was told, the other way round: it comes in any order.
+    pub(crate) fn told_in_another_order(&mut self) {
+        self.nodes.reverse();
+    }
+
+    fn nothing_named(&self, name: &str) -> ! {
+        let names = self.nodes.iter().filter_map(|(_, node)| node.label());
+        panic!("nothing named {name:?}: {:?}", names.collect::<Vec<_>>())
     }
 
     /// Assistive technology asks for `action` of the node `id`; then the window settles.

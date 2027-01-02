@@ -37,6 +37,9 @@ pub(crate) trait Coding: Default {
     type Form: Copy + PartialEq;
     /// What people call it.
     const NAME: &'static str;
+    /// M6.1790: whether all of a recording's only sound starts exactly on time, without the frame that the title starts in
+    /// ([`write`]).
+    const STARTS_ON_TIME: bool;
 
     /// The whole frames there are so far in the pieces of the stream, of which `piece` is the next one: the first that
     /// starts in it has its time.
@@ -587,9 +590,11 @@ pub(crate) fn write<C: Coding>(
     let mut taken: Vec<Taken> = Vec::new();
     // M6.1781: the frame that the start of the title is in goes with it, when more than half of it is heard: all of the sound is
     // up to half a frame later for it ([`nearest_start`]), as the sound of a whole recording is that goes on the disc as it
-    // is. It was left out, and up to 32 ms of sound at the start with it. (Not for all of a file's only sound, which stays as
-    // it was. M6.1783: that of a file with several goes with it: the second language lacked what the first one has.)
-    let opens_late = matches!(clips, [only] if only.at == 0 && only.from == 0 && only.to.is_none()
+    // is. It was left out, and up to 32 ms of sound at the start with it. (Not for all of a file's only Dolby Digital,
+    // which starts exactly on time: M6.1119. M6.1783: that of a file with several goes with it: the second language lacked
+    // what the first one has. M6.1790: and a file's only DTS, of which up to 7 ms were missing.)
+    let opens_late = C::STARTS_ON_TIME
+        && matches!(clips, [only] if only.at == 0 && only.from == 0 && only.to.is_none()
         && only.stream == 0 && crate::audio_stream_count(only.path) < 2);
     for (number, clip) in clips.iter().enumerate() {
         let next = clips.get(number.saturating_add(1)).map(|clip| clip.at);

@@ -157,6 +157,8 @@ mod ac3_read_tests;
 #[cfg(test)]
 mod big_project_tests;
 #[cfg(test)]
+mod built_status_tests;
+#[cfg(test)]
 mod context_menu_tests;
 #[cfg(test)]
 mod cover_tests;

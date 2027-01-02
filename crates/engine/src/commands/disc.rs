@@ -417,24 +417,7 @@ fn run_set_kind(session: &mut Session, params: &Value) -> CommandResult {
     };
 
     let before = session.project.settings.clone();
-    if session.project.settings.kind != kind {
-        session.project.settings.kind = kind;
-        session.project.settings.capacity = match kind {
-            DiscKind::Dvd => Capacity::Dvd5,
-            DiscKind::BluRay => Capacity::Bd25,
-        };
-        // M6.1247: a DVD made a Blu-ray takes Encore's Blu-ray format (1080i 59.94 or 50 in H.264) when it has none of
-        // its own; one it had before stays (M6.1304: SD with the automatic codec too, once it was a Blu-ray). Undo
-        // brings the DVD's back with the rest.
-        match kind {
-            DiscKind::BluRay => {
-                let _ = session.project.settings.take_blu_ray_defaults();
-            }
-            DiscKind::Dvd => session.project.settings.was_blu_ray = true,
-        }
-    } else {
-        session.project.settings.kind = kind;
-    }
+    session.project.settings.take_kind(kind);
     if let Some(video) = video {
         session.project.settings.bd_video = video;
     }

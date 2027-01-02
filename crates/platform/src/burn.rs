@@ -432,6 +432,10 @@ impl fmt::Display for BurnError {
 
 impl std::error::Error for BurnError {}
 
+/// Whether DiscCraft writes discs on this system (M6.1797): on Windows (IMAPI2) only for now. Elsewhere there are no
+/// recorders and every writing is [`BurnError::Unsupported`]: a disc's folder or image is written with other software.
+pub const WRITES_DISCS: bool = cfg!(windows);
+
 /// The recorders that can write data discs, in the system's order (empty on a computer without one).
 ///
 /// # Errors

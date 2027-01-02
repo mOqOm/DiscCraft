@@ -30,7 +30,7 @@ Choose **Window ▸ Build** (F2), or **File ▸ Build ▸ Folder…** / **Image�
 ## 14.2 Destination
 
 If empty, files are created in the location indicated by faint text: `<Project Name>_DVD` / `_BD` next to the project,
-`<Project Name>.iso` for images, and `<Project Name>_DDP` for DDP images. The first build, **Transcode Now** or
+`<Project Name>_DVD.iso` / `_BD.iso` for images, and `<Project Name>_DDP` for DDP images. The first build, **Transcode Now** or
 **Render** writes that place into the field. As long as you do not choose another, it stays the default: it moves beside
 the project when you save it for the first time or under another name, and follows the output and the kind of disc.
 A place you chose and the output are there again the next time you open the project: DiscCraft keeps them in its
@@ -42,6 +42,9 @@ settings for each project file (saved projects only; the project file does not h
 >   (if that location already contains `VIDEO_TS` / `BDMV`, or `DDPID` for a DDP image, or the conversions of a project not
 >   saved yet, `disccraft-cache`, it builds there)
 > - You cannot specify a folder for images
+> - An image at the place is replaced when it is the same kind of disc (building the disc again asks nothing). One of the other
+>   kind (a DVD image where you build a Blu-ray Disc image, or the other way) is not: the build stops at its start and says
+>   so ([23.5](23-troubleshooting.md#235-messages)), as it may be the only copy of that disc
 > - A relative path such as "discs" (one that does not start with a drive or /) is made inside the folder of the faint-text location (next to the project)
 
 ## 14.3 Disc Info
@@ -184,8 +187,8 @@ until the build finishes (including key operations and file drops).
   whose pictures are found too large for a player to read in time and converted again ([5.3](05-assets.md#53-about-assets))
   reads its assets again after `VIDEO_TS` was taken away: an asset gone by then stops the build with no disc made before
   (the message names the file and says why the title was converted again). An image made before stays until the new one
-  is whole; one that is read-only is not replaced: the build stops at its start, before anything is converted, and says
-  so ([23.5](23-troubleshooting.md#235-messages)). One build at a time writes to a place: a second DiscCraft (the window or `disccraft-cli`) that builds to the
+  is whole; one that is read-only, or of the other kind of disc ([14.2](#142-destination)), is not replaced: the build stops at
+  its start, before anything is converted, and says so ([23.5](23-troubleshooting.md#235-messages)). One build at a time writes to a place: a second DiscCraft (the window or `disccraft-cli`) that builds to the
   same folder or image stops at once. What a build that ended with DiscCraft left half converted in the cache is removed
   when the next build starts
 - The size that came out is held against the disc chosen (**Size**) at the end of the build, as the disc is written: with
@@ -319,9 +322,15 @@ until the build finishes (including key operations and file drops).
   > - On the command line, `disccraft-cli recorders` lists recorders and inserted discs; `disccraft-cli burn <image>`
   >   (`--recorder E:`, `--speed 8`, `--erase`, `--no-verify`) burns and verifies an image;
   >   `disccraft-cli verify <image>` (`--recorder E:`) compares a written disc with the image
-  > - Writing is not yet available on macOS and Linux
   > - Tested so far on real discs: DVD-R, DVD-RW, DVD+R DL and BD-RE (25 GB). Not tested yet: DVD+R, DVD+RW, BD-R and
   >   BD-R DL
+- On macOS and Linux, DiscCraft cannot write discs yet. With Output set to **DVD Disc** / **Blu-ray Disc**,
+  **Recorder** shows **Not found** and **Disc** shows **No recorder**, and under them
+  **DiscCraft cannot write discs on this system yet. Choose ‹kind› Folder or ‹kind› Image in the Output list, and write what is built to a disc with other software.**
+  appears. **Build** cannot be pressed, and its tip and the status bar say the same. Set Output to **‹kind› Folder** or
+  **‹kind› Image** and build, then write the folder (`VIDEO_TS` / `BDMV`) or the ISO image with other disc-writing
+  software. On the command line, `recorders`, `burn`, `verify` and `disc-info` say the same
+  ([Chapter 20](20-command-line.md#20-command-line-and-scripts))
 - A 25 GB **BD-RE** holds 24.22 GB when Windows formats it, because part of the disc is kept as spare area, which the
   drive uses in place of spots that turn out to be bad. When an image needs more, DiscCraft formats the disc with a
   smaller spare area or none (up to 25.03 GB, the size of a BD-R) and writes it itself, if the drive offers that.

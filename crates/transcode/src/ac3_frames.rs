@@ -103,6 +103,7 @@ struct Syncframes {
 impl Coding for Syncframes {
     type Form = Ac3Form;
     const NAME: &'static str = "Dolby Digital";
+    const STARTS_ON_TIME: bool = true;
 
     fn take(&mut self, piece: &[u8], time: Option<i64>) -> Vec<(Option<i64>, Vec<u8>)> {
         self.pieces.take(piece, time, whole_syncframes)

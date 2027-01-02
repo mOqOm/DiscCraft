@@ -658,6 +658,95 @@ fn in_time(starts: &[i64], agreeing: usize) -> Option<Vec<Option<usize>>> {
     Some(kept)
 }
 
+/// M6.1780: where the first Dolby Digital stream of the program or transport stream `path`, as it goes on a disc
+/// ([`kept_audio_units`]), is missing frames while its pictures go on: lost packets, bytes that are no frame (a recording
+/// made where the reception was bad), frames cut short or damaged. A disc has silence there (up to three frames: the frame
+/// before again, M6.776 and M6.1104). Each place's start and how long it plays, seconds after the first picture. Where the
+/// pictures are missing too (a recording paused while its clock ran on, M6.1082), it is not damage. `None` when it has no
+/// such stream, or its sound does not go on a disc so.
+pub(crate) fn missing_ac3(path: &Path) -> Option<Vec<(f64, f64)>> {
+    let (source, file) = open(path)?;
+    let index = file.find(Kind::Audio, |codec| *codec == Codec::Ac3)?;
+    let kept = kept_audio_units(&source, &file, index, None)?;
+    let frame = AC3_FRAME_90K as f64 / 90_000.0;
+    let delay = kept.delay as f64 / 90_000.0;
+    let mut places: Vec<(f64, f64)> = Vec::new();
+    let mut before: Option<usize> = None;
+    for (at, unit) in kept.units.iter().enumerate() {
+        // (A frame missing is silent, or the frame before it again.)
+        let is_missing = unit.is_none() || before.is_some_and(|before| *unit == Some(before));
+        before = unit.or(before);
+        if !is_missing {
+            continue;
+        }
+        let start = delay + at as f64 * frame;
+        match places.last_mut() {
+            Some((from, long)) if (*from + *long - start).abs() < frame / 2.0 => *long += frame,
+            _ => places.push((start, frame)),
+        }
+    }
+    // (The pictures' times, after the first picture.)
+    let video_start = video_start_90k(&file)?;
+    let mut pictures: Vec<f64> = file
+        .find(Kind::Video, |_| true)
+        .and_then(|video| file.streams.get(video))
+        .map(|video| {
+            (video.units.iter())
+                .filter_map(|unit| Some(unit.pts?.saturating_sub(video_start) as f64 / 90_000.0))
+                .collect()
+        })
+        .unwrap_or_default();
+    pictures.sort_by(f64::total_cmp);
+    let has_pictures = |(from, long): &(f64, f64)| {
+        let first = pictures.partition_point(|time| time < from);
+        pictures.get(first).is_some_and(|time| *time < from + long)
+    };
+    places.retain(has_pictures);
+    Some(places)
+}
+
+/// M6.1780: the AC-3 frames taken out of a file whose CRCs do not check (ATSC A/52 7.10.1), though they are as long as the
+/// others and where they are meant to be: damaged inside (bits of a recording made where the reception was bad). They are made
+/// silent frames of their form on the disc, while they are few and short, as those of a raw file are
+/// ([`disccraft_transcode::AC3_INSIDE_SHARE`], [`disccraft_transcode::AC3_INSIDE_RUN`]: a program that writes wrong CRCs
+/// makes every frame so, and its sound is right).
+#[derive(Debug, Default)]
+struct Inside {
+    /// The frames written, those damaged inside, and the most of them one after the other.
+    frames: u64,
+    damaged: u64,
+    run: u64,
+    longest: u64,
+}
+
+impl Inside {
+    /// The frame `bytes` is written: whether it is damaged inside (and the silent frame `silence` gives, as long as it is, is
+    /// written in its place).
+    fn is_damaged<'a>(&mut self, bytes: &[u8], silence: impl FnOnce() -> &'a Vec<u8>) -> bool {
+        self.frames = self.frames.saturating_add(1);
+        let damaged = !disccraft_psmux::es::ac3::is_whole_frame(bytes) && {
+            let silence = silence();
+            !silence.is_empty() && bytes.len() == silence.len()
+        };
+        if damaged {
+            self.damaged = self.damaged.saturating_add(1);
+            self.run = self.run.saturating_add(1);
+            self.longest = self.longest.max(self.run);
+        } else {
+            self.run = 0;
+        }
+        damaged
+    }
+
+    /// Whether what was made silent is damage: not too many, nor too many one after the other.
+    fn is_damage(&self) -> bool {
+        self.damaged
+            .saturating_mul(disccraft_transcode::AC3_INSIDE_SHARE)
+            <= self.frames
+            && self.longest <= disccraft_transcode::AC3_INSIDE_RUN
+    }
+}
+
 /// Each AC-3 frame's presentation time (90 kHz): a PES packet stamps only the first frame it starts, so the others are
 /// counted on from the frame before at the frame's length (before the first stamped one, back from it). `None` when
 /// no frame is stamped.
@@ -768,6 +857,12 @@ pub(crate) fn demux_to_cache(
     }
 
     let (source, file) = opened()?;
+    // M6.1780: where the silent frame put where a frame of the sound is damaged inside comes from ([`Inside`]): that of the
+    // silent places, else a whole frame among the first.
+    let silence_from = sound.as_ref().map(|(index, kept, _)| {
+        let first: Vec<usize> = kept.units.iter().flatten().take(64).copied().collect();
+        (*index, kept.silence.clone(), first)
+    });
     let video = file.find(Kind::Video, |codec| *codec == Codec::Mpeg2Video);
     let (stream, pieces) = match sound {
         None => {
@@ -806,7 +901,23 @@ pub(crate) fn demux_to_cache(
     };
 
     let partial = crate::cache::file(cache_dir, &format!("{key}.{name}.{}.part", part_tag()));
-    let write = || -> Result<(), DvdError> {
+    let silence = std::cell::OnceCell::new();
+    let silence = || {
+        silence.get_or_init(|| match &silence_from {
+            Some((_, silence, _)) if !silence.is_empty() => silence.clone(),
+            Some((index, _, first)) => {
+                let whole = |unit: &usize| {
+                    let bytes = file.read_unit(&source, *index, *unit).ok()?;
+                    disccraft_psmux::es::ac3::is_whole_frame(&bytes)
+                        .then(|| silence_like(&bytes))?
+                };
+                first.iter().find_map(whole).unwrap_or_default()
+            }
+            None => Vec::new(),
+        })
+    };
+    let sound_parts = silence_from.is_some();
+    let write = |silenced: bool| -> Result<Inside, DvdError> {
         let created = fs::File::create(&partial).map_err(|err| crate::io_error(&partial, err))?;
         let mut writer = std::io::BufWriter::with_capacity(1 << 20, created);
         // M6.1448: a program stream's units through blocks of it.
@@ -819,20 +930,35 @@ pub(crate) fn demux_to_cache(
             let written = writer.write_all(bytes);
             written.map_err(|err| crate::io_error(&partial, err))
         };
+        let mut inside = Inside::default();
         for piece in &pieces {
             match piece {
                 Piece::Made(bytes, times) => (0..*times).try_for_each(|_| put(bytes))?,
                 Piece::Units(units) => {
                     for unit in units {
                         let bytes = read.read(*unit);
-                        put(&bytes.map_err(|err| unsupported(&err.to_string()))?)?;
+                        let bytes = bytes.map_err(|err| unsupported(&err.to_string()))?;
+                        let damaged = sound_parts && inside.is_damaged(&bytes, silence);
+                        put(if damaged && silenced {
+                            silence()
+                        } else {
+                            &bytes
+                        })?;
                     }
                 }
             }
         }
-        writer.flush().map_err(|err| crate::io_error(&partial, err))
+        writer
+            .flush()
+            .map_err(|err| crate::io_error(&partial, err))?;
+        Ok(inside)
     };
-    if let Err(err) = write() {
+    // (Made again as it is when what was made silent was no damage.)
+    let written = write(true).and_then(|inside| match inside.damaged > 0 && !inside.is_damage() {
+        true => write(false),
+        false => Ok(inside),
+    });
+    if let Err(err) = written {
         fs::remove_file(&partial).unwrap_or(());
         return Err(err);
     }
@@ -1357,42 +1483,12 @@ impl TsUnits {
     /// on the way (a picture made anew has the one of the picture after it). Empty when DiscCraft's HRD is not written.
     #[must_use]
     pub fn told_parts(&self) -> Vec<(usize, Arc<[u8]>)> {
-        let Some(first) = &self.told else {
-            return Vec::new();
-        };
-        let later = &self.told_later;
-        // (0: the first set, else the one of `later` before it.)
-        let set_of = |stream_unit: usize| later.partition_point(|(from, _)| *from <= stream_unit);
-        let mut sets: Vec<Option<usize>> = (0..self.units.len())
-            .map(|unit| self.stream_unit(unit).map(set_of))
-            .collect();
-        let mut next = None;
-        for set in sets.iter_mut().rev() {
-            match set {
-                Some(own) => next = Some(*own),
-                None => *set = next,
-            }
-        }
-        let mut parts: Vec<(usize, usize)> = Vec::new();
-        for (unit, set) in sets.into_iter().enumerate() {
-            let set = set.unwrap_or(0);
-            if parts.last().is_none_or(|(_, last)| *last != set) {
-                parts.push((unit, set));
-            }
-        }
-        if parts.is_empty() {
-            parts.push((0, 0));
-        }
-        parts
-            .into_iter()
-            .map(|(unit, set)| {
-                let told = set.checked_sub(1).and_then(|at| later.get(at));
-                (
-                    unit,
-                    told.map_or_else(|| Arc::clone(first), |(_, set)| Arc::clone(set)),
-                )
-            })
-            .collect()
+        crate::h264_cut::told_parts(
+            self.told.as_ref(),
+            &self.told_later,
+            self.units.len(),
+            |unit| self.stream_unit(unit),
+        )
     }
 
     /// The units of `part` alone: a trimmed clip.

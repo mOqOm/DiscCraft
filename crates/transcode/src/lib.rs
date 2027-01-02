@@ -67,7 +67,9 @@ mod field_pairs;
 mod fields;
 pub use es_source::{is_mpeg2_of_broken_frames, is_mpeg2_stream};
 pub use field_pairs::{CodedFrame, coded_frames, codes_fields_apart};
-pub use file_start::{first_picture_seconds, started_before_its_cut, starts_apart};
+pub use file_start::{
+    first_picture_seconds, started_before_its_cut, starts_apart, starts_just_after_a_disc_picture,
+};
 pub use own_sound::sound_was_misread;
 mod file_chapters;
 mod file_start;
@@ -90,12 +92,15 @@ pub use frame_grid::{
 mod stream_languages;
 pub use stream_languages::audio_stream_languages;
 mod ac3_frames;
+mod ac3_mend;
 mod ac3_runs;
 mod bd_ac3;
 pub use ac3_frames::{Ac3Form, ac3_sound, write_ac3};
+pub use ac3_mend::{AC3_INSIDE_RUN, AC3_INSIDE_SHARE, mend_ac3};
 pub use ac3_runs::{
-    AC3_CHANGE_NEAR, Ac3Runs, ac3_runs, ac3_runs_found_for_tests, ac3_runs_played,
-    look_at_ac3_runs, looking_at_ac3_runs, looking_at_any_ac3_runs, slow_ac3_runs_for_tests,
+    AC3_CHANGE_NEAR, Ac3Damage, Ac3Runs, ac3_damage, ac3_runs, ac3_runs_found_for_tests,
+    ac3_runs_played, look_at_ac3_runs, looking_at_ac3_runs, looking_at_any_ac3_runs,
+    slow_ac3_runs_for_tests,
 };
 mod bd_audio;
 mod bd_dts;
@@ -249,7 +254,7 @@ pub use taken_frames::{SoundClip, SoundMoved};
 #[cfg(test)]
 mod test_mkv;
 mod ts_audio;
-pub use ts_audio::stream_was_misplayed;
+pub use ts_audio::{sound_start_was_left_out, stream_was_misplayed};
 mod true_hd_ac3;
 mod ts_clock;
 pub mod ts_index;

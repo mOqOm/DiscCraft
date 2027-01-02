@@ -3329,11 +3329,16 @@ mod left_off_tests {
     /// in a menu.
     #[test]
     fn menu_in_a_menu_goes_back_to_the_title() {
-        use egui::accesskit::Action;
         for kind in ["dvd", "bluRay"] {
             for key in [None, Some(egui::Key::Insert)] {
                 let dir = disccraft_test_support::TempDir::new("preview-menu-in-menu").unwrap();
-                let (mut window, _, _, _) = window(dir.path(), kind, false);
+                let (mut window, film, _, _) = window(dir.path(), kind, false);
+                // M6.1795: the film plays again and again: back in it, it plays on, and on a busy computer the two seconds
+                // left of it were over before the window was looked at (it went on to where a title without an end action
+                // does).
+                let again =
+                    json!({ "timeline": film.0, "target": { "timeline": film.0, "chapter": 0 } });
+                let _ = window.run("timeline.setEndAction", again);
                 window.app.open_project_preview(json!({}));
                 window.ctx.enable_accesskit();
                 let _ = window.settle();
@@ -3341,7 +3346,7 @@ mod left_off_tests {
                     if let Some(key) = key {
                         crate::menu_bar_tests::key(window, key);
                     } else {
-                        window.ask("Menu", Action::Click);
+                        window.press_button("Menu");
                     }
                     let _ = window.pass(Vec::new());
                 };
@@ -3372,12 +3377,35 @@ mod left_off_tests {
         }
     }
 
+    /// M6.1795: a test that presses the preview's Menu button presses that one, not the menu bar's Menu or the Monitor's,
+    /// in whatever order assistive technology was told of them. (It took the last one: now and then, on a busy computer, the
+    /// menu bar's, and the preview stayed where it was.)
+    #[test]
+    fn the_button_a_test_presses_does_not_depend_on_the_order() {
+        for other_way in [false, true] {
+            let dir = disccraft_test_support::TempDir::new("preview-pressed").unwrap();
+            let (mut window, _, _, _) = window(dir.path(), "dvd", false);
+            window.app.open_project_preview(json!({}));
+            window.ctx.enable_accesskit();
+            window.app.send_remote(RemoteKey::Enter);
+            // (Paused: the title does not play to its end meanwhile.)
+            window.app.preview_paused = true;
+            let _ = window.settle();
+            let shown = |window: &Window| window.app.preview_info_lines()[0].1.clone();
+            assert_eq!(shown(&window), "Film", "{other_way}");
+            if other_way {
+                window.told_in_another_order();
+            }
+            window.press_button("Menu");
+            assert_eq!(shown(&window), "Main", "{other_way}");
+        }
+    }
+
     /// M6.1659: the preview's buttons and keys do nothing where the disc prohibits them, also on a paused title, which stays
     /// paused; they work where it does not. Before, Stop closed the preview, Pause paused, the others went on, and a
     /// prohibited Menu key said that the timeline had no menu.
     #[test]
     fn what_the_disc_prohibits_does_nothing_in_the_window() {
-        use egui::accesskit::Action;
         let dir = disccraft_test_support::TempDir::new("preview-prohibited").unwrap();
         let (mut window, film, main, _) = window(dir.path(), "dvd", false);
         let ops = [
@@ -3427,9 +3455,9 @@ mod left_off_tests {
                     let preview = window.app.project_preview.as_mut().unwrap();
                     preview.chapter_text = "2".to_owned();
                     let _ = window.settle();
-                    window.ask(name, Action::Click);
+                    window.press_button(name);
                 } else {
-                    window.ask(name, Action::Click);
+                    window.press_button(name);
                 }
                 let stays = window.app.preview_paused && window.app.preview.title.is_some();
                 if stays != prohibited || prohibited && window.app.status != before {
@@ -3440,7 +3468,7 @@ mod left_off_tests {
             window.app.open_project_preview(json!({}));
             window.app.send_remote(RemoteKey::Enter);
             let _ = window.pass(Vec::new());
-            window.ask("Pause", Action::Click);
+            window.press_button("Pause");
             if window.app.preview.title.is_some() && window.app.preview_paused == prohibited {
                 wrong.push("Pause".to_owned());
             }

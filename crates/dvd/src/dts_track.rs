@@ -143,7 +143,7 @@ pub(crate) fn prepared(
 pub(crate) type Named = (&'static str, &'static str, &'static str);
 
 /// The DTS.
-pub(crate) const DTS: Named = ("dts 5", "dtsseq", "dts");
+pub(crate) const DTS: Named = ("dts 6", "dtsseq", "dts");
 
 /// Writes parts of sound ([`taken_out`]) to a file, and tells how long after the start the first frame is heard (90 kHz).
 pub(crate) type WriteClips<'a> = &'a dyn Fn(&[SoundClip<'_>], &Path) -> Result<i64, DvdError>;

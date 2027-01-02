@@ -175,6 +175,9 @@ pub struct DiscCraftApp {
         BTreeMap<crate::timeline_view::LastFrameKey, Option<egui::TextureHandle>>,
     /// M6.1428: the one of them being made on a thread of its own.
     pub(crate) last_frame_making: Option<crate::timeline_view::LastFrameMaking>,
+    /// M6.1788: the timelines whose clips' files were found open for their last frame, with the project's document and
+    /// revision then (`clip_files_pending`).
+    pub(crate) clip_files_ready: Vec<(u64, u64, u64)>,
     /// M6.1787, for tests: the picture the Timeline Viewer last chose for the end of its timeline's last clip (the clip's
     /// last frame, or a still clip's picture).
     #[cfg(test)]
@@ -776,13 +779,15 @@ pub struct DiscCraftApp {
     /// M6.1711: the videos "Untranscoded" only as the build makes again in its place what its cache has of them
     /// (`asset.transcodeStatus`'s "madeAgain"): the check of the room before a build counts none of it.
     pub(crate) made_again: std::collections::BTreeSet<u64>,
+    /// M6.1798: the assets transcoded for the other kind of disc (`asset.transcodeStatus`'s "otherKind").
+    pub(crate) transcoded_other: std::collections::BTreeSet<u64>,
     /// Why a video that is otherwise a DVD's is converted for one (`asset.transcodeStatus`'s "dvdReason", M6.1033).
     pub(crate) dvd_reasons: BTreeMap<u64, Value>,
     /// M6.1769: why an asset's Dolby Digital is converted rather than going on as it is (`asset.transcodeStatus`'s
     /// "soundReason": it changes its form where a title plays it).
     pub(crate) sound_reasons: BTreeMap<u64, Value>,
     /// トランスコードステータスを問い合わせたときのビルドの出力先。変わったら問い合わせ直す。
-    pub(crate) transcode_for: Option<(String, OutputKind)>,
+    pub(crate) transcode_for: Option<(PathBuf, OutputKind)>,
     pub(crate) transcode_dirty: bool,
     /// The Build panel's disc output and the writing of discs (M9.35).
     pub(crate) disc: crate::disc_writer::DiscWriter,
@@ -904,6 +909,7 @@ impl DiscCraftApp {
             thumbnails: BTreeMap::new(),
             last_frames: BTreeMap::new(),
             last_frame_making: None,
+            clip_files_ready: Vec::new(),
             #[cfg(test)]
             end_picture: None,
             still_thumbs: BTreeMap::new(),
@@ -1184,6 +1190,7 @@ impl DiscCraftApp {
             transcode_fits: BTreeMap::new(),
             taken_out: 0,
             made_again: std::collections::BTreeSet::new(),
+            transcoded_other: std::collections::BTreeSet::new(),
             dvd_reasons: BTreeMap::new(),
             sound_reasons: BTreeMap::new(),
             transcode_for: None,
@@ -1366,7 +1373,7 @@ impl DiscCraftApp {
         self.watch_files(ui.ctx());
 
         self.follow_location();
-        let target = (self.build_path.trim().to_owned(), self.build_output);
+        let target = self.transcode_place();
         let transcode_due = self.transcode_dirty || self.transcode_for.as_ref() != Some(&target);
         if (self.usage_dirty || self.check_dirty || transcode_due || self.media_pending)
             && !self.wait_for_media(ui.ctx())
@@ -2082,6 +2089,7 @@ impl DiscCraftApp {
         self.check_dirty = true;
         self.transcode.clear();
         self.made_again.clear();
+        self.transcoded_other.clear();
         self.transcode_dirty = true;
         self.render_lines = crate::render_lines::RenderLines::default();
     }

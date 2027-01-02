@@ -234,9 +234,10 @@ fn many_folders_and_files_take_what_the_estimate_says() {
         let mut with = project.clone();
         with.settings.rom_content = Some(folder.to_string_lossy().into_owned());
         let counted = disccraft_dvd::estimate(&with).unwrap().rom_bytes;
-        let plain_iso = dir.path().join("plain.iso");
+        // (M6.1800: an image of each kind of its own, as a build does not replace the other kind's.)
+        let plain_iso = dir.path().join(format!("plain {kind:?}.iso"));
         let plain = build(&project, &options(OutputKind::Iso, &plain_iso)).unwrap();
-        let iso = dir.path().join("rom.iso");
+        let iso = dir.path().join(format!("rom {kind:?}.iso"));
         let built = build(&with, &options(OutputKind::Iso, &iso)).unwrap();
         let grown = built.total_bytes - plain.total_bytes;
         // Within the image's rounding, and not much more.

@@ -15,13 +15,14 @@ disccraft-udf.workspace = true
 disccraft-ddp.workspace = true
 disccraft-project.workspace = true
 disccraft-dvd.workspace = true
+# M6.1780: a build's report says, as the check does, where the Dolby Digital on the disc was damaged.
+# (M6.1708: the tests check the projects they build at random with it too.)
+disccraft-check.workspace = true
 
 [dev-dependencies]
 # Where ffmpeg, ffprobe and the fixtures are for the tests that compare with them (M9.67).
 disccraft-test-support.workspace = true
 disccraft-spu.workspace = true
-# M6.1708: the check of the projects the tests build at random.
-disccraft-check.workspace = true
 # The tests ask the media reader what a build's sources are (their pixel aspect ratio, whether they are wide).
 disccraft-transcode.workspace = true
 # M6.710: the structural check of the discs the tests build, and the slides it builds them from.

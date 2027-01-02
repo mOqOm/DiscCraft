@@ -330,6 +330,7 @@ moves the panel (**Drag the tab to move the panel**).
 | **Next Disc** | Asks for the next blank disc when several copies are written |
 | The end | **Disc written**, **Disc written and verified**, or **The disc could not be written** with the reason |
 | The recorder's disc | **‹kind›, blank, ‹size› free**, **‹kind›, rewritable, with data on it**, **‹kind›, not blank**, **‹kind›: cannot be written**, **‹kind›: cannot be written (a disc already written and closed, or a pressed one)**, **‹kind›: a writing stopped on it before (its first layer is fixed), so it cannot be written**, **‹kind›: being written**, or **No disc** / **No recorder** |
+| macOS and Linux | No writing there yet: under it, that and how a disc is made instead ([14.7](14-build.md#147-writing-to-a-disc)). **Build**'s tip says the same |
 | Several copies | **Writing the disc (copy ‹n› of ‹n›)**, **Disc written. Insert the next blank disc.**, **Insert a blank disc for copy ‹n› of ‹n›.**; at the end **‹n› discs written and verified** or **‹n› discs written** |
 | **Stop** while verifying | **Verify stopped: the disc is written and closed, but not verified** |
 | When it fails | The messages and what to do: [Writing a Disc](23-troubleshooting.md#writing-a-disc) |

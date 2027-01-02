@@ -2,9 +2,9 @@
 //! interlaced H.264 the reader refuses as a whole, so its sound could not be heard in the monitor, drawn as a
 //! waveform or converted. Its first audio stream is taken out once with the stream's own index
 //! (`crate::ts_index`) into a file the reader opens: AC-3, E-AC-3, AAC (ADTS) and MPEG audio as they are, Blu-ray
-//! LPCM as a WAV (its four-byte headers read with `disccraft_m2tsmux`). The units before the video's first picture
-//! are left out, so the sound starts with the picture. M6.783: and that of a program stream of recordings joined end to
-//! end, a DVD's LPCM too.
+//! LPCM as a WAV (its four-byte headers read with `disccraft_m2tsmux`). The units heard before the video's first picture
+//! are left out, so the sound starts with the picture (M6.1792: from the one heard at it). M6.783: and that of a program
+//! stream of recordings joined end to end, a DVD's LPCM too.
 
 use std::borrow::Cow;
 use std::collections::hash_map::DefaultHasher;
@@ -506,16 +506,47 @@ fn extension_of(stream: &Stream) -> &'static str {
 }
 
 /// The units of `audio` that are heard from the video's start on: the number of the first, and when each is (90 kHz).
-fn from_the_video(file: &File, audio: &Stream) -> (usize, Vec<Option<i64>>) {
+/// M6.1792: from the one that is heard at the start (each is heard for `length`, 90 kHz), which starts before it: it was left
+/// out, and the sound started with the next one (28 ms late, of Dolby Digital that starts 5 ms before the picture).
+fn from_the_video(file: &File, audio: &Stream, length: i64) -> (usize, Vec<Option<i64>>) {
     let stated: Vec<Option<i64>> = audio.units.iter().map(|unit| unit.pts).collect();
     let mut times = filled_in(&stated);
-    let first = crate::leading::video_start_90k(file).map_or(0, |start| {
-        times
-            .iter()
-            .position(|time| time.is_some_and(|time| time >= start))
-            .unwrap_or(times.len())
-    });
+    let first =
+        crate::leading::video_start_90k(file).map_or(0, |start| heard_at(&times, start, length));
     (first, times.split_off(first))
+}
+
+/// M6.1792: whether [`from_the_video`] takes `audio` of `file` out from a unit that starts before the video: one that was
+/// left out before M6.1792.
+fn starts_before_the_video(file: &File, audio: &Stream, length: i64) -> bool {
+    let Some(start) = crate::leading::video_start_90k(file) else {
+        return false;
+    };
+    let stated: Vec<Option<i64>> = audio.units.iter().map(|unit| unit.pts).collect();
+    let times = filled_in(&stated);
+    heard_at(&times, start, length) < starting_at(&times, start)
+}
+
+/// The first of the units heard at `times` (90 kHz; `None`: not known) that starts at `start` or later.
+fn starting_at(times: &[Option<i64>], start: i64) -> usize {
+    times
+        .iter()
+        .position(|time| time.is_some_and(|time| time >= start))
+        .unwrap_or(times.len())
+}
+
+/// M6.1792: the first of the units heard at `times` (90 kHz; `None`: not known) that is heard at `start` or after it, each for
+/// `length`: the one before the first that starts at `start` or later, when it is still heard there.
+fn heard_at(times: &[Option<i64>], start: i64, length: i64) -> usize {
+    let after = starting_at(times, start);
+    let is_heard = |unit: &usize| {
+        times
+            .get(*unit)
+            .copied()
+            .flatten()
+            .is_some_and(|time| time < start && time.saturating_add(length) > start)
+    };
+    after.checked_sub(1).filter(is_heard).unwrap_or(after)
 }
 
 /// M6.855: the frame that the file of the stream `stream` of the index `file` starts at, when its frame `first` is the
@@ -614,6 +645,93 @@ pub fn stream_was_misplayed(path: &Path) -> bool {
     answer
 }
 
+/// The remembered fact of [`sound_start_was_left_out`].
+const LEFT_OUT: &str = "start left out";
+
+/// M6.1792: whether a disc gets a sound stream of `path` converted from what is taken out of it, from a frame that starts
+/// before its first picture and is heard there: that frame was left out before M6.1792, and the sound started with the next
+/// one (28 ms late, of Dolby Digital). What was made of it is made again. Told by its index, of the sound of recordings whose
+/// clock is set anew, that are cut in the middle of a picture, whose H.264 has no IDR picture, and that the media reader does
+/// not play as they are ([`stream_was_misplayed`]); not of those whose first IDR picture is later than their first one, or
+/// of which only the sound can be read. The answer is remembered. On a thread that does not wait ([`crate::NoWait`]: the
+/// window's), `false` until it is known, and [`crate::not_waited`] counts it: frames over the whole of the file may be read
+/// for it (`goes_on_as_it_is`). A thread that waits works it out: the window's estimate, check and transcode status are
+/// worked out on one, as a build is, and it asks one again for what it was told without waiting.
+#[must_use]
+pub fn sound_start_was_left_out(path: &Path) -> bool {
+    if !crate::ts_probe::looks_like_ts(path) && !crate::ts_probe::looks_like_ps(path) {
+        return false;
+    }
+    if let Some(known) = crate::media_cache::fact(LEFT_OUT, path) {
+        return known == "1";
+    }
+    if !crate::waits_for_answers() {
+        crate::note_not_waited();
+        return false;
+    }
+    let Some((source, file)) = crate::ts_index::opened(path) else {
+        crate::media_cache::remember(LEFT_OUT, path, "0");
+        return false;
+    };
+    let video = file
+        .streams
+        .iter()
+        .find(|stream| stream.kind() == Kind::Video);
+    let has_no_idr = video.is_some_and(|video| {
+        matches!(video.codec, Codec::H264 | Codec::Hevc) && !video.units.iter().any(|unit| unit.key)
+    });
+    let is_ts = matches!(file.format, craft_media::mpegts::Format::Ts { .. });
+    let all = are_all_taken_out(&file);
+    // (Whether each of its sounds is placed, or those the media reader misplays; the frames are read last.)
+    let placed = has_no_idr
+        || ((is_ts || all) && !crate::ts_index::joints(path).is_empty())
+        || crate::cut_ends::is_cut_for_readers(path, &file);
+    let answer = (placed || (all && stream_was_misplayed(path))) && {
+        // (Whether each is a DVD's LPCM.)
+        let left_out: Vec<bool> = file
+            .streams
+            .iter()
+            .enumerate()
+            .filter(|(stream, audio)| {
+                let length = || frame_length(&source, &file, *stream).ticks(1);
+                audio.kind() == Kind::Audio
+                    && is_taken_out(audio)
+                    && starts_before_the_video(&file, audio, length())
+                    && !goes_on_as_it_is(path, &source, &file, *stream)
+            })
+            .map(|(_, audio)| audio.codec == Codec::LpcmDvd)
+            .collect();
+        // (A DVD's LPCM that the media reader misplays is placed by its samples, from the first.)
+        !left_out.is_empty() && (placed || left_out.iter().any(|is_dvd_lpcm| !is_dvd_lpcm))
+    };
+    crate::media_cache::remember(LEFT_OUT, path, if answer { "1" } else { "0" });
+    answer
+}
+
+/// M6.1792: whether sound stream `stream` of the index `file` of `path` is Dolby Digital that a DVD and a Blu-ray Disc take
+/// from the file as it is, not from what is taken out of it: of 48 kHz and at most 448 kbit/s (its first frame, A/52 5.4.1.4)
+/// all through, its channels and its sampling frequency the same ([`has_other_channels`], [`changes_rate`]).
+fn goes_on_as_it_is(
+    path: &Path,
+    source: &crate::read_trouble::ReadFile,
+    file: &File,
+    stream: usize,
+) -> bool {
+    /// The bytes of a frame at 448 kbit/s and 48 kHz.
+    const MOST_BYTES: usize = 1792;
+    let is_ac3 = file
+        .streams
+        .get(stream)
+        .is_some_and(|audio| audio.codec == Codec::Ac3);
+    let head = || read_unit(source, file, stream, 0).ok();
+    let header = || head().and_then(|head| craft_audio::ac3::parse_header(&head).ok());
+    is_ac3
+        && header()
+            .is_some_and(|header| header.sample_rate == 48_000 && header.frame_bytes <= MOST_BYTES)
+        && changes_rate(path, file, stream) != Some(true)
+        && !has_other_channels(source, file, stream)
+}
+
 /// [`placed`]'s file of stream `stream` of the index `file`, the sound number `number` of it.
 fn extract(
     path: &Path,
@@ -623,7 +741,8 @@ fn extract(
 ) -> Option<Extracted> {
     let audio = file.streams.get(stream)?;
     let extension = extension_of(audio);
-    let (heard, kept) = from_the_video(file, audio);
+    let length = frame_length(source, file, stream);
+    let (heard, kept) = from_the_video(file, audio, length.ticks(1));
     let first = listed_from(source, file, stream, heard);
     let ahead = u64::try_from(heard.saturating_sub(first)).unwrap_or(u64::MAX);
     let mut out = taken_out(path, number, extension)?;
@@ -642,7 +761,6 @@ fn extract(
                 rates: None,
             };
         }
-        let length = frame_length(source, file, stream);
         // M6.1776: Dolby Digital at 48 kHz and at 44.1 kHz, each stretch of frames by its own length.
         let rates = (audio.codec == Codec::Ac3)
             .then(|| crate::raw_ac3::told(&path))
@@ -841,19 +959,25 @@ pub(crate) fn is_taken_out_file(name: &str) -> bool {
 
 /// The file something is taken out of the sound number `number` of `path` into, named `what` and what they are.
 pub(crate) fn file_for(path: &Path, what: &str, number: usize, extension: &str) -> Option<PathBuf> {
-    let name = format!("{what}-{:016x}.{extension}", sound_hash(path, number)?);
+    // M6.1792: 3 for the sound of a stream, taken out from the frame heard at its first picture on (it was left out).
+    let version = if what == TS_AUDIO { 3 } else { 2 };
+    let name = format!(
+        "{what}-{:016x}.{extension}",
+        sound_hash(path, (version, number))?
+    );
     let file = cache_dir()?.join(name);
     // M6.1686: one taken out before is used again.
     crate::temp_cache::used(&file);
     Some(file)
 }
 
-/// A name for the sound number `number` of the file `path` as it is now (its path, size and time).
-fn sound_hash(path: &Path, number: usize) -> Option<u64> {
+/// A name for the sound number `number` of the file `path` as it is now (its path, size and time), taken out the way
+/// `version` tells.
+fn sound_hash(path: &Path, (version, number): (u8, usize)) -> Option<u64> {
     let metadata = fs::metadata(path).ok()?;
     let mut hasher = DefaultHasher::new();
     // How it is taken out: 2 since M6.774 (what was kept before could start a packet too early).
-    (2_u8, number).hash(&mut hasher);
+    (version, number).hash(&mut hasher);
     std::path::absolute(path).ok()?.hash(&mut hasher);
     metadata.len().hash(&mut hasher);
     metadata.modified().ok().hash(&mut hasher);
@@ -997,7 +1121,7 @@ impl WavOut {
 
 #[cfg(test)]
 mod tests {
-    use super::{DvdSamples, WavOut, filled_in};
+    use super::{DvdSamples, WavOut, filled_in, heard_at};
 
     /// Packets of three sound frames (32 ms each), one whose time is missing, the clock set anew after it, and frames
     /// before the first time.
@@ -1022,6 +1146,27 @@ mod tests {
         assert_eq!(filled_in(&stated), expected.collect::<Vec<_>>());
         assert_eq!(filled_in(&[None, None]), [None, None]);
         assert!(filled_in(&[]).is_empty());
+    }
+
+    /// M6.1792: the sound is taken out from the frame heard at the start (Dolby Digital, 2880 ticks a frame), which may start
+    /// before it, and not from the next one.
+    #[test]
+    fn the_frame_heard_at_the_start_is_the_first() {
+        let times = [Some(1000), Some(3880), Some(6760), Some(9640)];
+        assert_eq!(heard_at(&times, 3880, 2880), 1);
+        assert_eq!(heard_at(&times, 4330, 2880), 1);
+        assert_eq!(heard_at(&times, 6759, 2880), 1);
+        assert_eq!(heard_at(&times, 1000, 2880), 0);
+        assert_eq!(heard_at(&times, 0, 2880), 0);
+        // (One that ends before the start, one without a time, and none after it.)
+        assert_eq!(heard_at(&[Some(0), Some(9000)], 4000, 2880), 1);
+        assert_eq!(heard_at(&[None, Some(9000)], 4000, 2880), 1);
+        assert_eq!(heard_at(&times, 20_000, 2880), 4);
+        assert_eq!(heard_at(&times, 11_000, 2880), 3);
+        assert_eq!(heard_at(&[], 0, 2880), 0);
+        assert_eq!(heard_at(&times, i64::MAX, i64::MAX), 4);
+        assert_eq!(heard_at(&[Some(i64::MAX - 1)], i64::MAX, i64::MAX), 1);
+        assert_eq!(heard_at(&[Some(i64::MIN)], 0, i64::MAX), 1);
     }
 
     /// LPCM as `format`, the WAV of `samples`, at most `most` bytes long.

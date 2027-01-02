@@ -628,6 +628,10 @@ enum Look {
 /// of the files looked at, or one to read.
 fn first_look(slot: &Slot, path: &Path) -> Look {
     let remembered = crate::media_cache::fact(FACT, path).and_then(|text| heard(&text));
+    // M6.1780: of a raw file, with its damaged places (not remembered before).
+    let remembered = remembered.filter(|_| {
+        !crate::raw_ac3::is_raw_ac3(path) || crate::media_cache::fact(DAMAGE, path).is_some()
+    });
     if let Some(found) = remembered {
         let found = kept(found);
         let mut state = lock(&slot.state);
@@ -725,6 +729,8 @@ fn find_into(slot: &Slot, path: &Path, counted: Counted) -> Option<Found> {
     } else {
         None
     };
+    // M6.1780: and of a raw file, its damaged places.
+    let (found, damage) = found.map_or((None, None), |(found, damage)| (Some(found), damage));
     let after = (
         crate::read_trouble::failures_for(path),
         crate::media_cache::file_stamp(path),
@@ -732,6 +738,9 @@ fn find_into(slot: &Slot, path: &Path, counted: Counted) -> Option<Found> {
     let found = found.filter(|_| after == before);
     if let Some(found) = &found {
         remember(path, found);
+        if let Some(damage) = damage {
+            crate::media_cache::remember(DAMAGE, path, &damage.told());
+        }
     }
     let found = found.map(kept);
     *lock(&slot.state) = found
@@ -762,13 +771,13 @@ fn find_ahead(slot: &Arc<Slot>, path: &Path, counted: Counted) {
 /// its index saw (M6.1779: or, of one whose index was kept from before, a reading of all of it in turn, which tells the kinds
 /// of its pictures too: [`crate::ts_index::ac3_seen`]), or else each of its frames read by the index; of a raw file, its
 /// frames from its start.
-fn find_now(path: &Path) -> Option<Vec<(usize, Vec<(f64, Ac3Form)>)>> {
+fn find_now(path: &Path) -> Option<(Vec<(usize, Vec<(f64, Ac3Form)>)>, Option<Ac3Damage>)> {
     if crate::raw_ac3::is_raw_ac3(path) {
-        return walked(path).map(|runs| vec![(0, runs)]);
+        return walked(path).map(|(runs, damage)| (vec![(0, runs)], Some(damage)));
     }
     let (source, file) = crate::ts_index::opened(path)?;
     if let Some(seen) = crate::ts_index::ac3_seen(path) {
-        return Some(seen.to_vec());
+        return Some((seen.to_vec(), None));
     }
     let in_blocks = crate::ts_probe::looks_like_ps(path);
     let start = crate::leading::video_start_90k(&file);
@@ -809,29 +818,153 @@ fn find_now(path: &Path) -> Option<Vec<(usize, Vec<(f64, Ac3Form)>)>> {
         }
         all.push((number, runs));
     }
-    Some(all)
+    Some((all, None))
 }
 
-/// The runs of the raw AC-3 file `path`, its frames walked from its start; `None` when it cannot be read, or its form
-/// changes too often.
-fn walked(path: &Path) -> Option<Vec<(f64, Ac3Form)>> {
+/// The runs of the raw AC-3 file `path`, its frames walked from its start, and (M6.1780: in the same reading) its damaged
+/// places; `None` when it cannot be read, or its form changes too often. (One that does not start with a syncframe is not
+/// read as sound, `crate::raw_ac3`: nothing of its damage is told.)
+fn walked(path: &Path) -> Option<(Vec<(f64, Ac3Form)>, Ac3Damage)> {
     let mut file = crate::read_trouble::open_file(path).ok()?;
     let mut walk = Walk::default();
+    let mut mend = crate::ac3_mend::Walk::default();
     let mut buffer = vec![0_u8; 1 << 20];
+    let mut starts = None;
     loop {
         let read = file.read(&mut buffer).ok()?;
         if read == 0 {
             break;
         }
-        walk.take(buffer.get(..read).unwrap_or_default());
+        let bytes = buffer.get(..read).unwrap_or_default();
+        let _ = starts.get_or_insert_with(|| form_of(bytes).is_some());
+        walk.take(bytes);
+        mend.take(bytes, &mut |_| {});
     }
     let changes = walk.changes()?;
-    Some(
-        changes
-            .into_iter()
-            .map(|(_, played, form)| (played, form))
-            .collect(),
-    )
+    let runs: Vec<(f64, Ac3Form)> = changes
+        .into_iter()
+        .map(|(_, played, form)| (played, form))
+        .collect();
+    let found = mend.end(&mut |_| {});
+    // (Of a file of one form at 48 kHz only: another goes through the decoder, M6.1769.)
+    let is_one = matches!(runs.as_slice(), [(_, form)] if form.sample_rate == 48_000);
+    let damage = match found.form {
+        Some(_) if is_one && !found.is_lost && starts == Some(true) => {
+            Ac3Damage::of(&found.silent(), found.cut > 0, found.frames)
+        }
+        _ => Ac3Damage::Unknown,
+    };
+    Some((runs, damage))
+}
+
+/// The fact of a raw file's damaged places ([`Ac3Damage::told`]).
+const DAMAGE: &str = "ac3 damage 1";
+
+/// The most damaged places of a file told one by one ([`Ac3Damage`]).
+const TOLD_PLACES: usize = 64;
+
+/// M6.1780: what the Dolby Digital of a raw AC-3 file that goes on a disc as it is (frames of one form at 48 kHz) has that
+/// is damaged, and is made silent there ([`crate::ac3_mend`]).
+#[derive(Debug, Clone, PartialEq)]
+pub enum Ac3Damage {
+    /// Not known of it: its form changes, it is not at 48 kHz (it is converted), or it has no whole frame.
+    Unknown,
+    /// Its damaged places: how many frames it has on a disc (the silent ones in those places too), how many places, how long
+    /// they play in all (seconds), and the first of them (up to 64), each with when it starts and how long it plays (seconds
+    /// of the file). No place: none is damaged. And whether its end is cut off in the middle of a frame (or has other bytes
+    /// after its last whole frame), which are left out: no silence is put there.
+    Places {
+        frames: u64,
+        count: usize,
+        seconds: f64,
+        first: Vec<(f64, f64)>,
+        cut: bool,
+    },
+}
+
+impl Ac3Damage {
+    /// Of the silent places `silent` ([`crate::ac3_mend::Found::silent`]), whether its end is `cut`, and how many `frames` it
+    /// has on a disc.
+    fn of(silent: &[(f64, f64)], cut: bool, frames: u64) -> Self {
+        Self::Places {
+            frames,
+            count: silent.len(),
+            seconds: silent.iter().fold(0.0, |all, (_, long)| all + long),
+            first: silent.iter().take(TOLD_PLACES).copied().collect(),
+            cut,
+        }
+    }
+
+    /// Whether the file goes on a disc as a copy with its damage mended ([`crate::mend_ac3`]): it has a damaged place, or a
+    /// cut end.
+    #[must_use]
+    pub fn is_mended(&self) -> bool {
+        matches!(self, Self::Places { count, cut, .. } if *count > 0 || *cut)
+    }
+
+    /// How many frames the file has on a disc, the silent ones in its damaged places too; `None` when not known.
+    #[must_use]
+    pub fn frames(&self) -> Option<u64> {
+        match self {
+            Self::Places { frames, .. } => Some(*frames),
+            Self::Unknown => None,
+        }
+    }
+
+    /// As a fact: `-` when not known, else `frames,count,seconds,cut` (cut: 1 or 0) and each place told `;start,length`.
+    fn told(&self) -> String {
+        match self {
+            Self::Unknown => "-".to_owned(),
+            Self::Places {
+                frames,
+                count,
+                seconds,
+                first,
+                cut,
+            } => {
+                let places = first
+                    .iter()
+                    .map(|(start, long)| format!(";{start:.4},{long:.4}"));
+                let cut = u8::from(*cut);
+                let places = places.collect::<String>();
+                format!("{frames},{count},{seconds:.4},{cut}{places}")
+            }
+        }
+    }
+
+    /// [`Self::told`] read back.
+    fn heard(told: &str) -> Option<Self> {
+        if told == "-" {
+            return Some(Self::Unknown);
+        }
+        let mut parts = told.split(';');
+        let (frames, rest) = parts.next()?.split_once(',')?;
+        let (count, rest) = rest.split_once(',')?;
+        let (seconds, cut) = rest.split_once(',')?;
+        let first = parts.map(|place| {
+            let (start, long) = place.split_once(',')?;
+            Some((start.parse().ok()?, long.parse().ok()?))
+        });
+        Some(Self::Places {
+            frames: frames.parse().ok()?,
+            count: count.parse().ok()?,
+            seconds: seconds.parse().ok()?,
+            first: first.collect::<Option<Vec<_>>>()?,
+            cut: cut == "1",
+        })
+    }
+}
+
+/// M6.1780: the damaged places of the Dolby Digital of the raw AC-3 file `path`, found in the reading of all its frames that
+/// tells its runs ([`ac3_runs`]): as that, `None` where it is not known yet (on a thread that does not wait, while it is
+/// being found), the file cannot be read, or it is no raw AC-3 file.
+#[must_use]
+pub fn ac3_damage(path: &Path) -> Option<Ac3Damage> {
+    if !crate::raw_ac3::is_raw_ac3(path) {
+        return None;
+    }
+    let _ = found(path)?;
+    crate::media_cache::fact(DAMAGE, path).and_then(|told| Ac3Damage::heard(&told))
 }
 
 pub use for_tests::{ac3_runs_found_for_tests, slow_ac3_runs_for_tests};
@@ -913,7 +1046,7 @@ mod for_tests {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
-    use super::{Walk, form_of, heard, told};
+    use super::{Ac3Damage, Walk, ac3_damage, form_of, heard, told};
     use crate::Ac3Form;
 
     /// A silent syncframe of `acmod`, `lfe` and `kbps` at 48 kHz (whose CRCs check).
@@ -1043,5 +1176,71 @@ mod tests {
         assert_eq!(heard(&told(&found)), Some(found));
         assert_eq!(heard(""), Some(Vec::new()));
         assert_eq!(heard("1=x"), None);
+    }
+
+    /// M6.1780: where a raw AC-3 file of one form at 48 kHz is damaged is found as its runs are, and remembered: each place
+    /// with when it starts and how long it plays, and whether its end is cut off. A file whose form changes (converted) is not
+    /// told of.
+    #[test]
+    fn where_a_raw_file_is_damaged_is_found_and_remembered() {
+        let dir = disccraft_test_support::TempDir::new("ac3-runs-damage").unwrap();
+        let two = frame(2, false, 192);
+        let clean: Vec<u8> = (0..100).flat_map(|_| two.clone()).collect();
+        let mut damaged = clean.clone();
+        let mut state = 7_u32;
+        for byte in &mut damaged[40 * 768..45 * 768] {
+            state = state.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            *byte = match (state >> 16) as u8 {
+                0x0B => 0,
+                other => other,
+            };
+        }
+        let cut = &clean[..clean.len() - 100];
+        let six: Vec<u8> = (0..40).flat_map(|_| frame(7, true, 448)).collect();
+        let changing = [&clean[..], &six, &clean].concat();
+        let write = |name: &str, bytes: &[u8]| {
+            let path = dir.join(name);
+            std::fs::write(&path, bytes).unwrap();
+            path
+        };
+        let head = write("head.ac3", &clean[100..]);
+        let (clean, damaged, cut, changing) = (
+            write("clean.ac3", &clean),
+            write("damaged.ac3", &damaged),
+            write("cut.ac3", cut),
+            write("changing.ac3", &changing),
+        );
+        let places = |frames, count, seconds, first: Vec<(f64, f64)>, cut| Ac3Damage::Places {
+            frames,
+            count,
+            seconds,
+            first,
+            cut,
+        };
+        let found = ac3_damage(&damaged).unwrap();
+        assert_eq!(found.told(), "100,1,0.1600,0;1.2800,0.1600");
+        assert!(found.is_mended());
+        // (Its five frames of damaged bytes are five silent ones.)
+        assert_eq!(found.frames(), Some(100));
+        let heard = Ac3Damage::heard(&found.told()).unwrap();
+        assert_eq!(heard.told(), found.told());
+        assert_eq!(
+            ac3_damage(&clean),
+            Some(places(100, 0, 0.0, Vec::new(), false))
+        );
+        assert!(!ac3_damage(&clean).unwrap().is_mended());
+        let found = ac3_damage(&cut).unwrap();
+        assert_eq!(found, places(99, 0, 0.0, Vec::new(), true));
+        assert!(found.is_mended());
+        assert_eq!(Ac3Damage::heard(&found.told()), Some(found));
+        assert_eq!(ac3_damage(&changing), Some(Ac3Damage::Unknown));
+        // (One cut at its start is not read as sound: nothing is told of it.)
+        assert_eq!(ac3_damage(&head), Some(Ac3Damage::Unknown));
+        assert_eq!(Ac3Damage::heard("-"), Some(Ac3Damage::Unknown));
+        assert_eq!(Ac3Damage::heard("1,0.5"), None);
+        assert_eq!(Ac3Damage::heard("1,0.5,0"), None);
+        assert_eq!(Ac3Damage::Unknown.frames(), None);
+        // (Not of another file.)
+        assert_eq!(ac3_damage(&dir.join("clean.wav")), None);
     }
 }

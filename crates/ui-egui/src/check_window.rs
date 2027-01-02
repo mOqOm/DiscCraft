@@ -137,10 +137,24 @@ impl CheckCategory {
             "subtitleSpacing" => Self::SubtitleSpacing,
             "sourceTooLarge" | "sourceNotCopied" | "optionNeedsHd" => Self::Media,
             "playbackType" => Self::PlaybackType,
-            "assetOffline" | "missingAsset" | "unsupportedMedia" | "undecodableVideo"
-            | "unreadableFile" | "undecodedSound" | "partOfDts" | "soundLeftOut" | "romContent"
-            | "flacLpcm" | "longGop" | "bdLongGop" | "bdBigBuffer" | "bdKeptFrames"
-            | "bdOwnTimes" | "picturesLeftOut" | "gopShortened" => Self::Media,
+            "assetOffline"
+            | "missingAsset"
+            | "unsupportedMedia"
+            | "undecodableVideo"
+            | "unreadableFile"
+            | "undecodedSound"
+            | "partOfDts"
+            | "soundLeftOut"
+            | "romContent"
+            | "flacLpcm"
+            | "longGop"
+            | "bdLongGop"
+            | "bdBigBuffer"
+            | "bdKeptFrames"
+            | "bdOwnTimes"
+            | "picturesLeftOut"
+            | "gopShortened"
+            | "dolbyDigitalDamaged" => Self::Media,
             "tooManyAudio" | "tooManySubtitles" | "tooManyTitles" | "noTitles" => {
                 Self::StreamLimits
             }
@@ -918,6 +932,8 @@ pub(crate) fn problem_text(problem: &ProblemView) -> String {
             "The title plays without the {kinds} sound of its video, which DiscCraft cannot decode.",
             kinds = sound_kinds(&problem.message, " without the ")
         ),
+        // M6.1780.
+        "dolbyDigitalDamaged" => damaged_text(&problem.message),
         "romContent" => tlf!(
             "The ROM content cannot go on the disc: {message}",
             message = problem.message
@@ -1208,6 +1224,25 @@ fn pace_text(message: &str) -> String {
 /// What sound a message names: the words from `before` up to " sound".
 fn sound_kinds<'a>(message: &'a str, before: &str) -> &'a str {
     words_between(message, before, " sound")
+}
+
+/// Dolby Digital that is damaged where a title plays it (M6.1780, `dolbyDigitalDamaged`).
+fn damaged_text(message: &str) -> String {
+    let seconds = words_between(message, " of the file (", " seconds");
+    if message.contains(" places from ") {
+        tlf!(
+            "Its Dolby Digital is damaged in {n} places from {time} of the file ({seconds} seconds in all): the disc is silent there. If that sound matters, use another recording or file of it that is not damaged there.",
+            n = number_after(message, " Dolby Digital in "),
+            time = words_between(message, " places from ", " of the file"),
+            seconds = seconds
+        )
+    } else {
+        tlf!(
+            "Its Dolby Digital is damaged at {time} of the file ({seconds} seconds): the disc is silent there. If that sound matters, use another recording or file of it that is not damaged there.",
+            time = words_between(message, " Dolby Digital at ", " of the file"),
+            seconds = seconds
+        )
+    }
 }
 
 /// The words of `message` from `before` up to `after`.
@@ -2092,6 +2127,14 @@ mod tests {
                 "timeline 2 plays without the DTS sound of its video, which DiscCraft cannot decode",
             ),
             (
+                "dolbyDigitalDamaged",
+                "asset 2 has damaged Dolby Digital at 00;00;04;00 of the file (0.03 seconds): the disc is silent there. If that sound matters, use another recording or file of it that is not damaged there",
+            ),
+            (
+                "dolbyDigitalDamaged",
+                "asset 2 has damaged Dolby Digital in 3 places from 00;00;04;00 of the file (2.02 seconds in all): the disc is silent there. If that sound matters, use another recording or file of it that is not damaged there",
+            ),
+            (
                 "tooMuchSound",
                 "timeline 2 has sound of 9216000 bits per second (audio track 1: 4608000, audio track 2: 4608000), and a DVD has room for less than 7680000 beside video that is converted: use Dolby Digital in place of PCM, or fewer audio tracks, or PCM of fewer channels",
             ),
@@ -2239,6 +2282,17 @@ mod tests {
                 "soundLeftOut",
                 "timeline 7 plays without the DTS / MLP sound of its video, which DiscCraft cannot decode",
                 "DTS / MLP",
+            ),
+            // M6.1780.
+            (
+                "dolbyDigitalDamaged",
+                "asset 7 has damaged Dolby Digital in 3 places from 00;00;04;00 of the file (2.02 seconds in all): the disc is silent there. If that sound matters, use another recording or file of it that is not damaged there",
+                "00;00;04;00 から 3 か所で、Dolby Digital が壊れています（合わせて 2.02 秒）",
+            ),
+            (
+                "dolbyDigitalDamaged",
+                "asset 7 has damaged Dolby Digital at 00;00;04;00 of the file (0.03 seconds): the disc is silent there. If that sound matters, use another recording or file of it that is not damaged there",
+                "00;00;04;00 で、Dolby Digital が壊れています（0.03 秒）",
             ),
         ] {
             let text = super::problem_text(&view(code, message));

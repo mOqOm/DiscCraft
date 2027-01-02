@@ -505,6 +505,15 @@ in slideshows and in menus.
   **Don't Transcode** (which is of the pictures). An AC-3 file whose frames change so is converted whole, and its status says
   **Untranscoded**. Sound that is at 44.1 kHz (or 32 kHz) on the way is converted as well, each part from its own rate to
   48 kHz at its time
+- Dolby Digital with damaged places in it (a recording made where the reception was bad, a file read back from a damaged
+  disk: bytes that are wrong or lost) goes on the disc as it is, with silent frames of its form in those places, as many as
+  it takes to hold them, so what follows stays in step: in a video, where frames are missing and a frame whose checksums
+  (CRCs) are wrong; in an AC-3 file, bytes that are no frame and a frame whose checksums are wrong (bytes after its last whole frame, as at an end cut off in
+  the middle of a frame, are left out). A frame whose checksums alone are wrong is made silent only while such frames are
+  few and short (one in 20 of the file's, 8 one after the other): a file whose frames all have wrong checksums, as some
+  programs write them though the sound is right, goes on as it is. The project check warns where a title plays a damaged
+  place of a video or an AC-3 file ([12.1](12-check.md#121-problems-and-what-to-do)); a frame of a video whose checksums alone
+  are wrong is not told of. An AC-3 file whose start is cut off in the middle of a frame cannot be read
 - LPCM in a video (a camera's MOV, an AVCHD recording or a Blu-ray's `.m2ts`, a DVD's `.vob`) is converted to Dolby
   Digital like other sound: only WAV files go onto the disc as LPCM.
 - A DVD's `.vob` brings its pictures and sound: its subtitles (subpictures), chapters, languages and menus do not come
@@ -542,7 +551,7 @@ in slideshows and in menus.
   a cut between the clips of a DVD timeline are too large to be read in time with the sound, the build converts those
   pictures (a second or so around the cut) once more, a little smaller.
 - MPEG-2 video already compatible with DVD is not transcoded. For HD Blu-ray, DVD-specific conversions do not run.
-- The asset sheet of the Properties panel shows **Location**, **Media category** (video, audio, image and so on), **Format**, **Last modified** (the file's date), **DVD Transcode** and **DVD Transcode Status** (whether it needs converting, and whether that is done; hover over it to see why an MPEG-2 made for a DVD does), and **Blu-ray Transcode** and **Blu-ray Transcode Status**. When its sound goes onto a DVD as something other than Dolby Digital, **DVD Transcode Audio** shows that too (changed in [Transcode Settings](#transcode-settings))
+- The asset sheet of the Properties panel shows **Location**, **Media category** (video, audio, image and so on), **Format**, **Last modified** (the file's date), **DVD Transcode** and **DVD Transcode Status** (whether it needs converting, and whether that is done; hover over it to see why an MPEG-2 made for a DVD does), and **Blu-ray Transcode** and **Blu-ray Transcode Status** (a saved project keeps its transcodes for both kinds of disc, so the kind the disc is not now says "Transcoded" too while they are there). When its sound goes onto a DVD as something other than Dolby Digital, **DVD Transcode Audio** shows that too (changed in [Transcode Settings](#transcode-settings))
 
 > **Details**
 >
@@ -878,9 +887,9 @@ horizontally.
 >   then goes on from part to part through the title, as it has to on a Blu-ray, and every part says that a decoder keeps
 >   as many frames (where that changed, a decoder could drop the pictures it had not shown yet). So does a title of such
 >   video alone whose recordings do not say alike whether they say a buffer, which buffer they say (its rate and size:
->   8 Mbit/s and then 40, say), or how many frames a decoder keeps, and so does one recording in a transport stream whose
->   parameter set says another buffer on the way (a camcorder's recordings or a broadcast's programmes in one file, at level
->   4.0 and 4.1: each of its parameter sets says DiscCraft's; in an MKV or MP4 it keeps its own). Not a bit of a picture
+>   8 Mbit/s and then 40, say), or how many frames a decoder keeps, and so does one recording in a transport stream, an MKV
+>   or an MP4 whose parameter set says another buffer on the way (a camcorder's recordings or a broadcast's programmes in one
+>   file, at level 4.0 and 4.1: each of its parameter sets says DiscCraft's). Not a bit of a picture
 >   changes. For it, such video is
 >   read through once more the first time the disc is built; that its headers can be written is remembered in the media
 >   cache while the file stays as it is. A 1080-line title whose clips that go

@@ -54,7 +54,9 @@ disccraft-cli --version
   Continue** in the window. So is a disc of the other kind made before in the folder `--out` builds in (a DVD's
   `VIDEO_TS` and `AUDIO_TS` where a Blu-ray is built, a Blu-ray's `BDMV` and `CERTIFICATE` where a DVD is: `warning:
   ‹folder› holds a DVD made before (VIDEO_TS) beside the Blu-ray built there: …`): the build leaves it as it is
-  ([14.6](14-build.md#146-about-output)). When the disc that came out is larger than the project's capacity, a warning
+  ([14.6](14-build.md#146-about-output)). An image of the other kind at the `--iso` file is not replaced: the build stops at
+  its start with an error (`… the image there is a DVD's, which a Blu-ray Disc build does not replace …`), as in the window
+  ([14.2](14-build.md#142-destination)); one of the same kind is replaced. When the disc that came out is larger than the project's capacity, a warning
   after the build says so with both sizes (`warning: the disc was made, but takes 4800000000 bytes, more than the
   4700000000 bytes of the disc chosen: …`); the disc stays, and the build ends well (exit code 0). When DiscCraft chose
   the bit rate of video on it, a note says what lower rate makes it fit (`note: building again with --fit lowers the bit
@@ -143,6 +145,10 @@ disccraft-cli --version
   previous interrupted write might exist on a blank DVD+R DL), and for rewritable discs, the sizes that the drive can
   format them to. Nothing is written. Use this to check what remains on a
   disc that failed to write (Windows. `recorders` and `burn` are described in [Building](14-build.md#14-building)).
+- `recorders`, `burn`, `verify` and `disc-info` are Windows only for now. On macOS and Linux they say
+  `` writing discs is not available on this system yet: build a folder (`build --out`) or a disc image (`build --iso`), and write it to a disc with other software ``
+  (`recorders` with exit code 0, the others with 1). Build with `build --out` or `build --iso`, and write the result
+  with other disc-writing software.
 - `exec`, `run`, `build`, `disc-label` and `mcp` (without `--bridge`) keep what they learn of media files (their
   lengths, their indexes, the sound taken out of them; how large the video of a menu whose still picture plays under a
   sound is) in the window's media cache, so that neither the next run nor the

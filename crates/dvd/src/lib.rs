@@ -35,6 +35,7 @@ mod demux;
 mod demux_mkv;
 mod demux_mp4;
 mod dts_track;
+mod mended_ac3;
 pub use dts_track::{DtsTrack, disc_dts, of_track as dts_of_track};
 mod film_pace;
 mod for_image;
@@ -97,7 +98,7 @@ pub use prepare::UncountedFileSystem;
 /// M6.1712: the rate of an SD Blu-ray's title of another format.
 pub use prepare::hd_on_sd_title_bitrate;
 /// M6.1769: where the Dolby Digital of a file changes its form in what a disc plays of it.
-pub use prepare::{Ac3Change, ac3_change};
+pub use prepare::{Ac3Change, DamagedSound, ac3_change, damaged_sound};
 pub use prepare::{
     BdLongGop, BdMisfit, ClipOverRoom, DvdMisfit, Estimate, HdBudget, LAYER0_MAX_SECTORS,
     LayerEstimate, LongGop, OverRoom, PaceMisfit, PlayedIn, TimelineRate, TooMuchSound,

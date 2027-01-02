@@ -1033,6 +1033,10 @@ pub struct H264Samples {
     /// file's own, which ask for more of a buffer than a Blu-ray player has ([`crate::hrd_rewritten`]); `None`: they go on
     /// the disc as they are.
     told: Option<std::sync::Arc<[u8]>>,
+    /// M6.1785: where the recording's own sequence parameter set changes on the way, and DiscCraft's HRD is written into its
+    /// new one there ([`crate::h264_mended`]): each part's first sample (where it is in the file, [`Self::stream_unit`]) and
+    /// its set.
+    told_later: crate::h264_cut::LaterSets,
     /// M6.1367: what a decoder's buffer takes of each unit, read on the way when the file was read to tell how it plays
     /// ([`crate::demux::Keys::Unmarked`]): it is not read a second time to count the frames a decoder keeps.
     taken: Option<std::sync::Arc<[Option<h264_kept::Taken>]>>,
@@ -1090,14 +1094,47 @@ impl H264Samples {
         Self { told, ..self }
     }
 
-    /// M6.1778: [`Self::told`] part by part, as a transport stream's ([`crate::TsUnits::told_parts`]): a Matroska or MP4 file's
-    /// is written into one.
+    /// M6.1778: [`Self::told`] part by part, as a transport stream's ([`crate::TsUnits::told_parts`]). M6.1785: of a recording
+    /// whose own sequence parameter set changes on the way, too (it was written into one).
     #[must_use]
     pub fn told_parts(&self) -> Vec<(usize, std::sync::Arc<[u8]>)> {
-        self.told
-            .iter()
-            .map(|set| (0, std::sync::Arc::clone(set)))
-            .collect()
+        crate::h264_cut::told_parts(
+            self.told.as_ref(),
+            &self.told_later,
+            self.units.len(),
+            |unit| self.stream_unit(unit),
+        )
+    }
+
+    /// M6.1785: [`Self::with_told`], and `later` the sets of the parts after the first, where the recording's own changes on
+    /// the way ([`Self::told_parts`]). Where its samples are not in the file in the order of its pictures (an MP4 file may
+    /// have them anywhere), where they are does not tell the parts: it stays as it is, as it did before.
+    pub(crate) fn with_told_parts(
+        self,
+        told: Option<std::sync::Arc<[u8]>>,
+        later: crate::h264_cut::LaterSets,
+    ) -> Self {
+        if later.is_empty() {
+            return self.with_told(told);
+        }
+        let at = (0..self.samples.len()).filter_map(|unit| self.stream_unit(unit));
+        if !at.is_sorted_by(|one, next| one < next) {
+            return self;
+        }
+        Self {
+            told,
+            told_later: later,
+            ..self
+        }
+    }
+
+    /// M6.1785: where in the file the sample of access unit `unit` is (its first field's), which its part is told by, as a
+    /// transport stream's by its unit of the stream ([`crate::TsUnits::stream_unit`]); `None` for a picture made anew.
+    pub(crate) fn stream_unit(&self, unit: usize) -> Option<usize> {
+        let place = self.samples.get(unit)?;
+        (place.first.1 > 0)
+            .then(|| usize::try_from(place.first.0).ok())
+            .flatten()
     }
 
     /// M6.1367: what a decoder's buffer takes of each of [`Self::units`], when it was read on the way
@@ -1154,6 +1191,7 @@ impl H264Samples {
             encoded: 0,
             middle: self.middle,
             told: self.told.clone(),
+            told_later: std::sync::Arc::clone(&self.told_later),
             taken: None,
         }
     }
@@ -1320,6 +1358,7 @@ impl H264Samples {
             encoded: u32::from_le_bytes(*encoded),
             middle: Tick(i64::from_le_bytes(*middle)),
             told: None,
+            told_later: std::sync::Arc::from([]),
             taken: None,
         })
     }
@@ -1559,6 +1598,7 @@ pub(crate) fn demux_pictures(
             encoded: 0,
             middle: Tick(late.beside.saturating_add(half_a_frame(format.rate))),
             told: None,
+            told_later: std::sync::Arc::from([]),
             taken: None,
         };
         let opened = if is_held_late(late, format.rate) {

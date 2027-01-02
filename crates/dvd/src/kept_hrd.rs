@@ -406,8 +406,9 @@ fn mended(
 /// recordings one after another in a title do (M6.1771). It got none: a decoder's buffer ([`Kept`]) and the messages
 /// ([`Hrd::write`]) were told of one set alone, so it stayed as it was, the buffer it says changing where the set does,
 /// which the disc's check tells of (M6.1773) and `H264Messages::errors` asked to be written anew. Where the set changes is
-/// found in the first reading. Of a transport stream alone, whose parts are remembered by the units of its stream
-/// ([`Passthrough::stream_unit`]); a Matroska or MP4 file's has one set (that of the file's head).
+/// found in the first reading. Its parts are remembered by the units of its stream ([`Passthrough::stream_unit`]; M6.1785:
+/// of a Matroska or MP4 file, by where their samples are in it: it was of a transport stream alone, and one of those kept
+/// its own).
 fn mend_anew(
     path: &Path,
     format: BdVideoFormat,

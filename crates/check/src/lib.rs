@@ -181,6 +181,8 @@ pub fn check_project(project: &Project) -> Vec<Problem> {
         ));
     }
     // (M6.1769 warned of Dolby Digital at 44.1 kHz on the way, which was not decoded right; M6.1776 converts it right.)
+    // M6.1780: Dolby Digital that is damaged where a title plays it, silent there on the disc.
+    problems.extend(damaged_sound(project));
     // M6.1401: a moving menu that the disc has no room for all of.
     for (menu, there, whole) in disccraft_dvd::menus_cut(disc) {
         problems.push(warning(
@@ -220,6 +222,35 @@ pub fn check_project(project: &Project) -> Vec<Problem> {
     }
 
     problems
+}
+
+/// M6.1780: the warnings `dolbyDigitalDamaged` of the Dolby Digital that titles of `project` play where it is damaged
+/// ([`disccraft_dvd::damaged_sound`]): the disc is silent there (a build says them too).
+#[must_use]
+pub fn damaged_sound(project: &Project) -> Vec<Problem> {
+    let frames = project.settings.frame_rate();
+    let time = |seconds: f64| {
+        let frame = (seconds.max(0.0) * frames.as_f64()).round();
+        disccraft_project::format_time(frames.tick_of(frame as i64), &project.settings)
+    };
+    let said = disccraft_dvd::damaged_sound(project).into_iter().map(|(asset, damaged)| {
+        let (start, seconds) = (time(damaged.first), damaged.seconds);
+        let message = match damaged.places {
+            1 => format!(
+                "asset {} has damaged Dolby Digital at {start} of the file ({seconds:.2} seconds): the disc is silent \
+                 there. If that sound matters, use another recording or file of it that is not damaged there",
+                asset.0
+            ),
+            places => format!(
+                "asset {} has damaged Dolby Digital in {places} places from {start} of the file ({seconds:.2} seconds \
+                 in all): the disc is silent there. If that sound matters, use another recording or file of it that is \
+                 not damaged there",
+                asset.0
+            ),
+        };
+        warning("dolbyDigitalDamaged", message)
+    });
+    said.collect()
 }
 
 /// Says which items are left off the disc, in place of that nothing leads to them.
@@ -705,6 +736,62 @@ mod tests {
         let _timeline = project.add_timeline(asset, None)?;
 
         assert!(usage(&project).is_err());
+        Ok(())
+    }
+
+    /// M6.1780: an empty AC-3 file (0 bytes) stops the build ("no frame of sound in it"), and the check says so before it, as
+    /// an error: as a timeline of its own (Import as Timeline: sound over black) and on an audio track of a video, on an NTSC
+    /// DVD and Blu-ray (the forms M6.1791 built).
+    #[test]
+    fn an_empty_ac3_file_is_an_error_before_the_build() -> Result<(), Box<dyn Error>> {
+        use disccraft_project::AudioTrack;
+        let dir = disccraft_test_support::TempDir::new("check-empty-ac3")?;
+        let empty = dir.join("empty.ac3");
+        std::fs::write(&empty, [])?;
+        let video = dir.join("pictures.m2v");
+        disccraft_test_support::made::video(&video)?;
+        for kind in [DiscKind::Dvd, DiscKind::BluRay] {
+            for on_a_video in [false, true] {
+                let case = format!("{kind:?} on a video: {on_a_video}");
+                let mut project = Project::default();
+                project.settings.kind = kind;
+                project.settings.standard = VideoStandard::Ntsc;
+                let timeline = if on_a_video {
+                    let pictures = project.add_asset(&video)?;
+                    project.add_timeline(pictures, None)?
+                } else {
+                    project.add_empty_timeline(None)?
+                };
+                let sound = project.add_asset(&empty)?;
+                project
+                    .timeline_mut(timeline)
+                    .ok_or("timeline")?
+                    .audio
+                    .push(AudioTrack::of(sound));
+                project.settings.first_play = Link::Timeline {
+                    id: timeline,
+                    chapter: 0,
+                };
+                let message = format!("asset {} cannot be read: no frame of sound in it", sound.0);
+                let errors: Vec<(String, String)> = check_project(&project)
+                    .into_iter()
+                    .filter(|problem| problem.severity == Severity::Error)
+                    .map(|problem| (problem.code, problem.message))
+                    .collect();
+                assert_eq!(
+                    errors,
+                    [("unreadableFile".to_owned(), message.clone())],
+                    "{case}"
+                );
+                // (What the build stops at.)
+                let stops = disccraft_dvd::build_stops(&project);
+                let stops: Vec<(&str, String)> = stops
+                    .iter()
+                    .map(|stop| (stop.code, stop.message()))
+                    .collect();
+                assert_eq!(stops, [("unreadableFile", message)], "{case}");
+            }
+        }
         Ok(())
     }
 

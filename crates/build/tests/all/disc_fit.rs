@@ -560,7 +560,9 @@ fn timelines_with_nothing_on_them_are_estimated_as_they_are_built() {
             project.add_empty_timeline(None).unwrap();
         }
         let (counted, ..) = estimate(&project);
-        let (report, _) = built(&project, &dir.join("disc.iso"), &dir.join("cache"));
+        // (M6.1800: an image of each kind of its own, as a build does not replace the other kind's.)
+        let image = dir.join(format!("{kind:?}.iso"));
+        let (report, _) = built(&project, &image, &dir.join("cache"));
         eprintln!(
             "{kind:?}: the estimate {counted} of the image {}",
             report.total_bytes
@@ -881,7 +883,9 @@ fn dts_whose_frames_leave_room_is_estimated_as_it_is_built() {
         }
         let (counted, ..) = estimate(&project);
         let told = disccraft_check::usage(&project).unwrap().estimated_bytes;
-        let (report, _) = built(&project, &dir.join("disc.iso"), &dir.join("cache"));
+        // (M6.1800: an image of each kind of its own.)
+        let image = dir.join(format!("{kind:?}.iso"));
+        let (report, _) = built(&project, &image, &dir.join("cache"));
         found.push((kind, bd_video, told, counted, report.total_bytes));
     }
     eprintln!("(disc, video, told, estimate, image): {found:?}");

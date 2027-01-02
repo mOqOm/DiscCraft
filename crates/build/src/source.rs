@@ -10,9 +10,9 @@ use crate::layer::{self, LayerBreak};
 use crate::placing::{Placing, place_files};
 use crate::{
     BD_ROOT_NAMES, BuildOptions, BuildReport, ECC_BLOCK_SECTORS, OutputKind, SINGLE_LAYER_SECTORS,
-    STEP_IMAGE, check_output_path, check_rom_names, choose_layer_break, clear_ddp, collect_dirs,
-    collect_tree, ddp_name, disc_label, from_root, image_part, image_stem, layer_break_note,
-    publish_image, stop_before_step, unfinish_folder, write_dvd_files,
+    STEP_IMAGE, check_other_image, check_output_path, check_rom_names, choose_layer_break,
+    clear_ddp, collect_dirs, collect_tree, ddp_name, disc_label, from_root, image_part, image_stem,
+    layer_break_note, publish_image, stop_before_step, unfinish_folder, write_dvd_files,
 };
 use disccraft_project::{DiscKind, Project, VideoStandard};
 use disccraft_udf::browse::{DiscFile, ImageSource, Listing, list_all, list_files};
@@ -93,6 +93,8 @@ fn build_now(
     let _job = crate::Job::begin();
     check_output_path(options)?;
     let kind = disc_kind(source, project.settings.kind)?;
+    // M6.1800: an image is made over no image of the other kind's disc.
+    check_other_image(kind, options)?;
     let target = options.path.as_path();
     let mut report = match (source, options.output) {
         (_, OutputKind::Ddp) if kind == DiscKind::BluRay => {
@@ -133,7 +135,7 @@ fn build_now(
 }
 
 /// The file a disc of `kind` starts from, as an image names it.
-fn start_file(kind: DiscKind) -> &'static str {
+pub(crate) fn start_file(kind: DiscKind) -> &'static str {
     match kind {
         DiscKind::Dvd => "VIDEO_TS/VIDEO_TS.IFO",
         DiscKind::BluRay => "BDMV/index.bdmv",

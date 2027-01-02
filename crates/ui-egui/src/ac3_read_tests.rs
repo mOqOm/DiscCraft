@@ -149,6 +149,8 @@ fn the_window_reads_no_ac3_file_through() {
         let _no_wait = disccraft_build::NoWait::begin(true);
         let _ = window.run("disc.setStandard", json!({ "standard": "pal" }));
         let asset = import(&mut window, &video);
+        // (M6.1788: a timeline of a program stream not open yet is put off until it is.)
+        Window::open(&video);
         let made = window.run("timeline.create", json!({ "asset": asset.0 }));
         let timeline = made["timeline"].as_u64().unwrap();
         let sound = import(&mut window, &ac3);
@@ -222,5 +224,163 @@ fn the_window_reads_no_ac3_file_through() {
         ),
         "the disc's estimate {wanted:?}, the window's {:?}, timeline {timeline}",
         window.app.usage.as_ref().map(|usage| usage.estimated_bytes)
+    );
+}
+
+/// M6.1780: four seconds of stereo at 384 kbit/s in the AC-3 file `path`, with bytes made wrong over eleven frames from 2.0
+/// seconds.
+fn damaged_sound(ffmpeg: &Path, dir: &Path, path: &Path) -> bool {
+    let part = dir.join("clean.ac3");
+    let made = run(
+        ffmpeg,
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=f=400:r=48000:d=4",
+            "-ac",
+            "2",
+            "-b:a",
+            "384k",
+            "-c:a",
+            "ac3",
+            "-f",
+            "ac3",
+            part.to_str().unwrap(),
+        ],
+    );
+    if !made {
+        return false;
+    }
+    let mut bytes = std::fs::read(&part).unwrap();
+    for (at, byte) in bytes[62 * 1536 + 700..72 * 1536 + 700]
+        .iter_mut()
+        .enumerate()
+    {
+        *byte = if at % 7 == 0 {
+            0x0B
+        } else {
+            (at * 31 % 251) as u8
+        };
+    }
+    std::fs::write(path, bytes).is_ok()
+}
+
+/// M6.1780: the window's thread does not read the damaged AC-3 file through either: where it is damaged is found on the
+/// thread that finds its runs, the check waits for it ("Reading …"), and then says it.
+#[test]
+fn the_window_reads_no_damaged_ac3_file_through() {
+    let Some(ffmpeg) = ffmpeg() else {
+        eprintln!("ffmpeg not found; skipping");
+        return;
+    };
+    let dir = TempDir::new("m1780-ac3-window").unwrap();
+    let ac3 = dir.join("m1780-ac3-window.ac3");
+    let video = dir.join("pictures.mpg");
+    let pictures = run(
+        &ffmpeg,
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=s=720x576:r=25:d=4",
+            "-c:v",
+            "mpeg2video",
+            "-b:v",
+            "5M",
+            "-g",
+            "12",
+            "-aspect",
+            "4:3",
+            "-f",
+            "dvd",
+            video.to_str().unwrap(),
+        ],
+    );
+    if !pictures || !damaged_sound(&ffmpeg, &dir, &ac3) {
+        eprintln!("ffmpeg cannot make the sources; skipping");
+        return;
+    }
+    let held = Held::on("m1780-ac3-window");
+    let mut window = Window::new();
+    for _ in 0..3 {
+        let _ = window.pass(Vec::new());
+    }
+    window.app.wait_reads = false;
+    window.app.wait_refresh = false;
+    window.app.build_path = dir.join("disc").display().to_string();
+    {
+        let _no_wait = disccraft_build::NoWait::begin(true);
+        let _ = window.run("disc.setStandard", json!({ "standard": "pal" }));
+        let asset = import(&mut window, &video);
+        // (M6.1788: a timeline of a program stream not open yet is put off until it is.)
+        Window::open(&video);
+        let made = window.run("timeline.create", json!({ "asset": asset.0 }));
+        let timeline = made["timeline"].as_u64().unwrap();
+        let sound = import(&mut window, &ac3);
+        let _ = window.run(
+            "timeline.addAudioTrack",
+            json!({ "timeline": timeline, "asset": sound.0 }),
+        );
+        let _ = window.run(
+            "nav.setFirstPlay",
+            json!({ "target": { "timeline": timeline, "chapter": 0 } }),
+        );
+    }
+    let video_known = passes_until(&mut window, |window| {
+        disccraft_build::still_looked_at(&window.app.session.project)
+            .iter()
+            .all(|path| *path == ac3)
+    });
+    let ctx = window.ctx.clone();
+    window.app.check_project(&ctx);
+    let meanwhile = (
+        disccraft_transcode::looking_at_ac3_runs(&ac3),
+        window.app.status.clone(),
+        window
+            .app
+            .problems
+            .iter()
+            .any(|problem| problem.code == "dolbyDigitalDamaged"),
+        disccraft_transcode::ac3_runs_found_for_tests("m1780-ac3-window"),
+    );
+    drop(held);
+    let told = passes_until(&mut window, |window| {
+        !disccraft_transcode::looking_at_ac3_runs(&ac3)
+            && window.app.refresh_job.is_none()
+            && !window.app.check_dirty
+            && window
+                .app
+                .problems
+                .iter()
+                .any(|problem| problem.code == "dolbyDigitalDamaged")
+    });
+    let said: Vec<String> = (window.app.problems.iter())
+        .filter(|problem| problem.code == "dolbyDigitalDamaged")
+        .map(|problem| problem.message.clone())
+        .collect();
+    assert_eq!(
+        (
+            video_known,
+            meanwhile,
+            told,
+            disccraft_transcode::ac3_runs_found_for_tests("m1780-ac3-window")
+        ),
+        (
+            true,
+            (
+                true,
+                tlf!("Reading {name}…", name = "m1780-ac3-window.ac3"),
+                false,
+                0
+            ),
+            true,
+            1
+        ),
+        "{said:?}"
+    );
+    assert!(
+        said.len() == 1 && said[0].contains("at 00:00:02:") && said[0].contains("(0.35 seconds)"),
+        "{said:?}"
     );
 }

@@ -7,6 +7,11 @@
 //! none reads the recording through. It is read through once, on a thread of its own, and what that tells is remembered:
 //! the file's sound is converted, as without the cache. The cache is the process's: each run is this test program again, in
 //! a process of its own. ffmpeg makes the sources (skipped without it).
+//!
+//! M6.1788: the recording is put on the audio track while it is still to be opened on a thread of its own (as it is opened
+//! later than that on a busy machine): the edit is put off until it is open, and made then. The window's thread opened it
+//! for the edit itself, and took its Dolby Digital out, one unit after the other (248 MB of the 42 MB file), when no other
+//! thread had begun to open it; it failed so in a run of all the tests (and waited for the thread that opened it, else).
 
 #![allow(
     clippy::unwrap_used,
@@ -224,6 +229,7 @@ fn import(window: &mut Window, path: &Path) -> AssetId {
 fn busy(window: &Window) -> bool {
     let app = &window.app;
     app.refresh_job.is_some()
+        || !app.put_off.is_empty()
         || !app.pending_reads.is_empty()
         || app.usage_dirty
         || app.check_dirty
@@ -313,23 +319,45 @@ fn steps_here(dir: &Path, step: &str) {
         read: 0,
     };
     let mut sound = None;
+    let mut audio_track = None;
+    let mut put_off = false;
+    // M6.1788: not opened meanwhile by the thread that is to open it.
+    disccraft_transcode::slow_opens_for_tests(RECORDING, LONGEST_WAIT);
     watched.gesture("on an audio track alone", |window| {
         let _ = window.run("disc.setStandard", json!({ "standard": "pal" }));
-        let pictures = import(window, &dir.join("pictures.mpg"));
+        let pictures_file = dir.join("pictures.mpg");
+        let pictures = import(window, &pictures_file);
+        // (M6.1788: the window puts off an edit of a program stream not open yet, until it is: here it is open first.)
+        Window::open(&pictures_file);
         let made = window.run("timeline.create", json!({ "asset": pictures.0 }));
         let timeline = made["timeline"].as_u64().unwrap();
         let recording = import(window, &recording);
-        let _ = window.run(
+        // (M6.1788: as the window asks them, which are made later when they are put off.)
+        let added = window.app.run_command_for(
             "timeline.addAudioTrack",
             json!({ "timeline": timeline, "asset": recording.0 }),
         );
-        let _ = window.run(
+        put_off = added == Err(disccraft_engine::STILL_READING.to_owned());
+        let _ = window.app.run_command_for(
             "nav.setFirstPlay",
             json!({ "target": { "timeline": timeline, "chapter": 0 } }),
         );
         sound = Some(recording);
+        audio_track = Some(disccraft_project::TimelineId(timeline));
     });
+    disccraft_transcode::slow_opens_for_tests(RECORDING, Duration::ZERO);
     watched.passes("on an audio track alone");
+    // (Made once the file was open.)
+    let on_track = |window: &Window| {
+        let project = &window.app.session.project;
+        let timeline = audio_track.and_then(|id| project.timeline(id));
+        timeline.map_or(0, |timeline| {
+            (timeline.audio.iter())
+                .filter(|track| Some(track.asset) == sound)
+                .count()
+        })
+    };
+    let tracks = on_track(&watched.window);
     watched.checked("checked with it on an audio track");
     let sound = sound.unwrap();
     watched.gesture("a timeline of its own", |window| {
@@ -347,11 +375,13 @@ fn steps_here(dir: &Path, step: &str) {
     assert_eq!(
         (
             watched.through,
+            (put_off, tracks),
             remembered,
             watched.window.app.sound_reasons.contains_key(&sound.0)
         ),
         (
             Vec::new(),
+            (true, 1),
             vec!["ac3 runs 1".to_owned(), "kinds seen".to_owned()],
             true
         )

@@ -611,7 +611,8 @@ impl DiscCraftApp {
     }
 
     /// Where a build goes when the Location box is empty: next to the saved project (else in the home folder),
-    /// named after the project — a `<name>_DVD` / `<name>_BD` folder, `<name>.iso`, or a `<name>_DDP` folder.
+    /// named after the project — a `<name>_DVD` / `<name>_BD` folder, a `<name>_DVD.iso` / `<name>_BD.iso` image, or a
+    /// `<name>_DDP` folder.
     /// The options a render into the build's cache would use now: the Location as the build panel has it (its
     /// default when empty). `None` when that is not a valid path.
     pub(crate) fn cache_options(&self) -> Option<BuildOptions> {
@@ -777,9 +778,11 @@ impl DiscCraftApp {
             disccraft_project::DiscKind::Dvd => "DVD",
             disccraft_project::DiscKind::BluRay => "BD",
         };
+        // M6.1800: an image is named for its kind of disc too, as a folder is: a project's DVD and Blu-ray images were
+        // both `<name>.iso`, and the one built later took the place of the other without a word.
         let after = match output {
             OutputKind::Folder => format!("_{kind}"),
-            OutputKind::Iso => ".iso".to_owned(),
+            OutputKind::Iso => format!("_{kind}.iso"),
             OutputKind::Ddp => "_DDP".to_owned(),
         };
         // M6.1510: a whole name Windows takes for no device (`CON_.iso` for a disc named `CON`, `CON_DVD` as it was), with
@@ -1030,7 +1033,7 @@ impl DiscCraftApp {
     pub(crate) fn build_target_now(&mut self) -> Option<PathBuf> {
         if self.disc.chosen {
             if self.disc.recorder.is_none() {
-                self.status = tl!("No recorder").to_owned();
+                self.status = self.no_recorder_words();
                 return None;
             }
             self.build_output = OutputKind::Iso;
@@ -1638,7 +1641,11 @@ mod location_tests {
                 .unwrap_or_default()
         };
         "nul".clone_into(&mut app.session.project.settings.name);
-        assert_eq!(name_of(&app, disccraft_build::OutputKind::Iso), "nul_.iso");
+        // (M6.1800: an image has its kind of disc after the name, as a folder.)
+        assert_eq!(
+            name_of(&app, disccraft_build::OutputKind::Iso),
+            "nul_DVD.iso"
+        );
         // A name that is no device's as a whole is as it was.
         assert_eq!(name_of(&app, disccraft_build::OutputKind::Ddp), "nul_DDP");
         "Movie.".clone_into(&mut app.session.project.settings.name);
@@ -1652,7 +1659,7 @@ mod location_tests {
             .clone_into(&mut app.session.project.settings.name);
         let long = name_of(&app, disccraft_build::OutputKind::Iso);
         assert!(
-            long.ends_with("長.iso")
+            long.ends_with("長_DVD.iso")
                 && disccraft_project::name_units(&long) <= disccraft_project::MOST_NAME_UNITS,
             "{long}"
         );
@@ -1678,8 +1685,38 @@ mod location_tests {
             app.default_build_path()
                 .display()
                 .to_string()
-                .ends_with(&wanted.replace("movie_DVD", "movie.iso"))
+                .ends_with(&wanted.replace("movie_DVD", "movie_DVD.iso"))
         );
+    }
+
+    /// M6.1800: a project's images are named for the kind of disc by default, as its folders are (`<name>_DVD.iso`,
+    /// `<name>_BD.iso`): both were `<name>.iso`, and the Blu-ray image built after the DVD's took its place without a
+    /// word (or the other way). One DiscCraft filled in goes along when the kind of disc changes.
+    #[test]
+    fn a_projects_images_are_named_for_their_kind_of_disc() {
+        use disccraft_build::OutputKind;
+        let (mut window, home) = unsaved("Both kinds");
+        window.app.build_output = OutputKind::Iso;
+        assert_eq!(
+            window.app.build_target_now(),
+            Some(home.join("Both kinds_DVD.iso"))
+        );
+        let _ = window.run("disc.setKind", serde_json::json!({ "kind": "bluRay" }));
+        let _ = window.settle();
+        assert_eq!(
+            window.app.build_target_now(),
+            Some(home.join("Both kinds_BD.iso"))
+        );
+        // A saved project's: beside it, after its file's name.
+        window.app.session.path = Some(PathBuf::from("S:/films/movie.dcproj"));
+        let name_of = |app: &crate::DiscCraftApp| {
+            app.default_build_path_for(OutputKind::Iso)
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+        };
+        assert_eq!(name_of(&window.app).as_deref(), Some("movie_BD.iso"));
+        window.app.session.project.settings.kind = disccraft_project::DiscKind::Dvd;
+        assert_eq!(name_of(&window.app).as_deref(), Some("movie_DVD.iso"));
     }
 
     /// M6.1403: the Location the user chose and the output are the project's when it is opened again (they went back
@@ -1890,7 +1927,7 @@ mod location_tests {
         transcode(&mut window.app, "one.m2v");
         window.app.build_output = OutputKind::Iso;
         let _ = window.settle();
-        let image = home.join("Stays the default.iso");
+        let image = home.join("Stays the default_DVD.iso");
         assert_eq!(window.app.build_target_now(), Some(image));
         assert!(found(&window.app, "one.m2v"));
 
@@ -1910,7 +1947,7 @@ mod location_tests {
         assert_eq!(window.app.build_target_now(), Some(renamed));
         assert!(found(&window.app, "one.m2v"));
         assert!(!home.join("Stays the default_DVD").exists());
-        assert!(!home.join("Stays the default.files").exists());
+        assert!(!home.join("Stays the default_DVD.files").exists());
     }
 }
 

@@ -995,6 +995,121 @@ mod tests {
         assert_eq!(after.last().map(|time| time.0), waited["time"].as_i64());
     }
 
+    /// M6.1788: Timeline ▸ Add Audio Track… of a transport stream not open yet (a recording just imported) is put off while the
+    /// stream is opened on a thread of its own (here as slowly as a long recording's), and made once it is open, on the timeline
+    /// it was asked for (not the one chosen meanwhile), as one Edit ▸ Undo. The window's thread opened the stream itself, which
+    /// reads all of it (and, of a recording whose Dolby Digital is taken out, all of its sound again: 248 MB of a 42 MB file in
+    /// `crate::earlier_cache_tests`). One whose opening fails is made then too, and says why, as a window that waits says.
+    #[test]
+    fn an_audio_track_of_a_stream_still_to_be_opened_waits_for_it() {
+        /// Longer than the window's passes below take on a busy machine; ended by the test.
+        const OPENED_SLOWLY: Duration = Duration::from_secs(30);
+        let dir = TempDir::new("ui-put-off-opened").unwrap();
+        let pictures = dir.join("pictures.mpg");
+        let mark = "Opened slowly";
+        let sound = dir.join(format!("{mark}.ts"));
+        let broken = dir.join(format!("{mark} and broken.ts"));
+        if !program_stream(&pictures)
+            || !stream_of(&sound, "mpegts")
+            || !stream_of(&broken, "mpegts")
+        {
+            return;
+        }
+        let mut window = crate::ui_test::Window::new();
+        window.app.wait_reads = false;
+        window.app.wait_refresh = false;
+        let project = &mut window.app.session.project;
+        let video = project.add_asset(&pictures).unwrap();
+        let heard = project.add_asset(&sound).unwrap();
+        let asked = project.add_timeline(video, None).unwrap();
+        let chosen = project.add_timeline(video, None).unwrap();
+        // (The timelines' own file open.)
+        let began = Instant::now();
+        while !disccraft_build::media_open(&pictures) {
+            disccraft_transcode::warm(&pictures);
+            assert!(began.elapsed() < LONGEST_WAIT);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let tracks = |window: &crate::ui_test::Window, id: TimelineId| {
+            let timeline = window.app.session.project.timeline(id);
+            timeline.map_or_else(Vec::new, |timeline| {
+                timeline
+                    .audio
+                    .iter()
+                    .map(|track| track.asset)
+                    .collect::<Vec<_>>()
+            })
+        };
+        let add = |window: &mut crate::ui_test::Window, asset: disccraft_project::AssetId| {
+            let _pass = disccraft_build::NoWait::begin(true);
+            let params = json!({ "timeline": asked.0, "asset": asset.0 });
+            window.app.run_command_for("timeline.addAudioTrack", params)
+        };
+        let made = |window: &mut crate::ui_test::Window| {
+            let began = Instant::now();
+            while !window.app.put_off.is_empty() {
+                assert!(began.elapsed() < LONGEST_WAIT);
+                let _ = window.pass(Vec::new());
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        disccraft_transcode::slow_opens_for_tests(mark, OPENED_SLOWLY);
+        window.app.select(crate::app::Selection::Timeline(asked));
+        assert_eq!(add(&mut window, heard), Err(STILL_READING.to_owned()));
+        assert!(
+            disccraft_transcode::warming(&sound) && !disccraft_build::media_open(&sound),
+            "opened off the window's thread"
+        );
+        assert_eq!(
+            window.app.status,
+            crate::put_off::reading_words(std::slice::from_ref(&sound))
+        );
+        assert!(window.app.session.undo_labels().is_empty());
+        // Another timeline chosen meanwhile.
+        window.app.select(crate::app::Selection::Timeline(chosen));
+        let _ = window.settle();
+        assert_eq!(tracks(&window, asked), Vec::new(), "not while it is opened");
+        disccraft_transcode::slow_opens_for_tests(mark, Duration::ZERO);
+        made(&mut window);
+        assert_eq!(
+            (tracks(&window, asked), tracks(&window, chosen)),
+            (vec![heard], Vec::new())
+        );
+        assert_eq!(window.app.session.undo_labels().len(), 1);
+
+        // One whose opening fails: broken meanwhile (the packets of a transport stream with nothing in them). (Imported now:
+        // the window's passes open what is imported.)
+        disccraft_transcode::slow_opens_for_tests(mark, OPENED_SLOWLY);
+        let failing = (window.app.session.project.add_asset(&broken)).unwrap();
+        assert_eq!(add(&mut window, failing), Err(STILL_READING.to_owned()));
+        let size = usize::try_from(std::fs::metadata(&broken).unwrap().len()).unwrap();
+        let mut nothing = vec![0_u8; size];
+        for packet in nothing.chunks_mut(188) {
+            packet[0] = 0x47;
+        }
+        std::fs::write(&broken, nothing).unwrap();
+        disccraft_transcode::slow_opens_for_tests(mark, Duration::ZERO);
+        made(&mut window);
+        let said = window.app.status.clone();
+        assert_eq!(tracks(&window, asked), vec![heard]);
+        assert_eq!(window.app.session.undo_labels().len(), 1);
+        window.app.wait_reads = true;
+        let params = json!({ "timeline": asked.0, "asset": failing.0 });
+        let waited = window.app.run_command_for("timeline.addAudioTrack", params);
+        let error = waited.unwrap_err();
+        // (Or, by the pass after it, that the file cannot be read: which comes last is as it happens.)
+        let name = &window.app.session.project.assets[&failing].name;
+        let unreadable = tlf!(
+            "Files that cannot be read: {count} ({name} first). They are damaged, or of a kind DiscCraft does not know.",
+            count = 1,
+            name = name
+        );
+        assert!(
+            [crate::undecoded::error_words(&error), unreadable].contains(&said),
+            "{said}: {error}"
+        );
+    }
+
     /// M6.1763: Add Chapter Point asked for while the GOPs are read, and not made once they are, as it would be less than 0.4
     /// seconds from another chapter point, says nothing in the status bar, as when they are read (docs/encore-behavior.md
     /// 9.163): it said the engine's English, "timeline.addChapter: there is already a chapter less than …".

@@ -25,19 +25,19 @@ use disccraft_psmux::es::Ac3Stream;
 use disccraft_test_support::{TempDir, ffmpeg};
 
 /// How long a part is, seconds: 60 frames of 48 kHz Dolby Digital, 48 pictures of PAL.
-const PART: f64 = 1.92;
+pub(crate) const PART: f64 = 1.92;
 
 /// A part's sound: its tone, channels, bit rate (kbit/s) and sampling frequency, in Dolby Digital.
 #[derive(Clone, Copy)]
-struct Sound {
-    pitch: u32,
-    channels: u32,
-    kbps: u32,
-    rate: u32,
+pub(crate) struct Sound {
+    pub(crate) pitch: u32,
+    pub(crate) channels: u32,
+    pub(crate) kbps: u32,
+    pub(crate) rate: u32,
 }
 
 /// Stereo of `pitch` at 384 kbit/s.
-const fn stereo(pitch: u32) -> Sound {
+pub(crate) const fn stereo(pitch: u32) -> Sound {
     Sound {
         pitch,
         channels: 2,
@@ -55,9 +55,9 @@ const fn five_one(pitch: u32) -> Sound {
 }
 
 /// The tones of the parts.
-const TONES: [u32; 3] = [400, 700, 1000];
+pub(crate) const TONES: [u32; 3] = [400, 700, 1000];
 
-fn run(ffmpeg: &Path, args: &[&str]) {
+pub(crate) fn run(ffmpeg: &Path, args: &[&str]) {
     let status = Command::new(ffmpeg)
         .args(["-v", "error", "-nostdin", "-y"])
         .args(args)
@@ -66,7 +66,7 @@ fn run(ffmpeg: &Path, args: &[&str]) {
 }
 
 /// The parts `parts` of Dolby Digital one after the other, in the AC-3 file `name` in `dir`.
-fn joined(ffmpeg: &Path, dir: &Path, name: &str, parts: &[Sound]) -> PathBuf {
+pub(crate) fn joined(ffmpeg: &Path, dir: &Path, name: &str, parts: &[Sound]) -> PathBuf {
     let mut bytes = Vec::new();
     for (number, sound) in parts.iter().enumerate() {
         let part = dir.join(format!("{name}-{number}.ac3"));
@@ -89,7 +89,7 @@ fn joined(ffmpeg: &Path, dir: &Path, name: &str, parts: &[Sound]) -> PathBuf {
 
 /// PAL pictures (MPEG-2 that a disc takes as it is, each a GOP of its own: a clip may be trimmed at any) for `seconds`, with the Dolby Digital file `sound` as it is, or none, in
 /// the file `name` in `dir` of ffmpeg's `format` (`mpegts`, `dvd`).
-fn recording(
+pub(crate) fn recording(
     ffmpeg: &Path,
     dir: &Path,
     name: &str,
@@ -120,7 +120,7 @@ fn recording(
 }
 
 /// A project of a PAL disc of `kind` with a title of the file `path`.
-fn project_of(path: &Path, kind: DiscKind) -> (Project, AssetId) {
+pub(crate) fn project_of(path: &Path, kind: DiscKind) -> (Project, AssetId) {
     let mut project = Project::default();
     project.settings.kind = kind;
     project.settings.standard = VideoStandard::Pal;
@@ -130,7 +130,7 @@ fn project_of(path: &Path, kind: DiscKind) -> (Project, AssetId) {
 }
 
 /// The one title of `project` as a build makes it.
-fn title(project: &Project, dir: &Path) -> Result<TitleStreams, String> {
+pub(crate) fn title(project: &Project, dir: &Path) -> Result<TitleStreams, String> {
     let cache = dir.join("cache");
     load_title_streams(&with_clip_sounds(project), &cache, &mut |_, _| {})
         .map(|mut titles| titles.remove(0))
@@ -139,7 +139,7 @@ fn title(project: &Project, dir: &Path) -> Result<TitleStreams, String> {
 
 /// The Dolby Digital of the first track of `title`, its bytes, and its sound decoded by `ffmpeg`: the left side, 48 kHz from
 /// the title's first picture.
-fn sound<'a>(
+pub(crate) fn sound<'a>(
     ffmpeg: &Path,
     title: &'a TitleStreams,
     dir: &Path,
@@ -165,7 +165,7 @@ fn sound<'a>(
 
 /// Whether every Dolby Digital frame of `stream` (whose bytes are `bytes`) is one of the file `own`'s, or a silent one of
 /// their form.
-fn is_not_converted((stream, bytes): (&Ac3Stream, &[u8]), own: &Path) -> bool {
+pub(crate) fn is_not_converted((stream, bytes): (&Ac3Stream, &[u8]), own: &Path) -> bool {
     let own = std::fs::read(own).unwrap();
     let silent =
         disccraft_ac3enc::silent_frame(stream.acmod, stream.lfe, stream.bit_rate_kbps).unwrap();
@@ -177,7 +177,7 @@ fn is_not_converted((stream, bytes): (&Ac3Stream, &[u8]), own: &Path) -> bool {
 }
 
 /// How loud `frequency` is in the half second of `samples` (48 kHz) from `seconds` on.
-fn level(samples: &[f32], seconds: f64, frequency: u32) -> f64 {
+pub(crate) fn level(samples: &[f32], seconds: f64, frequency: u32) -> f64 {
     level_in(samples, (seconds, 0.5), frequency)
 }
 
@@ -218,7 +218,7 @@ fn decoded(ffmpeg: &Path, path: &Path, dir: &Path) -> Vec<f32> {
 }
 
 /// The tones of [`TONES`] heard in the half second of `samples` from `seconds` on.
-fn tones(samples: &[f32], seconds: f64) -> Vec<u32> {
+pub(crate) fn tones(samples: &[f32], seconds: f64) -> Vec<u32> {
     TONES
         .into_iter()
         .filter(|tone| level(samples, seconds, *tone) > 0.02)

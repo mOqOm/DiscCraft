@@ -333,6 +333,9 @@ impl DiscCraftApp {
             response.disabled_tip(tl!(
                 "Transcode Now or Render is running: wait for it, or stop it in the Progress panel"
             ))
+        } else if !ready && !self.disc.drives.system_writes() {
+            // M6.1797: no recorders on Linux and macOS yet.
+            response.disabled_tip(self.no_recorder_words())
         } else {
             response
         };

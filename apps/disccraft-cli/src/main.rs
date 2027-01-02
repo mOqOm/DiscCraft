@@ -145,9 +145,10 @@ enum Sub {
         #[arg(long)]
         name: Option<String>,
     },
-    /// List the disc recorders and the discs in them (M9.35)
+    /// List the disc recorders and the discs in them (M9.35). Windows only for now (M6.1797)
     Recorders,
-    /// Write a disc image (a DVD or Blu-ray ISO that `build --iso` makes) to the disc in a recorder (M9.35)
+    /// Write a disc image (a DVD or Blu-ray ISO that `build --iso` makes) to the disc in a recorder (M9.35). Windows
+    /// only for now: elsewhere, write the image with other software (M6.1797)
     Burn {
         image: PathBuf,
         /// The recorder: its id or drive letter as `recorders` lists them (default: the first)
@@ -198,7 +199,8 @@ enum Sub {
         #[arg(long, value_parser = ["dvd", "bd"])]
         format: Option<String>,
     },
-    /// Read the disc in a recorder back and compare it with a disc image, sector by sector (M9.38)
+    /// Read the disc in a recorder back and compare it with a disc image, sector by sector (M9.38). Windows only for
+    /// now (M6.1797)
     Verify {
         image: PathBuf,
         /// The recorder: its id or drive letter as `recorders` lists them (default: the first)
@@ -206,7 +208,8 @@ enum Sub {
         recorder: Option<String>,
     },
     /// Print what the drive tells of the disc in a recorder: its status, sessions and tracks (reserved, blank, next
-    /// writable address, size) and a dual-layer disc's layers (M9.45). Nothing is written
+    /// writable address, size) and a dual-layer disc's layers (M9.45). Nothing is written. Windows only for now
+    /// (M6.1797)
     DiscInfo {
         /// The recorder: its id or drive letter as `recorders` lists them (default: the first)
         #[arg(long)]
@@ -459,10 +462,27 @@ fn run(cli: Cli) -> Result<(), String> {
     }
 }
 
+/// M6.1797: what the disc writing commands say on a system DiscCraft writes no discs on yet (Linux and macOS): how a
+/// disc is made there instead.
+const NO_WRITING_HERE: &str = "writing discs is not available on this system yet: build a folder (`build --out`) or a disc image (`build --iso`), and write it to a disc with other software";
+
 /// The recorder chosen by id or drive letter, else the first.
 fn find_recorder(wanted: Option<&str>) -> Result<disccraft_platform::burn::Recorder, String> {
     use disccraft_platform::burn;
     let recorders = burn::recorders().map_err(|error| error.to_string())?;
+    recorder_among(&recorders, wanted, burn::WRITES_DISCS)
+}
+
+/// The recorder of `recorders` chosen by id or drive letter, else the first; on a system that writes no discs
+/// (`writes` false), [`NO_WRITING_HERE`].
+fn recorder_among(
+    recorders: &[disccraft_platform::burn::Recorder],
+    wanted: Option<&str>,
+    writes: bool,
+) -> Result<disccraft_platform::burn::Recorder, String> {
+    if !writes {
+        return Err(NO_WRITING_HERE.to_owned());
+    }
     match wanted {
         None => recorders.first(),
         Some(wanted) => recorders.iter().find(|recorder| {
@@ -742,7 +762,9 @@ fn disc_info(wanted: Option<&str>) -> Result<(), String> {
 fn list_recorders() -> Result<(), String> {
     use disccraft_platform::burn;
     let recorders = burn::recorders().map_err(|error| error.to_string())?;
-    if recorders.is_empty() {
+    if !burn::WRITES_DISCS {
+        tell!("{NO_WRITING_HERE}");
+    } else if recorders.is_empty() {
         tell!("no recorder found");
     }
     for recorder in &recorders {
@@ -1390,6 +1412,58 @@ mod warning_tests {
             super::warnings_before_build(&session, ("folder", &out), None, |_| Some(u64::MAX));
         let after = disccraft_transcode::media_open(&file);
         assert_eq!((before, after), (false, false), "{warnings:?}");
+    }
+}
+
+#[cfg(test)]
+mod recorder_tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::{NO_WRITING_HERE, recorder_among};
+    use disccraft_platform::burn::Recorder;
+
+    /// M6.1797: on a system that writes no discs (Linux and macOS for now) `burn`, `verify` and `disc-info` say how a
+    /// disc is made there instead of "no such recorder"; where discs are written, they choose as before.
+    #[test]
+    fn a_system_that_writes_no_discs_says_how_to_make_one() {
+        assert_eq!(
+            recorder_among(&[], None, false),
+            Err(NO_WRITING_HERE.to_owned())
+        );
+        assert_eq!(
+            recorder_among(&[], Some("E:"), false),
+            Err(NO_WRITING_HERE.to_owned())
+        );
+        assert!(NO_WRITING_HERE.contains("build --out") && NO_WRITING_HERE.contains("build --iso"));
+        let recorders = [
+            Recorder {
+                id: "one".to_owned(),
+                name: "FIRST".to_owned(),
+                drives: vec!["D:\\".to_owned()],
+            },
+            Recorder {
+                id: "two".to_owned(),
+                name: "SECOND".to_owned(),
+                drives: vec!["E:\\".to_owned()],
+            },
+        ];
+        assert_eq!(recorder_among(&recorders, None, true).unwrap().id, "one");
+        assert_eq!(
+            recorder_among(&recorders, Some("e:"), true).unwrap().id,
+            "two"
+        );
+        assert_eq!(
+            recorder_among(&recorders, Some("two"), true).unwrap().id,
+            "two"
+        );
+        assert_eq!(
+            recorder_among(&recorders, Some("F:"), true),
+            Err("no such recorder (see `disccraft-cli recorders`)".to_owned())
+        );
+        assert_eq!(
+            recorder_among(&[], None, true),
+            Err("no such recorder (see `disccraft-cli recorders`)".to_owned())
+        );
     }
 }
 

@@ -53,7 +53,9 @@ disccraft-cli --version
   作れるエラーも同じように警告で知らせ、ウィンドウの **無視して続行** と同じく、そのまま作る。`--out` のフォルダーに前に作った
   ほかの種類のディスク（Blu-ray をビルドするときの DVD の `VIDEO_TS` と `AUDIO_TS`、DVD をビルドするときの Blu-ray の `BDMV` と
   `CERTIFICATE`）があるときも同じように知らせる（`warning: ‹フォルダー› holds a DVD made before (VIDEO_TS) beside the Blu-ray
-  built there: …`）。ビルドはそれをそのまま残す（[14.6](14-build.md#146-出力について)）。できたディスクがプロジェクトの容量より
+  built there: …`）。ビルドはそれをそのまま残す（[14.6](14-build.md#146-出力について)）。`--iso` のファイルにほかの種類のディスクの
+  イメージがあるときは置き換えず、ウィンドウと同じく、ビルドは初めにエラーで止まる（`… the image there is a DVD's, which a Blu-ray Disc
+  build does not replace …`。[14.2](14-build.md#142-保存先)）。同じ種類のものは置き換える。できたディスクがプロジェクトの容量より
   大きいときは、ビルドのあとの警告が 2 つの大きさと一緒に知らせる（`warning: the disc was made, but takes 4800000000 bytes, more
   than the 4700000000 bytes of the disc chosen: …`）。ディスクは残り、ビルドは成功で終わる（終了コード 0）。DiscCraft が
   ビットレートを決めたビデオがあれば、どこまで下げれば入るかをノートが言う（`note: building again with --fit lowers the bit
@@ -131,6 +133,9 @@ disccraft-cli --version
   追記できるか、閉じているか、セッションの数、トラックごとの始まりと大きさ、予約されているか、空か、次に書く位置、最後に
   書いたセクター、2 層のディスクなら 1 層目（空の DVD+R DL に前に止まった書き込みがあるかも）、書き換え型のディスクならドライブがフォーマットできる大きさ。何も書かない。書き込みに失敗したディスクに何が残ったかを調べるときに使う（Windows。`recorders` と
   `burn` は [ビルドする](14-build.md#14-ビルドする) にある）
+- `recorders`、`burn`、`verify`、`disc-info` は、今は Windows だけ。macOS と Linux では、
+  `` writing discs is not available on this system yet: build a folder (`build --out`) or a disc image (`build --iso`), and write it to a disc with other software ``
+  と言う（`recorders` は終了コード 0、ほかは 1）。`build --out` か `build --iso` でビルドし、ディスクを書き込むほかのソフトで書く
 - `exec`、`run`、`build`、`disc-label`、`mcp`（`--bridge` なし）は、メディアファイルについて知ったこと（長さ、索引、取り出した
   音。音のある静止画のメニューのビデオの大きさ）を窓と同じメディアキャッシュに覚え、次の実行でも窓でも読み直さない:
   環境設定 ▸ メディアで選んだフォルダー

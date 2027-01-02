@@ -61,6 +61,7 @@ pub use disccraft_dvd::sound_frames_at;
 /// the gaps that are less.
 pub use disccraft_dvd::streams::{
     MIN_SUBTITLE_GAP_FRAMES, close_subtitles, subtitle_gap_frames, subtitle_gap_rate,
+    subtitle_gap_rate_of,
 };
 /// Whether a video asset would fit a Blu-ray title in a format as it is (for a format being chosen).
 pub use disccraft_dvd::video_fits_bluray_as;
@@ -226,6 +227,30 @@ pub fn transcode_states(project: &Project, cache_dir: Option<&Path>) -> Transcod
         status: all,
         made_again,
     }
+}
+
+/// M6.1798: the assets of `project` that a disc of the other kind would find transcoded ([`transcode_status`]) with `cache`,
+/// the project's for that kind ([`project_cache_dir`]), once the project is made that kind (`DiscSettings::take_kind`); with
+/// no cache there, those whose transcoded files were located for it. What is found of `project` itself is not disturbed.
+#[must_use]
+pub fn transcoded_for_other_kind(
+    project: &Project,
+    cache: Option<&Path>,
+) -> std::collections::BTreeSet<disccraft_project::AssetId> {
+    let kind = project.settings.kind.other();
+    let cache = cache.filter(|cache| cache.is_dir());
+    let located = (project.assets.values()).any(|asset| asset.located(kind).is_some());
+    if cache.is_none() && !located {
+        return std::collections::BTreeSet::new();
+    }
+    let mut other = project.clone();
+    other.settings.take_kind(kind);
+    other.retarget_menus(&project.settings);
+    transcode_status(&other, cache)
+        .into_iter()
+        .filter(|(_, status)| *status == TranscodeStatus::Transcoded)
+        .map(|(asset, _)| asset)
+        .collect()
 }
 
 /// Where a clip's disc video ([`disc_video`]) starts in the clip's own file.
@@ -402,6 +427,12 @@ pub use writing::WRITES_THERE;
 /// new image is written.
 pub const READ_ONLY_IMAGE: &str = "the image there is read-only";
 
+/// M6.1800: what a Blu-ray build to an image says when the image at its place is a DVD's ([`check_other_image`]).
+pub const DVD_IMAGE_THERE: &str = "the image there is a DVD's";
+
+/// M6.1800: what a DVD build to an image says when the image at its place is a Blu-ray Disc's ([`check_other_image`]).
+pub const BLU_RAY_IMAGE_THERE: &str = "the image there is a Blu-ray Disc's";
+
 /// Supported build output kinds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OutputKind {
@@ -500,8 +531,12 @@ fn over_capacity(project: &Project, bytes: u64) -> Option<Problem> {
 }
 
 /// M6.1569: says at the end of `report` when the disc it made takes `bytes` and the project's disc holds fewer
-/// ([`over_capacity`]); M6.1616: and by how much ([`BuildReport::over_bytes`]).
+/// ([`over_capacity`]); M6.1616: and by how much ([`BuildReport::over_bytes`]). M6.1780: and, as the project's check does,
+/// where the Dolby Digital its titles play is damaged and the disc is silent ([`disccraft_check::damaged_sound`]).
 fn note_size(project: &Project, report: &mut BuildReport, bytes: u64) {
+    report
+        .warnings
+        .extend(disccraft_check::damaged_sound(project));
     if let Some(problem) = over_capacity(project, bytes) {
         report.warnings.push(problem);
         report.over_bytes = bytes.saturating_sub(project.settings.capacity.bytes());
@@ -1006,6 +1041,42 @@ fn check_output_path(options: &BuildOptions) -> Result<(), String> {
     }
 }
 
+/// M6.1800: an image of the other kind's disc where an image of a disc of `kind` is built (a DVD's, with its
+/// `VIDEO_TS/VIDEO_TS.IFO`, where a Blu-ray is built; a Blu-ray Disc's, with its `BDMV/index.bdmv`, where a DVD is) is
+/// not replaced: said before the long part of the build, naming it. It may be the only copy of that disc, as the other
+/// kind's folders beside a disc folder ([`other_discs`]), which stay; but an image holds one disc, so the new one cannot
+/// go beside it. Both kinds' images of a project were named `<name>.iso` by default, and the one built later took the
+/// place of the other without a word (they are named for the kind since). An image of the same kind is a build of the
+/// disc again and is replaced, as before, asking nothing; so is a file that is no disc image (it cannot be read as UDF,
+/// or holds neither disc).
+fn check_other_image(kind: DiscKind, options: &BuildOptions) -> Result<(), String> {
+    let path = &options.path;
+    if options.output != OutputKind::Iso || !path.is_file() {
+        return Ok(());
+    }
+    let Ok(files) = disccraft_udf::browse::ImageSource::open(std::slice::from_ref(path))
+        .and_then(|image| disccraft_udf::browse::list_files(&image))
+    else {
+        return Ok(());
+    };
+    let holds = |kind: DiscKind| {
+        files
+            .iter()
+            .any(|file| file.path.eq_ignore_ascii_case(source::start_file(kind)))
+    };
+    let (other, there, built) = match kind {
+        DiscKind::Dvd => (DiscKind::BluRay, BLU_RAY_IMAGE_THERE, "DVD"),
+        DiscKind::BluRay => (DiscKind::Dvd, DVD_IMAGE_THERE, "Blu-ray Disc"),
+    };
+    if holds(other) && !holds(kind) {
+        return Err(format!(
+            "ISO: {}: {there}, which a {built} build does not replace (it may be the only copy of that disc): choose another file name, or move or delete that image first",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
 /// M6.1563: lets the readers of the files that a job converted go when it ends, with the pictures they decoded ahead
 /// ([`disccraft_dvd::let_go_of_converted_pictures`]).
 struct LetsGoOfPictures;
@@ -1435,6 +1506,7 @@ fn build_output(
     progress: &mut dyn FnMut(&str, f32),
 ) -> Result<BuildReport, String> {
     check_output_path(options)?;
+    check_other_image(project.settings.kind, options)?;
     // The ROM content is read before the long part of the build, so a folder that is gone is said at once.
     let rom = rom_tree(project)?;
     // M6.691: and a name an image's file system cannot hold, which was said once the image was written (after
@@ -3538,6 +3610,103 @@ mod tests {
         if image.exists() {
             set(&image, false)?;
         }
+        Ok(())
+    }
+
+    /// M6.1800: an image is not built over an image of the other kind's disc: a Blu-ray over a DVD's, a DVD over a
+    /// Blu-ray Disc's, from a project and from a disc folder, said at the start with the file, and the image made before
+    /// stays as it was (the one built later replaced it without a word; both were `<name>.iso` by default). The same disc
+    /// built again, a file that is no disc image, and an image with the first files of both discs are replaced as before.
+    #[test]
+    fn an_image_of_the_other_disc_is_not_built_over() -> Result<(), Box<dyn Error>> {
+        use disccraft_project::Link;
+        let dir = disccraft_test_support::TempDir::new("build-other-image")?;
+        let video = dir.join("film.m2v");
+        std::fs::write(&video, small_film(30)?)?;
+        let mut project = Project::default();
+        let asset = project.add_asset(&video)?;
+        let timeline = project.add_timeline(asset, None)?;
+        project.settings.first_play = Link::Timeline {
+            id: timeline,
+            chapter: 0,
+        };
+        let options = |output, path: PathBuf| BuildOptions {
+            output,
+            path,
+            cache: Some(dir.join("cache")),
+            audio_language: None,
+            project_cache: None,
+        };
+        let holds = |image: &Path, name: &str| -> Result<bool, Box<dyn Error>> {
+            let listed = disccraft_udf::read::list_udf(image)?;
+            Ok(listed.iter().any(|file| file.path == name))
+        };
+        for (first, then) in [
+            (DiscKind::Dvd, DiscKind::BluRay),
+            (DiscKind::BluRay, DiscKind::Dvd),
+        ] {
+            let image = dir.join(format!("{first:?}.iso"));
+            project.settings.kind = first;
+            let _ = build(&project, &options(OutputKind::Iso, image.clone()))?;
+            let made = std::fs::read(&image)?;
+            let (own, there) = match first {
+                DiscKind::Dvd => ("VIDEO_TS/VIDEO_TS.IFO", super::DVD_IMAGE_THERE),
+                DiscKind::BluRay => ("BDMV/index.bdmv", super::BLU_RAY_IMAGE_THERE),
+            };
+            assert!(holds(&image, own)?, "{first:?}");
+            project.settings.kind = then;
+            let said = build(&project, &options(OutputKind::Iso, image.clone()))
+                .err()
+                .ok_or_else(|| format!("a {then:?} image was built over the {first:?} one"))?;
+            assert!(
+                said.contains(there)
+                    && said.contains(&image.display().to_string())
+                    && said.contains("choose another file name"),
+                "{said}"
+            );
+            assert!(
+                std::fs::read(&image)? == made,
+                "{first:?}: the image changed"
+            );
+            // From the disc folder of the other kind.
+            let folder = dir.join(format!("{then:?}"));
+            let _ = build(&project, &options(OutputKind::Folder, folder.clone()))?;
+            let said = super::build_from_source(
+                &project,
+                &super::Source::Folder(folder),
+                &options(OutputKind::Iso, image.clone()),
+                &mut |_, _| {},
+            )
+            .err()
+            .ok_or("an image from the folder was built over it")?;
+            assert!(said.contains(there), "{said}");
+            assert!(
+                std::fs::read(&image)? == made,
+                "{first:?}: the image changed"
+            );
+            // The same disc again.
+            project.settings.kind = first;
+            let _ = build(&project, &options(OutputKind::Iso, image.clone()))?;
+            assert!(holds(&image, own)?, "{first:?} again");
+        }
+        // A file that is no disc image.
+        let other = dir.join("other.iso");
+        std::fs::write(&other, b"no disc")?;
+        project.settings.kind = DiscKind::BluRay;
+        let _ = build(&project, &options(OutputKind::Iso, other.clone()))?;
+        assert!(holds(&other, "BDMV/index.bdmv")?);
+        // An image with the first files of both discs (a DVD whose ROM content holds a Blu-ray's `BDMV`) is not
+        // stopped: the same disc built again replaces it, as before.
+        let rom = dir.join("rom");
+        std::fs::create_dir_all(rom.join("BDMV"))?;
+        std::fs::write(rom.join("BDMV").join("index.bdmv"), b"INDX0200")?;
+        project.settings.kind = DiscKind::Dvd;
+        project.settings.rom_content = Some(rom.display().to_string());
+        let both = dir.join("both.iso");
+        let _ = build(&project, &options(OutputKind::Iso, both.clone()))?;
+        assert!(holds(&both, "VIDEO_TS/VIDEO_TS.IFO")? && holds(&both, "BDMV/index.bdmv")?);
+        let _ = build(&project, &options(OutputKind::Iso, both.clone()))?;
+        assert!(holds(&both, "VIDEO_TS/VIDEO_TS.IFO")? && holds(&both, "BDMV/index.bdmv")?);
         Ok(())
     }
 

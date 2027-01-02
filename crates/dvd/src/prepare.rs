@@ -933,6 +933,82 @@ pub fn ac3_change(project: &Project, asset: AssetId) -> Option<Ac3Change> {
     Some(Ac3Change { seconds, from, to })
 }
 
+/// M6.1780: what is damaged in the Dolby Digital of a file that a title plays ([`damaged_sound`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DamagedSound {
+    /// How many places, how long they play in all, and when the first starts (seconds of the file: of a program or
+    /// transport stream, after its first picture).
+    pub places: usize,
+    pub seconds: f64,
+    pub first: f64,
+}
+
+/// M6.1780: the Dolby Digital that titles play and that is damaged there (a recording made where the reception was bad, a
+/// file read back from a damaged disk): of a raw AC-3 file that goes on the disc as it is, the places that are made silent
+/// ([`disccraft_transcode::ac3_damage`]); of a program or transport stream, where frames are missing while its pictures go on,
+/// which a disc has silence in place of ([`crate::demux::missing_ac3`]). Each asset once, with what is damaged in the parts
+/// the titles play of it. (Frames of a program or transport stream that are damaged inside alone are made silent too, and not
+/// told of.)
+pub fn damaged_sound(project: &Project) -> Vec<(AssetId, DamagedSound)> {
+    let mut damaged = Vec::new();
+    let mut known: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+    for asset in project.assets.values() {
+        let path = asset.media_file();
+        let is_played = match asset.kind {
+            AssetKind::Video => !played_parts(project, &path).is_empty(),
+            AssetKind::Audio => is_ac3_named(&path),
+            _ => false,
+        };
+        if !is_played || !known.insert(path.to_path_buf()) {
+            continue;
+        }
+        let places = match asset.kind {
+            AssetKind::Audio => match disccraft_transcode::ac3_damage(&path) {
+                Some(disccraft_transcode::Ac3Damage::Places { first, .. }) => first,
+                _ => continue,
+            },
+            _ => {
+                // (A program or transport stream with Dolby Digital.)
+                let probe = crate::demux::probe(&path, VideoStandard::Ntsc, project.settings.kind);
+                if probe.and_then(|probe| probe.ac3_stream).is_none() {
+                    continue;
+                }
+                match crate::demux::missing_ac3(&path) {
+                    Some(places) => places,
+                    None => continue,
+                }
+            }
+        };
+        let parts = ac3_played_tracks(project, &path).concat();
+        let parts = if parts.is_empty() {
+            vec![ALL_OF_IT]
+        } else {
+            parts
+        };
+        let played: Vec<(f64, f64)> = places
+            .into_iter()
+            .filter(|(start, long)| {
+                parts
+                    .iter()
+                    .any(|(from, to)| *start < *to && *from < start + long)
+            })
+            .collect();
+        let Some((first, _)) = played.first().copied() else {
+            continue;
+        };
+        damaged.push((
+            asset.id,
+            DamagedSound {
+                places: played.len(),
+                seconds: played.iter().fold(0.0, |all, (_, long)| all + long),
+                first,
+            },
+        ));
+    }
+    damaged.sort_by_key(|(asset, _)| asset.0);
+    damaged
+}
+
 /// Whether the file at `path` is named as an AC-3 file.
 fn is_ac3_named(path: &Path) -> bool {
     path.extension()
@@ -1760,15 +1836,20 @@ fn ac3_sequence(
             clip.trim_end,
         )
             .hash(&mut hasher);
+        // M6.1780: (and a file with damaged places is its copy with them silent.)
+        if let Some(frames) = crate::mended_ac3::frames(path) {
+            ("mended", frames).hash(&mut hasher);
+        }
     }
     // Where each clip's first frame sounds, and how many frames it has (by the length of its file: frames of 48 kHz are
-    // 32 ms, all of one size).
+    // 32 ms, all of one size; M6.1780: of a file with damaged places, those of its copy with them silent).
     let mut pieces = Vec::with_capacity(files.len());
     for (clip, path) in &files {
         let length = fs::metadata(path)
             .map_err(|err| crate::io_error(path, err))?
             .len();
-        let all = length / u64::from(kbps).saturating_mul(4).max(1);
+        let all = crate::mended_ac3::frames(path)
+            .unwrap_or_else(|| length / u64::from(kbps).saturating_mul(4).max(1));
         pieces.push(ac3_piece(clip, project.settings.standard, all));
     }
     let delay = ac3_grid(&pieces);
@@ -1881,7 +1962,9 @@ fn ac3_clip_sequence(
         let mut read: Option<(&Path, Vec<u8>, Vec<disccraft_psmux::es::Ac3Frame>)> = None;
         for (((_, path), piece), (silence, heard)) in files.iter().zip(&pieces).zip(&laid) {
             if read.as_ref().is_none_or(|(known, ..)| known != path) {
-                let data = fs::read(path).map_err(|err| crate::io_error(path, err))?;
+                // M6.1780: with its damaged places silent.
+                let mended = crate::mended_ac3::mended(path, cache_dir)?;
+                let data = fs::read(&mended).map_err(|err| crate::io_error(&mended, err))?;
                 let frames = disccraft_psmux::es::parse_ac3(&data, 0)
                     .map_err(|err| DvdError::Unsupported(format!("{}: {err}", path.display())))?
                     .frames;
@@ -4939,7 +5022,8 @@ fn prepare_audio_tracks(
             continue;
         }
         let prepared = match kind {
-            AudioKind::Ac3 => PreparedAudio::Ac3(path.to_path_buf()),
+            // M6.1780: with its damaged places silent.
+            AudioKind::Ac3 => PreparedAudio::Ac3(crate::mended_ac3::mended(path, cache_dir)?),
             AudioKind::Dts => PreparedAudio::Dts(path.to_path_buf()),
             AudioKind::Wav => PreparedAudio::Wav(path.to_path_buf()),
             AudioKind::Transcode => match container_ac3(project, path) {
@@ -7137,6 +7221,10 @@ fn wrong_times_seed(project: &Project, input: &Path, seed: u64) -> u64 {
     if disccraft_transcode::times_are_rounded(input, rate) {
         seed = fnv1a64(b"rounded times", seed);
     }
+    // M6.1789: pictures that start just after the disc's were all shown one of its late.
+    if disccraft_transcode::starts_just_after_a_disc_picture(input, rate) {
+        seed = fnv1a64(b"nearest pictures", seed);
+    }
     // M6.814: film with 3:2 pulldown was made with its pictures at the wrong times.
     if disccraft_transcode::film_is_pulled_down(input, rate) {
         seed = fnv1a64(b"pulled down", seed);
@@ -7325,6 +7413,10 @@ fn misread_sound_seed(input: &Path, seed: u64) -> u64 {
     // M6.1455: sound that moved to another PID on the way is heard as one (each stream was heard alone).
     if !disccraft_transcode::joined_streams(input).is_empty() {
         seed = fnv1a64(b"moved sound", seed);
+    }
+    // M6.1792: sound taken out of a recording started with the frame after the one heard at its first picture.
+    if disccraft_transcode::sound_start_was_left_out(input) {
+        seed = fnv1a64(b"start left out", seed);
     }
     seed
 }
